@@ -7,7 +7,6 @@ import fs from 'fs';
 import http from 'http';
 import os from 'os';
 import path from 'path';
-import { createServer as createViteServer } from 'vite';
 import { analyzeTraderBehavior } from './server/behaviorEngine';
 import { computeIndicatorOverlays, runStrategyBacktest } from './server/backtestEngine';
 import {
@@ -51,7 +50,7 @@ import {
   searchSymbolsLive,
 } from './server/marketData';
 import { runOrchestratedChatTurn, sanitizeAiPlainText } from './server/multiAgentOrchestrator';
-import { classifyRequestIntent } from './server/phase2cAgents';
+import { classifyRequestIntent, createGeminiAgentAdapter } from './server/phase2cAgents';
 import { auditPineScriptAgainstIR } from './server/pineAuditor';
 import {
   buildVisualSpecForStrategy,
@@ -102,7 +101,25 @@ import type {
 } from './src/types/trading';
 
 const app = express();
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
 const PORT = Number(process.env.PORT) || 3000;
+
+// Lightweight platform healthcheck (Render / Railway / Fly) — no external API calls
+app.get('/api/health', (_req, res) => {
+  res.json({
+    ok: true,
+    status: 'healthy',
+    uptimeSeconds: Math.round(process.uptime()),
+    timestamp: new Date().toISOString(),
+  });
+});
 
 const UPLOAD_DIR = path.join(os.tmpdir(), 'stratview-uploads');
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
@@ -1084,7 +1101,6 @@ app.get('/api/ai/health', async (_req, res) => {
   }
   const t0 = Date.now();
   try {
-    const { createGeminiAgentAdapter } = await import('./server/phase2cAgents');
     const adapter = createGeminiAgentAdapter();
     const probe = await adapter.invokeStructured({
       agentId: 'master_orchestrator',
@@ -2502,10 +2518,12 @@ app.post('/api/pine/compile', optionalClerkAuth, async (req, res) => {
 });
 
 async function startServer() {
-  const isProd = process.env.NODE_ENV === 'production';
+  const isCompiledServer = Boolean(process.argv[1] && process.argv[1].endsWith('server.mjs'));
+  const isProd = process.env.NODE_ENV === 'production' || (process.env.NODE_ENV !== 'development' && isCompiledServer);
   const httpServer = http.createServer(app);
 
   if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
     const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
       server: {
@@ -2519,15 +2537,18 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
+    app.use('/api', (_req, res) => {
+      res.status(404).json({ error: 'API route not found.' });
+    });
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
 
-  httpServer.listen(PORT, () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     const hasDist = fs.existsSync(path.resolve(process.cwd(), 'dist'));
-    console.log(`StratView server running on http://localhost:${PORT} (mode=${isProd ? 'prod' : 'dev'}, dist=${hasDist})`);
+    console.log(`StratView server running on http://0.0.0.0:${PORT} (mode=${isProd ? 'prod' : 'dev'}, dist=${hasDist})`);
   });
 }
 

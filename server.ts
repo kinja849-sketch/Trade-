@@ -100,7 +100,7 @@ import type {
   WorkflowRun,
 } from './src/types/trading';
 
-const app = express();
+export const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
 app.use((_req, res, next) => {
@@ -2552,4 +2552,13 @@ async function startServer() {
   });
 }
 
-startServer();
+const isServerlessRuntime = Boolean(
+  process.env.NETLIFY ||
+    process.env.AWS_LAMBDA_FUNCTION_NAME ||
+    process.env.LAMBDA_TASK_ROOT ||
+    process.env.VERCEL,
+);
+
+if (!isServerlessRuntime) {
+  startServer();
+}

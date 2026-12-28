@@ -1603,17 +1603,39 @@ export default function App() {
     let cancelled = false;
     const resMap = TIMEFRAME_TO_UDF_RESOLUTION;
 
+    const fetchHistoryWithRetry = async (url: string) => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const res = await fetch(url);
+          if (res.ok) {
+            const ct = res.headers.get('content-type') || '';
+            if (ct.includes('application/json')) {
+              const data = await res.json();
+              if (data && data.s === 'ok' && Array.isArray(data.bars) && data.bars.length > 0) {
+                return data;
+              }
+            }
+          }
+        } catch {
+          // retry on transient network or cold-start errors
+        }
+        if (attempt < 2 && !cancelled) {
+          await new Promise((r) => setTimeout(r, 1200 * (attempt + 1)));
+        }
+      }
+      return null;
+    };
+
     const loadAll = async () => {
       setLoadingChart(true);
       try {
         await Promise.all(
           visiblePaneSpecs.map(async (pane) => {
             const key = `${pane.symbol}:${pane.timeframe}`;
-            const histRes = await fetch(
+            const histJson = await fetchHistoryWithRetry(
               `/api/datafeed/history?symbol=${encodeURIComponent(pane.symbol)}&resolution=${resMap[pane.timeframe]}`,
             );
-            const histJson = await histRes.json();
-            if (!cancelled && histJson.s === 'ok' && Array.isArray(histJson.bars)) {
+            if (!cancelled && histJson && histJson.s === 'ok' && Array.isArray(histJson.bars)) {
               setBarsByKey((prev) => {
                 const existing = prev[key] ?? [];
                 if (existing.length > 0 && histJson.bars.length > 0 && existing[0].time < histJson.bars[0].time) {

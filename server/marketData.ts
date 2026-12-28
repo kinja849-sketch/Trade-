@@ -1427,6 +1427,59 @@ async function fetchBinanceKlines(
   }
 }
 
+const YAHOO_BROWSER_HEADERS: Record<string, string> = {
+  'User-Agent':
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  Accept: 'application/json, text/plain, */*',
+  'Accept-Language': 'en-US,en;q=0.9',
+};
+
+const YAHOO_HOSTS = ['https://query1.finance.yahoo.com', 'https://query2.finance.yahoo.com'];
+const YAHOO_MAX_CONCURRENCY = 4;
+let yahooActiveRequests = 0;
+const yahooWaitQueue: Array<() => void> = [];
+
+async function withYahooConcurrencyLimit<T>(fn: () => Promise<T>): Promise<T> {
+  if (yahooActiveRequests >= YAHOO_MAX_CONCURRENCY) {
+    await new Promise<void>((resolve) => yahooWaitQueue.push(resolve));
+  }
+  yahooActiveRequests++;
+  try {
+    return await fn();
+  } finally {
+    yahooActiveRequests--;
+    const next = yahooWaitQueue.shift();
+    if (next) next();
+  }
+}
+
+async function fetchYahooJson<T>(pathAndQuery: string, timeoutMs = 12000): Promise<T | null> {
+  return withYahooConcurrencyLimit(async () => {
+    for (let i = 0; i < YAHOO_HOSTS.length; i++) {
+      const host = YAHOO_HOSTS[i];
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const res = await fetch(`${host}${pathAndQuery}`, {
+          signal: controller.signal,
+          headers: YAHOO_BROWSER_HEADERS,
+        });
+        if (res.ok) {
+          return (await res.json()) as T;
+        }
+        if (res.status === 429 && i + 1 < YAHOO_HOSTS.length) {
+          await new Promise((r) => setTimeout(r, 250));
+        }
+      } catch {
+        // fail over to next Yahoo host
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    return null;
+  });
+}
+
 async function fetchYahooBars(
   yahooSymbol: string,
   tf: Timeframe,
@@ -1459,39 +1512,43 @@ async function fetchYahooBars(
   const p1 = options?.period1 ?? defaultP1;
   const p2 = options?.period2 ?? Math.floor(Date.now() / 1000) + 86400;
   const useExplicitPeriod = isDailyOrAbove || (options?.period1 !== undefined && options?.period2 !== undefined);
-  const url = useExplicitPeriod
-    ? `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahooSymbol)}?interval=${cfg.interval}&period1=${p1}&period2=${p2}`
-    : `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahooSymbol)}?interval=${cfg.interval}&range=${cfg.range}`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 14000);
+  const encodedSym = encodeURIComponent(yahooSymbol);
+  const candidatePaths = useExplicitPeriod
+    ? [
+        `/v8/finance/chart/${encodedSym}?interval=${cfg.interval}&period1=${p1}&period2=${p2}`,
+        `/v8/finance/chart/${encodedSym}?interval=${cfg.interval}&range=${cfg.range}`,
+      ]
+    : cfg.range === '730d'
+      ? [
+          `/v8/finance/chart/${encodedSym}?interval=${cfg.interval}&range=730d`,
+          `/v8/finance/chart/${encodedSym}?interval=${cfg.interval}&range=60d`,
+        ]
+      : [`/v8/finance/chart/${encodedSym}?interval=${cfg.interval}&range=${cfg.range}`];
 
-  try {
-    const res = await fetch(url, {
-      signal: controller.signal,
-      headers: { 'User-Agent': 'Mozilla/5.0' },
-    });
-    if (!res.ok) return null;
-    const json = (await res.json()) as {
-      chart?: {
-        result?: Array<{
-          timestamp?: number[];
-          indicators?: {
-            quote?: Array<{
-              open?: Array<number | null>;
-              high?: Array<number | null>;
-              low?: Array<number | null>;
-              close?: Array<number | null>;
-              volume?: Array<number | null>;
-            }>;
-          };
-        }>;
-      };
+  type YahooChartPayload = {
+    chart?: {
+      result?: Array<{
+        timestamp?: number[];
+        indicators?: {
+          quote?: Array<{
+            open?: Array<number | null>;
+            high?: Array<number | null>;
+            low?: Array<number | null>;
+            close?: Array<number | null>;
+            volume?: Array<number | null>;
+          }>;
+        };
+      }>;
     };
-    const result = json.chart?.result?.[0];
+  };
+
+  for (const reqPath of candidatePaths) {
+    const json = await fetchYahooJson<YahooChartPayload>(reqPath, 14000);
+    const result = json?.chart?.result?.[0];
     const ts = result?.timestamp;
     const q = result?.indicators?.quote?.[0];
     const minBars = cfg.calendarMonths ? 4 : 5;
-    if (!ts || !q || ts.length < minBars) return null;
+    if (!ts || !q || ts.length < minBars) continue;
 
     const rawBars: OHLCVBar[] = [];
     for (let i = 0; i < ts.length; i++) {
@@ -1518,6 +1575,7 @@ async function fetchYahooBars(
     }
 
     const sorted = deduplicateAndSortBars(rawBars);
+    if (sorted.length < minBars) continue;
     if (cfg.calendarMonths) {
       return aggregateBarsByCalendarMonths(sorted, cfg.calendarMonths);
     }
@@ -1525,11 +1583,9 @@ async function fetchYahooBars(
       return aggregateBarsByStep(sorted, cfg.aggStep);
     }
     return sorted;
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
   }
+
+  return null;
 }
 
 function aggregateBarsByStep(bars: OHLCVBar[], stepSec: number): OHLCVBar[] {
@@ -1986,7 +2042,7 @@ export async function getTwoMonthBars(
         liveProvider = 'Yahoo Finance';
       }
     } else if (meta.market === 'forex') {
-      // 2. Forex: Yahoo Finance (1996/2003..present) + Frankfurter ECB (1999-01-04..2003-11-30) -> FULL 28-YEAR EURO/FX HISTORY!
+      // 2. Forex: Yahoo Finance (1996/2003..present) + Frankfurter ECB (1999-01-04..present) -> FULL 28-YEAR EURO/FX HISTORY!
       const yDaily = yahooTicker ? await fetchYahooBars(yahooTicker, '1d', meta.pricescale) : null;
       if (yDaily && yDaily.length >= 10) {
         let stitchedDaily = yDaily;
@@ -2005,6 +2061,16 @@ export async function getTwoMonthBars(
             ? stitchedDaily
             : aggregateDailyToHigherTf(stitchedDaily, tf as '1w' | '1M' | '3M' | '6M' | '12M');
         liveProvider = usedEcb ? 'Yahoo + ECB' : 'Yahoo Finance';
+      } else {
+        // Cloud-safe ECB fallback if Yahoo Finance is temporarily unavailable
+        const ecbFull = await fetchFrankfurterForexDaily(meta, Math.floor(Date.now() / 1000) + 86400);
+        if (ecbFull && ecbFull.length >= 10) {
+          liveBars =
+            tf === '1d'
+              ? ecbFull
+              : aggregateDailyToHigherTf(ecbFull, tf as '1w' | '1M' | '3M' | '6M' | '12M');
+          liveProvider = 'Yahoo + ECB';
+        }
       }
     } else if (yahooTicker) {
       // 3. Stocks, Indices, Metals, Futures: Yahoo Finance back to 1950 (SPX 1950, AAPL 1980, NVDA 1999, Gold 2000)
@@ -2194,42 +2260,64 @@ async function fetchLiveSpotQuote(
   }
 
   if (yahooTicker) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3000);
-    try {
-      const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahooTicker)}?interval=1d&range=5d`;
-      const res = await fetch(url, {
-        signal: controller.signal,
-        headers: { 'User-Agent': 'Mozilla/5.0' },
-      });
-      if (res.ok) {
-        const json = (await res.json()) as {
-          chart?: {
-            result?: Array<{
-              meta?: { regularMarketPrice?: number; chartPreviousClose?: number; previousClose?: number };
-              indicators?: { quote?: Array<{ close?: Array<number | null> }> };
-            }>;
-          };
-        };
-        const r = json.chart?.result?.[0];
-        const closes = (r?.indicators?.quote?.[0]?.close ?? []).filter((v): v is number => v != null && Number.isFinite(v));
-        const livePrice = r?.meta?.regularMarketPrice ?? closes[closes.length - 1];
-        const prevClose = closes.length >= 2 ? closes[closes.length - 2] : r?.meta?.chartPreviousClose ?? r?.meta?.previousClose ?? livePrice;
-        if (livePrice && Number.isFinite(livePrice) && livePrice > 0) {
-          const chgAbs = prevClose ? roundToPricescale(livePrice - prevClose, meta.pricescale) : 0;
-          const chg = prevClose ? Number((((livePrice - prevClose) / prevClose) * 100).toFixed(2)) : 0;
-          return {
-            price: roundToPricescale(livePrice, meta.pricescale),
-            change: chgAbs,
-            changePct: chg,
-            dataSource: 'live_feed',
-          };
+    type YahooSpotPayload = {
+      chart?: {
+        result?: Array<{
+          meta?: { regularMarketPrice?: number; chartPreviousClose?: number; previousClose?: number };
+          indicators?: { quote?: Array<{ close?: Array<number | null> }> };
+        }>;
+      };
+    };
+    const json = await fetchYahooJson<YahooSpotPayload>(
+      `/v8/finance/chart/${encodeURIComponent(yahooTicker)}?interval=1d&range=5d`,
+      4500,
+    );
+    const r = json?.chart?.result?.[0];
+    const closes = (r?.indicators?.quote?.[0]?.close ?? []).filter((v): v is number => v != null && Number.isFinite(v));
+    const livePrice = r?.meta?.regularMarketPrice ?? closes[closes.length - 1];
+    const prevClose = closes.length >= 2 ? closes[closes.length - 2] : r?.meta?.chartPreviousClose ?? r?.meta?.previousClose ?? livePrice;
+    if (livePrice && Number.isFinite(livePrice) && livePrice > 0) {
+      const chgAbs = prevClose ? roundToPricescale(livePrice - prevClose, meta.pricescale) : 0;
+      const chg = prevClose ? Number((((livePrice - prevClose) / prevClose) * 100).toFixed(2)) : 0;
+      return {
+        price: roundToPricescale(livePrice, meta.pricescale),
+        change: chgAbs,
+        changePct: chg,
+        dataSource: 'live_feed',
+      };
+    }
+  }
+
+  // Fallback for Forex spot quote using free ECB Frankfurter feed if Yahoo is temporarily rate-limited
+  if (meta.market === 'forex') {
+    const raw = meta.name.toUpperCase().replace(/[^A-Z]/g, '');
+    if (raw.length === 6) {
+      const base = raw.slice(0, 3);
+      const quote = raw.slice(3, 6);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3500);
+      try {
+        const res = await fetch(
+          `https://api.frankfurter.app/latest?from=${encodeURIComponent(base)}&to=${encodeURIComponent(quote)}`,
+          { signal: controller.signal, headers: { 'User-Agent': 'StratView/1.0' } },
+        );
+        if (res.ok) {
+          const json = (await res.json()) as { rates?: Record<string, number> };
+          const rate = json.rates?.[quote];
+          if (rate && Number.isFinite(rate) && rate > 0) {
+            return {
+              price: roundToPricescale(rate, meta.pricescale),
+              change: 0,
+              changePct: 0,
+              dataSource: 'live_feed',
+            };
+          }
         }
+      } catch {
+        // fall through
+      } finally {
+        clearTimeout(timer);
       }
-    } catch {
-      // fallback below
-    } finally {
-      clearTimeout(timer);
     }
   }
   return null;

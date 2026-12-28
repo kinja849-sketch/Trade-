@@ -61,6 +61,7 @@ public/assets/aistudio/
 node_modules/
 build/
 dist/
+dist-server/
 coverage/
 .vite/
 .eslintcache

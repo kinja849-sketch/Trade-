@@ -1,0 +1,86 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-sans: -apple-system, BlinkMacSystemFont, 'Trebuchet MS', Roboto, Ubuntu, sans-serif;
+    --font-mono: -apple-system, BlinkMacSystemFont, 'Trebuchet MS', Roboto, Ubuntu, sans-serif;
+    --font-code: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+    /* TradingView Supercharts Light Theme Tokens (measured from live DOM) */
+    --tv-gutter: #EBEBEB;
+    --tv-pane-bg: #FFFFFF;
+    --tv-surface-bg: #FFFFFF;
+    --tv-border: #E0E3EB;
+    --tv-divider: #E0E3EB;
+    --tv-hover: #F0F3FA;
+    --tv-pill-bg: #F0F3FA;
+    --tv-text-primary: #131722;
+    --tv-text-secondary: #434651;
+    --tv-text-muted: #787B86;
+    --tv-accent-blue: #2962FF;
+    --tv-up: #089981;
+    --tv-down: #F23645;
+  }
+
+  .dark {
+    /* TradingView Supercharts Dark Theme Tokens */
+    --tv-gutter: #2A2E39;
+    --tv-pane-bg: #131722;
+    --tv-surface-bg: #131722;
+    --tv-border: #2A2E39;
+    --tv-divider: #2A2E39;
+    --tv-hover: #2A2E39;
+    --tv-pill-bg: #2A2E39;
+    --tv-text-primary: #D1D4DC;
+    --tv-text-secondary: #B2B5BE;
+    --tv-text-muted: #787B86;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    background-color: var(--tv-gutter);
+    color: var(--tv-text-primary);
+    overflow: hidden;
+  }
+
+  .font-mono,
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  code,
+  pre,
+  textarea.font-mono {
+    font-family: var(--font-code);
+  }
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(120, 123, 134, 0.35);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(120, 123, 134, 0.58);
+}

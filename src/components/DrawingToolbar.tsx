@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ChevronRight, Star, Trash2 } from 'lucide-react';
-import type { DrawingToolType } from '../types/trading';
+import type { DrawingToolType, MagnetMode } from '../types/trading';
 
 interface ToolOption {
   id: DrawingToolType;
@@ -19,8 +19,8 @@ interface ToolGroup {
 interface DrawingToolbarProps {
   activeTool: DrawingToolType;
   onSelectTool: (tool: DrawingToolType) => void;
-  magnetMode: boolean;
-  onToggleMagnet: () => void;
+  magnetMode: MagnetMode;
+  onChangeMagnetMode: (mode: MagnetMode) => void;
   stayInDrawingMode: boolean;
   onToggleStayInDrawingMode: () => void;
   drawingsLocked: boolean;
@@ -418,6 +418,7 @@ const TOOL_GROUPS: ToolGroup[] = [
       { id: 'short_pos', label: 'Short Position', icon: <ShortPosSvg /> },
       { id: 'date_range', label: 'Date Range', icon: <DateRangeSvg /> },
       { id: 'price_range', label: 'Price Range', icon: <PriceRangeSvg /> },
+      { id: 'date_price_range', label: 'Date and Price Range', icon: <ForecastSvg /> },
     ],
   },
   {
@@ -451,11 +452,22 @@ const TOOL_GROUPS: ToolGroup[] = [
   },
 ];
 
+export function renderDrawingToolIcon(tool: DrawingToolType): React.ReactNode {
+  if (tool === 'ruler') return <RulerSvg />;
+  if (tool === 'zoom') return <ZoomSvg />;
+  if (tool === 'date_price_range') return <ForecastSvg />;
+  for (const group of TOOL_GROUPS) {
+    const found = group.options.find((o) => o.id === tool);
+    if (found) return found.icon;
+  }
+  return <TrendlineSvg />;
+}
+
 export const DrawingToolbar: React.FC<DrawingToolbarProps> = ({
   activeTool,
   onSelectTool,
   magnetMode,
-  onToggleMagnet,
+  onChangeMagnetMode,
   stayInDrawingMode,
   onToggleStayInDrawingMode,
   drawingsLocked,
@@ -474,7 +486,15 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = ({
     Object.fromEntries(TOOL_GROUPS.map((g) => [g.id, g.defaultTool])),
   );
   const [openMenu, setOpenMenu] = useState<{ groupId: string; top: number; left: number } | null>(null);
+  const [lastActiveMagnet, setLastActiveMagnet] = useState<'weak' | 'strong'>('weak');
+  const [magnetMenuPos, setMagnetMenuPos] = useState<{ top: number; left: number } | null>(null);
   const asideRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (magnetMode === 'weak' || magnetMode === 'strong') {
+      setLastActiveMagnet(magnetMode);
+    }
+  }, [magnetMode]);
 
   useEffect(() => {
     const matched = TOOL_GROUPS.find((g) => g.options.some((o) => o.id === activeTool));
@@ -484,15 +504,19 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = ({
   }, [activeTool]);
 
   useEffect(() => {
-    if (!openMenu) return;
+    if (!openMenu && !magnetMenuPos) return;
     const handleOutside = (e: MouseEvent) => {
       const target = e.target as Node;
       if (asideRef.current && !asideRef.current.contains(target)) {
         setOpenMenu(null);
+        setMagnetMenuPos(null);
       }
     };
     const handleEsc = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpenMenu(null);
+      if (e.key === 'Escape') {
+        setOpenMenu(null);
+        setMagnetMenuPos(null);
+      }
     };
     window.addEventListener('mousedown', handleOutside);
     window.addEventListener('keydown', handleEsc);
@@ -500,7 +524,7 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = ({
       window.removeEventListener('mousedown', handleOutside);
       window.removeEventListener('keydown', handleEsc);
     };
-  }, [openMenu]);
+  }, [openMenu, magnetMenuPos]);
 
   const btnBase = (isActive: boolean) =>
     `relative flex h-[36px] w-[38px] shrink-0 items-center justify-center rounded-[6px] transition-colors cursor-pointer ${
@@ -581,16 +605,16 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = ({
         {/* Utility / Measurement section */}
         <button
           type="button"
-          title="Forecast / Range Marker"
-          aria-label="Forecast Range Marker"
-          onClick={() => onSelectTool('date_range')}
-          className={btnBase(activeTool === 'date_range')}
+          title="Date and Price Range"
+          aria-label="Date and Price Range"
+          onClick={() => onSelectTool('date_price_range')}
+          className={btnBase(activeTool === 'date_price_range')}
         >
           <ForecastSvg />
         </button>
         <button
           type="button"
-          title="Measure (Ruler)"
+          title="Measure (Shift+Click or Ruler — temporary measurement)"
           aria-label="Measure (Ruler)"
           onClick={() => onSelectTool('ruler')}
           className={btnBase(activeTool === 'ruler')}
@@ -609,16 +633,54 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = ({
 
         <div className={dividerClass} />
 
-        {/* Mode toggles: Magnet, Stay in Drawing Mode, Lock All, Hide All (Eye), Remove */}
-        <button
-          type="button"
-          title={magnetMode ? 'Magnet Mode: On (snaps to OHLC)' : 'Magnet Mode: Off'}
-          aria-label="Magnet Mode"
-          onClick={onToggleMagnet}
-          className={btnBase(magnetMode)}
-        >
-          <MagnetSvg />
-        </button>
+        {/* Mode toggles: Weak/Strong Magnet, Stay in Drawing Mode, Lock All, Hide All (Eye), Remove */}
+        <div className="group relative flex w-full items-center justify-center">
+          <button
+            type="button"
+            title={
+              magnetMode === 'strong'
+                ? 'Strong Magnet: Always snaps to OHLC (Hold Ctrl/Cmd to temporarily toggle)'
+                : magnetMode === 'weak'
+                  ? 'Weak Magnet: Snaps near OHLC (Hold Ctrl/Cmd to temporarily toggle)'
+                  : 'Magnet Mode: Off (Click to enable, or hold Ctrl/Cmd while drawing)'
+            }
+            aria-label="Magnet Mode"
+            onClick={() => {
+              onChangeMagnetMode(magnetMode === 'off' ? lastActiveMagnet : 'off');
+              setMagnetMenuPos(null);
+            }}
+            className={btnBase(magnetMode !== 'off')}
+          >
+            <MagnetSvg />
+            {magnetMode === 'strong' && (
+              <span className="absolute bottom-[3px] right-[4px] text-[8px] font-bold leading-none text-[#2962FF]">
+                S
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            aria-label="Choose Magnet Mode (Weak / Strong)"
+            title="Weak / Strong Magnet"
+            onClick={(e) => {
+              e.stopPropagation();
+              const rect = e.currentTarget.getBoundingClientRect();
+              setOpenMenu(null);
+              setMagnetMenuPos((prev) =>
+                prev
+                  ? null
+                  : { top: Math.min(rect.top - 12, window.innerHeight - 130), left: rect.right + 4 },
+              );
+            }}
+            className={`absolute right-[1px] top-1/2 -translate-y-1/2 flex h-7 w-[11px] items-center justify-center rounded-sm transition-opacity cursor-pointer ${
+              magnetMenuPos || magnetMode !== 'off'
+                ? 'opacity-100'
+                : 'opacity-0 group-hover:opacity-100'
+            } ${darkMode ? 'text-[#787B86] hover:bg-[#2A2E39] hover:text-white' : 'text-[#787B86] hover:bg-[#F0F3FA] hover:text-[#131722]'}`}
+          >
+            <ChevronRight className="h-2.5 w-2.5 stroke-[2.2]" />
+          </button>
+        </div>
         <button
           type="button"
           title={stayInDrawingMode ? 'Stay in Drawing Mode: On' : 'Stay in Drawing Mode: Off'}
@@ -685,6 +747,50 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = ({
               }`}
             />
           </button>
+        </div>
+      )}
+
+      {/* Magnet Mode Flyout (Weak vs Strong Magnet) */}
+      {magnetMenuPos && (
+        <div
+          style={{ top: magnetMenuPos.top, left: magnetMenuPos.left }}
+          className={`fixed z-50 min-w-[196px] rounded-md border py-1.5 shadow-xl ${
+            darkMode
+              ? 'border-[#2A2E39] bg-[#1E222D] text-[#D1D4DC]'
+              : 'border-[#E0E3EB] bg-white text-[#131722]'
+          }`}
+        >
+          <div className="px-3 py-1 text-[10.5px] font-semibold uppercase tracking-wider text-[#787B86]">
+            Magnet Mode
+          </div>
+          {(
+            [
+              ['weak', 'Weak Magnet', 'Snap near OHLC'],
+              ['strong', 'Strong Magnet', 'Always snap OHLC'],
+              ['off', 'Magnet Off', 'Free placement'],
+            ] as const
+          ).map(([id, title, sub]) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => {
+                onChangeMagnetMode(id);
+                setMagnetMenuPos(null);
+              }}
+              className={`w-full px-3 py-1.5 text-left flex items-center justify-between gap-2 text-[12.5px] cursor-pointer ${
+                magnetMode === id
+                  ? darkMode
+                    ? 'bg-[#2962FF]/20 text-white font-medium'
+                    : 'bg-[#F0F3FA] text-[#2962FF] font-medium'
+                  : darkMode
+                    ? 'hover:bg-[#2A2E39]'
+                    : 'hover:bg-[#F0F3FA]'
+              }`}
+            >
+              <span>{title}</span>
+              <span className="text-[10.5px] text-[#787B86]">{sub}</span>
+            </button>
+          ))}
         </div>
       )}
 

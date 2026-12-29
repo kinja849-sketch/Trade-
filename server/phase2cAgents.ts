@@ -181,11 +181,29 @@ export function createGeminiAgentAdapter(): AgentModelAdapter {
       }
       const ai = getGeminiClient();
       const now = Date.now();
-      const candidates = [req.model || 'gemini-helium', 'gemini-3.5-flash-lite'].filter(
+      const candidates = [req.model || 'gemini-3.5-flash-lite', 'gemini-3.5-flash-lite', 'gemini-helium'].filter(
         (m, idx, arr) => arr.indexOf(m) === idx,
       );
       const activeModels = candidates.filter((m) => (modelQuotaCooldownUntil.get(m) ?? 0) <= now);
       const models = activeModels.length > 0 ? activeModels : candidates;
+      const attemptTimeoutMs =
+        req.thinkingLevel === 'minimal' || req.thinkingLevel === 'low' ? 22_000 : 55_000;
+      const withAttemptTimeout = async <T,>(promise: Promise<T>): Promise<T> => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          return await Promise.race([
+            promise,
+            new Promise<never>((_resolve, reject) => {
+              timer = setTimeout(
+                () => reject(new Error(`Gemini model call timed out after ${attemptTimeoutMs}ms`)),
+                attemptTimeoutMs,
+              );
+            }),
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      };
       let lastErr: unknown;
       for (const modelName of models) {
         if (req.signal?.aborted) {
@@ -193,19 +211,21 @@ export function createGeminiAgentAdapter(): AgentModelAdapter {
         }
         // Fast primary path: standard models.generateContent (low latency, strict JSON schema output)
         try {
-          const genRes = await ai.models.generateContent({
-            model: modelName,
-            contents: req.input,
-            config: {
-              systemInstruction: req.systemInstruction,
-              ...(req.schema
-                ? {
-                    responseMimeType: 'application/json',
-                    responseJsonSchema: req.schema,
-                  }
-                : {}),
-            },
-          });
+          const genRes = await withAttemptTimeout(
+            ai.models.generateContent({
+              model: modelName,
+              contents: req.input,
+              config: {
+                systemInstruction: req.systemInstruction,
+                ...(req.schema
+                  ? {
+                      responseMimeType: 'application/json',
+                      responseJsonSchema: req.schema,
+                    }
+                  : {}),
+              },
+            }),
+          );
           const outText = (genRes.text || '').trim();
           if (outText) {
             const um = (genRes as {
@@ -243,30 +263,35 @@ export function createGeminiAgentAdapter(): AgentModelAdapter {
             await new Promise((r) => setTimeout(r, 400));
             continue;
           }
+          if (/timed out/i.test(msg)) {
+            continue;
+          }
           // Fall through to interactions.create fallback for this model
         }
 
         // Secondary fallback: Interactions API
         try {
-          const interaction = await ai.interactions.create({
-            model: modelName,
-            system_instruction: req.systemInstruction,
-            input: req.input,
-            generation_config: {
-              thinking_level: req.thinkingLevel || 'low',
-            },
-            ...(req.schema
-              ? {
-                  response_format: {
-                    type: 'text',
-                    mime_type: 'application/json',
-                    schema: req.schema,
-                  },
-                }
-              : {}),
-            stream: false,
-            store: false,
-          } as Parameters<GoogleGenAI['interactions']['create']>[0]);
+          const interaction = await withAttemptTimeout(
+            ai.interactions.create({
+              model: modelName,
+              system_instruction: req.systemInstruction,
+              input: req.input,
+              generation_config: {
+                thinking_level: req.thinkingLevel || 'low',
+              },
+              ...(req.schema
+                ? {
+                    response_format: {
+                      type: 'text',
+                      mime_type: 'application/json',
+                      schema: req.schema,
+                    },
+                  }
+                : {}),
+              stream: false,
+              store: false,
+            } as Parameters<GoogleGenAI['interactions']['create']>[0]),
+          );
           const typed = interaction as {
             id?: string;
             output_text?: string;

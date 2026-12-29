@@ -169,6 +169,7 @@ export interface MarketDataProvenance {
   hasMoreHistory?: boolean;
 }
 export type ChartLayoutMode = '1x1' | '2x1' | '2x2';
+export type MagnetMode = 'off' | 'weak' | 'strong';
 export type DrawingToolType =
   | 'cursor'
   | 'trendline'
@@ -187,6 +188,7 @@ export type DrawingToolType =
   | 'short_pos'
   | 'date_range'
   | 'price_range'
+  | 'date_price_range'
   | 'path'
   | 'brush'
   | 'highlighter'
@@ -199,6 +201,25 @@ export type DrawingToolType =
   | 'marker'
   | 'ruler'
   | 'zoom';
+
+export type OrderType = 'MARKET' | 'LIMIT' | 'STOP';
+
+export interface PendingOrder {
+  id: string;
+  symbol: string;
+  market: MarketCategory;
+  side: 'LONG' | 'SHORT';
+  orderType: 'LIMIT' | 'STOP';
+  entryPrice: number;
+  stopLoss: number;
+  takeProfit: number;
+  quantity: number;
+  riskPct: number;
+  mode: 'live' | 'replay';
+  createdTime: number;
+  linkedDrawingId?: string;
+  note?: string;
+}
 
 export interface ReplayTrade {
   id: string;
@@ -214,6 +235,8 @@ export interface ReplayTrade {
   status: 'OPEN' | 'CLOSED';
   pnl: number;
   exitReason?: 'MANUAL' | 'STOP_LOSS' | 'TAKE_PROFIT' | 'SESSION_END';
+  orderType?: OrderType;
+  linkedDrawingId?: string;
 }
 
 export interface IpLocationInfo {
@@ -448,20 +471,86 @@ export interface ComputedCustomStudy {
   lowerSeries?: Array<{ time: number; value: number }>;
 }
 
+export interface DrawingAnchor {
+  time: number;
+  price: number;
+}
+
+export interface FibLevelConfig {
+  level: number;
+  enabled: boolean;
+  color: string;
+}
+
+export interface DrawingVisibilityConfig {
+  minutes: boolean;
+  hours: boolean;
+  days: boolean;
+  weeks: boolean;
+  months: boolean;
+}
+
+export type DrawingMarkerIcon =
+  | 'dot'
+  | 'arrow_up'
+  | 'arrow_down'
+  | 'flag'
+  | 'star'
+  | 'check'
+  | 'cross';
+
 export interface ChartDrawing {
   id: string;
   symbol: string;
   tool: Exclude<DrawingToolType, 'cursor' | 'zoom'>;
-  p1: { time: number; price: number };
-  p2?: { time: number; price: number };
-  points?: Array<{ time: number; price: number }>;
+  p1: DrawingAnchor;
+  p2?: DrawingAnchor;
+  p3?: DrawingAnchor;
+  points?: DrawingAnchor[];
   color: string;
   lineWidth?: 1 | 2 | 3 | 4;
   lineStyle?: 'solid' | 'dashed' | 'dotted';
+  fillColor?: string;
+  fillOpacity?: number;
+  showFill?: boolean;
+  extendLeft?: boolean;
+  extendRight?: boolean;
+  showMiddleLine?: boolean;
+  showPriceLabel?: boolean;
+  showStats?: boolean;
+  showAngle?: boolean;
+  showBarsRange?: boolean;
+  showDateTimeRange?: boolean;
   note?: string;
   text?: string;
+  textColor?: string;
+  fontSize?: number;
+  bold?: boolean;
+  italic?: boolean;
+  textAlign?: 'left' | 'center' | 'right';
+  textVAlign?: 'top' | 'middle' | 'bottom';
+  showBackground?: boolean;
+  backgroundColor?: string;
+  showBorder?: boolean;
+  fibLevels?: FibLevelConfig[];
+  fibReverse?: boolean;
+  fibShowPrices?: boolean;
+  fibShowLevels?: boolean;
+  fibLevelsFormat?: 'values' | 'percent';
+  fibLabelAlign?: 'left' | 'center' | 'right';
+  fibBgOpacity?: number;
+  stopPrice?: number;
+  targetPrice?: number;
+  accountSize?: number;
+  riskPct?: number;
+  profitColor?: string;
+  stopColor?: string;
+  compactStats?: boolean;
+  markerIcon?: DrawingMarkerIcon;
   locked?: boolean;
   hidden?: boolean;
+  zIndex?: number;
+  visibility?: DrawingVisibilityConfig;
 }
 
 export interface ChartAppearanceConfig {
@@ -1719,6 +1808,10 @@ export interface TradeRecord {
   tradeDate: string;
   executedAt: string;
   closedAt: string;
+  entryTime?: number;
+  exitTime?: number;
+  orderType?: OrderType;
+  linkedDrawingId?: string;
 }
 
 export interface OHLCVBar {

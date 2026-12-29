@@ -1,8 +1,37 @@
 # Project Status Ledger (`trade-me--main`)
 
-Last updated: 2026-12-28
+Last updated: 2026-12-29
 
 ## Current Task
+- **Task ID**: STEP-6-TRADINGVIEW-POSITION-EXECUTION-REFLECTION
+- **Objective**: Rectify trade position triggering and on-chart reflection so taking positions (Live Paper Trading, Bar Replay, Auto-Trade, Pending Limit/Stop Orders, Quick Buy/Sell, and Long/Short Position drawings) reflects faithfully like TradingView.
+- **Current phase/gate**: G6/G7/G9 (Production client + server build, deterministic position/trigger math suite, and live built server smoke verification passed)
+- **Status**: `VERIFIED`
+
+## What Was Delivered (STEP-6)
+1. **Deterministic Position Trigger & Live P&L Engine (`src/lib/positionEngine.ts`, `src/types/trading.ts`)**:
+   - Added `evaluatePositionDrawingTrigger` to simulate TradingView Long/Short Position drawings against real chart candles: detects entry trigger (`WAITING` → `OPEN` → `CLOSED_PROFIT` / `CLOSED_LOSS`), tracks live `Open P&L` / `Closed P&L`, `R` multiple, ending balance, and conservative SL-first exit detection.
+   - Added `OrderType` (`MARKET | LIMIT | STOP`), `PendingOrder`, `inferOrderTypeFromPrice`, `evaluatePendingOrderTrigger`, and `buildActivePositionItem`.
+2. **Upgraded Long/Short Position Drawing Tool (`src/components/DrawingSvgLayer.tsx`, `src/components/DrawingFloatingToolbar.tsx`)**:
+   - Live/historical shaded P&L zone from entry trigger candle to current mark price or exact TP/SL hit bar, diagonal execution trace, entry/exit dots, and `TP HIT` / `SL HIT` badge.
+   - Authentic 3-tier TradingView banners showing live `Open P&L` / `Closed P&L`, ticks, R:R, quantity, and account ending balance (seeded from user's real practice balance).
+   - Added one-click **Create Order** in both the floating drawing toolbar and right-click drawing context menu to turn any Long/Short Position drawing directly into a live or replay Market/Limit/Stop order.
+3. **Interactive TradingView On-Chart Position & Bracket Overlay (`src/components/PositionOverlayLayer.tsx`, `src/components/TradingViewChart.tsx`)**:
+   - Replaced static open-trade lines with TradingView's segmented interactive position pill (`TP` drag chip | `SL` drag chip | `+Qty`/`-Qty` | live unrealized `$` P&L | Reverse `⇅` | Close `✕`) plus shaded entry-to-mark live P&L zone.
+   - Added vertically draggable `TP` and `SL` bracket pills with live projected `$` P&L and `✕` remove button (persisted to Firestore via `updateTradeBracketsInFirestore` in `src/lib/firestoreStore.ts`).
+   - Added draggable Pending `BUY LIMIT` / `BUY STOP` / `SELL LIMIT` / `SELL STOP` order lines with connected draggable SL/TP preview lines and cancel buttons.
+   - Added right-axis price highlight tags via `DrawingAxisSyncPrimitive` and live trade execution arrows (`BUY`/`SELL` + closed `+$`/`-$` exit markers).
+4. **Instant Quick Buy/Sell, Pending Order Engine & Order/Trading Panel Parity (`src/App.tsx`, `src/components/WatchlistAlertsDock.tsx`, `src/components/BottomTradingDock.tsx`)**:
+   - Top-left `BUY` / `SELL` buttons now work in both Live and Bar Replay modes with instant Market execution; right-clicking chart price offers exact `Buy Limit`/`Buy Stop`/`Sell Limit`/`Sell Stop` placement at that price.
+   - Added `Market | Limit | Stop` selector, Entry Price field, live Qty/Risk/Reward/R:R preview, and active Pending Orders management in `WatchlistAlertsDock` and `BottomTradingDock` (and fixed Paper Equity to use user's actual starting capital).
+   - Wired automatic Pending Order trigger loops in both Live mode and Bar Replay stepping (`processReplayStep`), and fixed `stopLoss === 0` / `takeProfit === 0` guard in SL/TP auto-close monitors.
+
+## Verified Commands and Actual Results (STEP-6)
+- `npm run build:client` (`vite build`): exit code `0`, `1823 modules transformed`, built `dist/` cleanly in `2.66s`.
+- `npm run build:server` (`esbuild`): exit code `0`, built `dist-server/server.mjs` (`1.0mb`) in `97ms`.
+- `node --import tsx verify_position_engine.ts`: exit code `0`, `ALL POSITION ENGINE ASSERTIONS PASSED (100%)`.
+
+## Previous Task
 - **Task ID**: STEP-5-TRADINGVIEW-FREE-INDICATORS-LIBRARY
 - **Objective**: Add the full suite of TradingView free indicators (Built-In Technicals + Free Open-Source Community Scripts) with faithful math, native Lightweight Charts v5 multi-pane oscillator rendering, interactive parameter/source editing, and viewable open-source Pine Script v6 source code.
 - **Current phase/gate**: G6/G7/G9 (Production build, server bundle, and 80/80 automated indicator math + session box + Pine v6 verification)

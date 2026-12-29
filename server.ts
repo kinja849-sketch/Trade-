@@ -1828,18 +1828,32 @@ app.post('/api/ai/chat', optionalClerkAuth, async (req, res) => {
 });
 
 app.post('/api/ai/chat/stream', optionalClerkAuth, async (req, res) => {
+  req.setTimeout(0);
+  res.setTimeout(0);
   res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  let streamClosed = false;
+  res.on('close', () => {
+    streamClosed = true;
+  });
 
   const sendEvent = (payload: Record<string, unknown>) => {
+    if (streamClosed || res.writableEnded) return;
     res.write(`${JSON.stringify(payload)}\n`);
   };
+
+  // Periodic keepalive ping prevents proxies/browsers from closing idle streams during multi-agent runs
+  const heartbeat = setInterval(() => {
+    sendEvent({ type: 'ping', ts: Date.now() });
+  }, 5000);
 
   try {
     if (!req.body?.message || !String(req.body.message).trim()) {
       sendEvent({ type: 'error', error: 'Message is required.' });
-      res.end();
       return;
     }
     const payload = await processChatRequest(req.body, (step) => {
@@ -1852,7 +1866,8 @@ app.post('/api/ai/chat/stream', optionalClerkAuth, async (req, res) => {
       error: error instanceof Error ? error.message : 'AI strategist chat failed.',
     });
   } finally {
-    res.end();
+    clearInterval(heartbeat);
+    if (!res.writableEnded) res.end();
   }
 });
 

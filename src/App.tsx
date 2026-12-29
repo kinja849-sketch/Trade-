@@ -8,8 +8,11 @@ import {
   CandlestickChart,
   Check,
   ChevronDown,
+  Eye,
+  EyeOff,
   FlaskConical,
   Lightbulb,
+  Lock,
   LogIn,
   LogOut,
   Magnet,
@@ -30,6 +33,7 @@ import {
   TrendingDown,
   TrendingUp,
   Undo2,
+  Unlock,
   Upload,
   X,
   Crosshair,
@@ -108,7 +112,14 @@ import {
   updateAlertStatusInFirestore,
   updateStrategyParamsInFirestore,
   updateStrategyPineInFirestore,
+  updateTradeBracketsInFirestore,
 } from './lib/firestoreStore';
+import { resolvePositionMetrics } from './lib/drawingEngine';
+import {
+  evaluatePendingOrderTrigger,
+  inferOrderTypeFromPrice,
+  type ActivePositionOverlayItem,
+} from './lib/positionEngine';
 import {
   buildPendingExtractionPayload,
   clearPendingPersistenceDraft,
@@ -151,12 +162,15 @@ import {
   type DrawingToolType,
   type IndicatorOverlayData,
   type IpLocationInfo,
+  type MagnetMode,
   type PendingExtractionPersistencePayload,
   type PersistedIngestionJobRecord,
   type KnowledgeDocument,
   type MarketAnalysisReport,
   type MarketDataProvenance,
   type OHLCVBar,
+  type OrderType,
+  type PendingOrder,
   type PineCodeAuditReport,
   type PriceAlert,
   type ReplaySessionSummary,
@@ -408,6 +422,7 @@ interface WorkspacePrefsPayload {
   darkMode?: boolean;
   stayInDrawingMode?: boolean;
   magnetEnabled?: boolean;
+  magnetMode?: MagnetMode;
   drawingsLocked?: boolean;
   drawingsHidden?: boolean;
 }
@@ -648,8 +663,9 @@ export default function App() {
       : DEFAULT_CHART_INDICATORS,
   );
   const [activeTool, setActiveTool] = useState<DrawingToolType>('cursor');
-  const [magnetEnabled, setMagnetEnabled] = useState<boolean>(() =>
-    Boolean(initialWorkspacePrefs?.magnetEnabled),
+  const [magnetMode, setMagnetMode] = useState<MagnetMode>(() =>
+    initialWorkspacePrefs?.magnetMode ??
+    (initialWorkspacePrefs?.magnetEnabled ? 'weak' : 'off'),
   );
   const [stayInDrawingMode, setStayInDrawingMode] = useState<boolean>(() =>
     Boolean(initialWorkspacePrefs?.stayInDrawingMode),
@@ -663,7 +679,10 @@ export default function App() {
   const [drawings, setDrawings] = useState<ChartDrawing[]>(() =>
     Array.isArray(initialWorkspacePrefs?.drawings) ? initialWorkspacePrefs.drawings : [],
   );
-  const [redoDrawings, setRedoDrawings] = useState<ChartDrawing[]>([]);
+  const [drawingUndoStack, setDrawingUndoStack] = useState<ChartDrawing[][]>([]);
+  const [drawingRedoStack, setDrawingRedoStack] = useState<ChartDrawing[][]>([]);
+  const [selectedDrawingId, setSelectedDrawingId] = useState<string | null>(null);
+  const [openSettingsDrawingId, setOpenSettingsDrawingId] = useState<string | null>(null);
   const [favoriteTools, setFavoriteTools] = useState<DrawingToolType[]>([
     'trendline',
     'horizontal',
@@ -763,6 +782,17 @@ export default function App() {
   const [traders, setTraders] = useState<TraderMethodologyProfile[]>([]);
   const [activeStrategyId, setActiveStrategyId] = useState<string>('');
   const [trades, setTrades] = useState<TradeRecord[]>([]);
+  const [pendingOrders, setPendingOrders] = useState<PendingOrder[]>([]);
+  const pendingOrdersRef = useRef<PendingOrder[]>([]);
+  pendingOrdersRef.current = pendingOrders;
+  const pendingOrderTriggerInFlightRef = useRef<Set<string>>(new Set());
+  const [positionToast, setPositionToast] = useState<string | null>(null);
+  const showPositionToast = useCallback((msg: string) => {
+    setPositionToast(msg);
+    window.setTimeout(() => {
+      setPositionToast((curr) => (curr === msg ? null : curr));
+    }, 3200);
+  }, []);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [latestBacktest, setLatestBacktest] = useState<BacktestResult | null>(null);
   const [overlayBacktestOnChart, setOverlayBacktestOnChart] = useState(false);
@@ -897,6 +927,11 @@ export default function App() {
           }
         }
         if (Array.isArray(parsed.trades)) setTrades(parsed.trades);
+        if (Array.isArray(parsed.pendingOrders)) {
+          setPendingOrders(
+            parsed.pendingOrders.filter((o: PendingOrder) => o && o.mode === 'live'),
+          );
+        }
         if (Array.isArray(parsed.messages)) setMessages(parsed.messages);
         if (Array.isArray(parsed.watchlists)) {
           const filtered = parsed.watchlists.filter((w: CustomWatchlist) => !deletedIds.has(w.id));
@@ -939,6 +974,7 @@ export default function App() {
           strategies,
           activeStrategyId,
           trades,
+          pendingOrders: pendingOrders.filter((o) => o.mode === 'live'),
           messages: messages.slice(-60),
           watchlists,
           alerts,
@@ -957,6 +993,7 @@ export default function App() {
     strategies,
     activeStrategyId,
     trades,
+    pendingOrders,
     messages,
     watchlists,
     alerts,
@@ -1016,7 +1053,11 @@ export default function App() {
       }
       if (typeof saved.darkMode === 'boolean') setDarkMode(saved.darkMode);
       if (typeof saved.stayInDrawingMode === 'boolean') setStayInDrawingMode(saved.stayInDrawingMode);
-      if (typeof saved.magnetEnabled === 'boolean') setMagnetEnabled(saved.magnetEnabled);
+      if (saved.magnetMode === 'off' || saved.magnetMode === 'weak' || saved.magnetMode === 'strong') {
+        setMagnetMode(saved.magnetMode);
+      } else if (typeof saved.magnetEnabled === 'boolean') {
+        setMagnetMode(saved.magnetEnabled ? 'weak' : 'off');
+      }
       if (typeof saved.drawingsLocked === 'boolean') setDrawingsLocked(saved.drawingsLocked);
       if (typeof saved.drawingsHidden === 'boolean') setDrawingsHidden(saved.drawingsHidden);
     }
@@ -1038,7 +1079,8 @@ export default function App() {
       indicators,
       darkMode,
       stayInDrawingMode,
-      magnetEnabled,
+      magnetEnabled: magnetMode !== 'off',
+      magnetMode,
       drawingsLocked,
       drawingsHidden,
     });
@@ -1055,7 +1097,7 @@ export default function App() {
     indicators,
     darkMode,
     stayInDrawingMode,
-    magnetEnabled,
+    magnetMode,
     drawingsLocked,
     drawingsHidden,
   ]);
@@ -1812,25 +1854,27 @@ export default function App() {
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
         e.preventDefault();
-        setDrawings((prev) => {
-          const idx = [...prev].reverse().findIndex((d) => d.symbol === activeSymbol);
-          if (idx === -1) return prev;
-          const realIdx = prev.length - 1 - idx;
-          const removed = prev[realIdx];
-          setRedoDrawings((r) => [...r, removed]);
-          return prev.filter((_, i) => i !== realIdx);
+        setDrawingUndoStack((undoPrev) => {
+          if (undoPrev.length === 0) return undoPrev;
+          const prevSnapshot = undoPrev[undoPrev.length - 1];
+          setDrawings((curr) => {
+            setDrawingRedoStack((r) => [...r.slice(-39), curr]);
+            return prevSnapshot;
+          });
+          return undoPrev.slice(0, -1);
         });
         return;
       }
       if (((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') || ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'z')) {
         e.preventDefault();
-        setRedoDrawings((prev) => {
-          const idx = [...prev].reverse().findIndex((d) => d.symbol === activeSymbol);
-          if (idx === -1) return prev;
-          const realIdx = prev.length - 1 - idx;
-          const restored = prev[realIdx];
-          setDrawings((d) => [...d, restored]);
-          return prev.filter((_, i) => i !== realIdx);
+        setDrawingRedoStack((redoPrev) => {
+          if (redoPrev.length === 0) return redoPrev;
+          const nextSnapshot = redoPrev[redoPrev.length - 1];
+          setDrawings((curr) => {
+            setDrawingUndoStack((u) => [...u.slice(-39), curr]);
+            return nextSnapshot;
+          });
+          return redoPrev.slice(0, -1);
         });
         return;
       }
@@ -2028,8 +2072,38 @@ export default function App() {
     (bar: OHLCVBar | undefined) => {
       if (!bar) return;
 
+      // 1. Evaluate any pending replay Limit / Stop orders against this stepped candle
+      const matchingPending = pendingOrdersRef.current.filter(
+        (o) => o.mode === 'replay' && o.symbol === activeSymbol,
+      );
+      const triggeredOrders: PendingOrder[] = [];
+      for (const ord of matchingPending) {
+        if (evaluatePendingOrderTrigger(ord, bar.low, bar.high)) {
+          triggeredOrders.push(ord);
+        }
+      }
+      if (triggeredOrders.length > 0) {
+        const triggeredIds = new Set(triggeredOrders.map((o) => o.id));
+        setPendingOrders((prev) => prev.filter((o) => !triggeredIds.has(o.id)));
+      }
+
       setReplayTrades((prev) => {
         let equityDelta = 0;
+        const newlyOpened: ReplayTrade[] = triggeredOrders.map((ord) => ({
+          id: `rt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          symbol: ord.symbol,
+          side: ord.side,
+          entryTime: bar.time,
+          entryPrice: ord.entryPrice,
+          stopLoss: ord.stopLoss,
+          takeProfit: ord.takeProfit,
+          quantity: ord.quantity,
+          status: 'OPEN',
+          pnl: 0,
+          orderType: ord.orderType,
+          linkedDrawingId: ord.linkedDrawingId,
+        }));
+
         const next = prev.map((t) => {
           if (t.status !== 'OPEN') return t;
 
@@ -2037,18 +2111,18 @@ export default function App() {
           let exitReason: ReplayTrade['exitReason'] | undefined;
 
           if (t.side === 'LONG') {
-            if (bar.low <= t.stopLoss) {
+            if (t.stopLoss > 0 && bar.low <= t.stopLoss) {
               hitPrice = t.stopLoss;
               exitReason = 'STOP_LOSS';
-            } else if (bar.high >= t.takeProfit) {
+            } else if (t.takeProfit > 0 && bar.high >= t.takeProfit) {
               hitPrice = t.takeProfit;
               exitReason = 'TAKE_PROFIT';
             }
           } else {
-            if (bar.high >= t.stopLoss) {
+            if (t.stopLoss > 0 && bar.high >= t.stopLoss) {
               hitPrice = t.stopLoss;
               exitReason = 'STOP_LOSS';
-            } else if (bar.low <= t.takeProfit) {
+            } else if (t.takeProfit > 0 && bar.low <= t.takeProfit) {
               hitPrice = t.takeProfit;
               exitReason = 'TAKE_PROFIT';
             }
@@ -2073,10 +2147,17 @@ export default function App() {
         if (equityDelta !== 0) {
           setReplayEquity((eq) => Number((eq + equityDelta).toFixed(2)));
         }
-        return next;
+        return newlyOpened.length > 0 ? [...next, ...newlyOpened] : next;
       });
+
+      if (triggeredOrders.length > 0) {
+        const first = triggeredOrders[0];
+        showPositionToast(
+          `Replay ${first.side === 'LONG' ? 'BUY' : 'SELL'} ${first.orderType} triggered @ ${first.entryPrice}`,
+        );
+      }
     },
-    [],
+    [activeSymbol, showPositionToast],
   );
 
   // Build accurate post-session replay summary report
@@ -2270,9 +2351,12 @@ export default function App() {
 
   const handlePlaceReplayOrder = (order: {
     side: 'LONG' | 'SHORT';
+    orderType?: OrderType;
+    entryPrice?: number;
     stopLoss: number;
     takeProfit: number;
     riskPct: number;
+    linkedDrawingId?: string;
   }) => {
     const bar = activeBars[replayIndex];
     if (!bar) return;
@@ -2280,10 +2364,45 @@ export default function App() {
     const decimals = meta?.pricescale
       ? Math.max(0, Math.min(6, Math.round(Math.log10(Math.max(1, meta.pricescale)))))
       : 4;
-    const entry = bar.close;
-    const stopDist = Math.max(1e-6, Math.abs(entry - order.stopLoss));
+    const requestedType: OrderType = order.orderType ?? 'MARKET';
+    const entry =
+      requestedType === 'MARKET'
+        ? bar.close
+        : typeof order.entryPrice === 'number' && order.entryPrice > 0
+          ? order.entryPrice
+          : bar.close;
+    const stopDist =
+      order.stopLoss > 0
+        ? Math.max(1e-6, Math.abs(entry - order.stopLoss))
+        : Math.max(entry * 0.005, 1e-4);
     const riskDollars = replayEquity * (order.riskPct / 100);
     const qty = Number((riskDollars / stopDist).toFixed(meta?.market === 'forex' ? 0 : 4));
+
+    if (requestedType === 'LIMIT' || requestedType === 'STOP') {
+      const pending: PendingOrder = {
+        id: `po-rp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        symbol: activeSymbol,
+        market: meta?.market || 'stocks',
+        side: order.side,
+        orderType: requestedType,
+        entryPrice: Number(entry.toFixed(decimals)),
+        stopLoss: order.stopLoss > 0 ? Number(order.stopLoss.toFixed(decimals)) : 0,
+        takeProfit: order.takeProfit > 0 ? Number(order.takeProfit.toFixed(decimals)) : 0,
+        quantity: qty,
+        riskPct: order.riskPct,
+        mode: 'replay',
+        createdTime: bar.time,
+        linkedDrawingId: order.linkedDrawingId,
+      };
+      // If price already satisfies the trigger on the current bar, fill immediately; otherwise queue pending
+      if (!evaluatePendingOrderTrigger(pending, bar.close, bar.close, bar.close)) {
+        setPendingOrders((prev) => [...prev, pending]);
+        showPositionToast(
+          `Replay ${order.side === 'LONG' ? 'BUY' : 'SELL'} ${requestedType} placed @ ${pending.entryPrice}`,
+        );
+        return;
+      }
+    }
 
     const newTrade: ReplayTrade = {
       id: `rt-${Date.now()}`,
@@ -2291,13 +2410,18 @@ export default function App() {
       side: order.side,
       entryTime: bar.time,
       entryPrice: Number(entry.toFixed(decimals)),
-      stopLoss: Number(order.stopLoss.toFixed(decimals)),
-      takeProfit: Number(order.takeProfit.toFixed(decimals)),
+      stopLoss: order.stopLoss > 0 ? Number(order.stopLoss.toFixed(decimals)) : 0,
+      takeProfit: order.takeProfit > 0 ? Number(order.takeProfit.toFixed(decimals)) : 0,
       quantity: qty,
       status: 'OPEN',
       pnl: 0,
+      orderType: requestedType,
+      linkedDrawingId: order.linkedDrawingId,
     };
     setReplayTrades((prev) => [...prev, newTrade]);
+    showPositionToast(
+      `Replay ${order.side === 'LONG' ? 'BUY' : 'SELL'} filled @ ${newTrade.entryPrice}`,
+    );
   };
 
   const handleCloseOpenReplayTrade = () => {
@@ -2680,7 +2804,12 @@ export default function App() {
             tool: posTool,
             p1: { time: bar.time, price: entryNum },
             p2: { time: bar.time, price: tpNum },
+            p3: { time: bar.time, price: slNum },
             points: [{ time: bar.time, price: slNum }],
+            targetPrice: tpNum,
+            stopPrice: slNum,
+            accountSize: runningEquity,
+            riskPct,
             color: signal.side === 'LONG' ? '#089981' : '#F23645',
             note: signal.reason,
           };
@@ -2732,6 +2861,7 @@ export default function App() {
             quantity: qty,
             status: 'OPEN',
             pnl: 0,
+            linkedDrawingId: activeDrawingId ?? undefined,
           };
           recorded.push(openTrade);
           setReplayTrades([...recorded]);
@@ -2811,38 +2941,72 @@ export default function App() {
     ],
   );
 
-  // Drawings Undo / Redo / Edit Handlers
-  const handleAddDrawing = (d: ChartDrawing) => {
-    setDrawings((prev) => [...prev, d]);
-    setRedoDrawings([]);
-  };
-
-  const handleUpdateDrawing = useCallback((updated: ChartDrawing) => {
-    setDrawings((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+  // Drawings Full Snapshot Undo / Redo / Edit Handlers (tracks create, move, resize, style, delete, clear)
+  const commitDrawingsMutation = useCallback((updater: (prev: ChartDrawing[]) => ChartDrawing[]) => {
+    setDrawings((prev) => {
+      const next = updater(prev);
+      if (next !== prev) {
+        setDrawingUndoStack((u) => [...u.slice(-39), prev]);
+        setDrawingRedoStack([]);
+      }
+      return next;
+    });
   }, []);
 
-  const handleDeleteDrawing = (id: string) => {
-    setDrawings((prev) => {
-      const target = prev.find((item) => item.id === id);
-      if (target) setRedoDrawings((r) => [...r, target]);
-      return prev.filter((item) => item.id !== id);
-    });
-    setActiveTool('cursor');
-  };
+  const handleAddDrawing = useCallback(
+    (d: ChartDrawing) => {
+      commitDrawingsMutation((prev) => [...prev, d]);
+    },
+    [commitDrawingsMutation],
+  );
+
+  const handleUpdateDrawing = useCallback(
+    (updated: ChartDrawing) => {
+      commitDrawingsMutation((prev) =>
+        prev.map((item) => (item.id === updated.id ? updated : item)),
+      );
+    },
+    [commitDrawingsMutation],
+  );
+
+  const handleDeleteDrawing = useCallback(
+    (id: string) => {
+      commitDrawingsMutation((prev) => prev.filter((item) => item.id !== id));
+      setSelectedDrawingId((curr) => (curr === id ? null : curr));
+    },
+    [commitDrawingsMutation],
+  );
+
+  const handleClearSymbolDrawings = useCallback(
+    (sym: string) => {
+      commitDrawingsMutation((prev) => prev.filter((item) => item.symbol !== sym));
+      setSelectedDrawingId(null);
+    },
+    [commitDrawingsMutation],
+  );
 
   const handleUndoDrawing = () => {
-    const symbolItems = drawings.filter((d) => d.symbol === activeSymbol);
-    const last = symbolItems[symbolItems.length - 1];
-    if (!last) return;
-    handleDeleteDrawing(last.id);
+    setDrawingUndoStack((undoPrev) => {
+      if (undoPrev.length === 0) return undoPrev;
+      const prevSnapshot = undoPrev[undoPrev.length - 1];
+      setDrawings((curr) => {
+        setDrawingRedoStack((r) => [...r.slice(-39), curr]);
+        return prevSnapshot;
+      });
+      return undoPrev.slice(0, -1);
+    });
   };
 
   const handleRedoDrawing = () => {
-    const symbolRedo = redoDrawings.filter((d) => d.symbol === activeSymbol);
-    const last = symbolRedo[symbolRedo.length - 1];
-    if (!last) return;
-    setRedoDrawings((prev) => prev.filter((d) => d.id !== last.id));
-    setDrawings((prev) => [...prev, last]);
+    setDrawingRedoStack((redoPrev) => {
+      if (redoPrev.length === 0) return redoPrev;
+      const nextSnapshot = redoPrev[redoPrev.length - 1];
+      setDrawings((curr) => {
+        setDrawingUndoStack((u) => [...u.slice(-39), curr]);
+        return nextSnapshot;
+      });
+      return redoPrev.slice(0, -1);
+    });
   };
 
   // Compute Adaptive Trader Behavior Report
@@ -3653,19 +3817,39 @@ export default function App() {
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buf = '';
+      const processLine = (rawLine: string) => {
+        const line = rawLine.trim();
+        if (!line) return;
+        const evt = JSON.parse(line);
+        if (evt.type === 'ping') return;
+        if (evt.type === 'progress' && evt.step) onProgress(evt.step);
+        else if (evt.type === 'error') throw new Error(evt.error || 'Multi-agent chat failed.');
+        else if (evt.type === 'result') data = evt.data;
+      };
       while (true) {
         const { value, done } = await reader.read();
         if (done) break;
         buf += decoder.decode(value, { stream: true });
         const lines = buf.split('\n');
         buf = lines.pop() ?? '';
-        for (const line of lines) {
-          if (!line.trim()) continue;
-          const evt = JSON.parse(line);
-          if (evt.type === 'progress' && evt.step) onProgress(evt.step);
-          else if (evt.type === 'error') throw new Error(evt.error || 'Multi-agent chat failed.');
-          else if (evt.type === 'result') data = evt.data;
+        for (const line of lines) processLine(line);
+      }
+      buf += decoder.decode();
+      if (buf.trim()) {
+        for (const line of buf.split('\n')) processLine(line);
+      }
+      // If the stream dropped cleanly before delivering a result, retry once via non-streaming endpoint
+      if (!data) {
+        const fallbackRes = await authFetch('/api/ai/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payloadBody,
+        });
+        const fallbackJson = await fallbackRes.json().catch(() => null);
+        if (!fallbackRes.ok) {
+          throw new Error(fallbackJson?.error || 'AI assistant request failed.');
         }
+        data = fallbackJson;
       }
       if (!data) throw new Error('No assistant response returned.');
     } else {
@@ -3950,13 +4134,17 @@ export default function App() {
     recordWorkflowRun(json.run);
   };
 
-  // Paper Order Ticket Handler
+  // Paper Order Ticket Handler (supports Market, Limit & Stop orders with live trigger engine)
   const handlePlacePaperOrder = async (order: {
     symbol: string;
     side: 'LONG' | 'SHORT';
+    orderType?: OrderType;
+    entryPrice?: number;
     stopLoss: number;
     takeProfit: number;
     riskPct: number;
+    linkedDrawingId?: string;
+    note?: string;
   }) => {
     const symMeta = symbols.find((s) => s.symbol === order.symbol);
     const market = symMeta?.market || 'stocks';
@@ -3973,12 +4161,63 @@ export default function App() {
         `Outside scheduled trading sessions (${settings.activeSessions.join(', ')}).`,
       );
     }
-    const entryPrice = currentPrices[order.symbol] ?? marketAnalysis?.currentPrice;
-    if (!entryPrice || entryPrice <= 0) throw new Error('Waiting for live market price.');
+    const symBars = barsByKey[`${order.symbol}:${timeframe}`] ?? activeBars;
+    const latestSymBar = symBars[symBars.length - 1];
+    const livePrice = currentPrices[order.symbol] ?? latestSymBar?.close ?? marketAnalysis?.currentPrice;
+    if (!livePrice || livePrice <= 0) throw new Error('Waiting for live market price.');
+
+    const decimals = symMeta?.pricescale
+      ? Math.max(0, Math.min(6, Math.round(Math.log10(Math.max(1, symMeta.pricescale)))))
+      : order.symbol.startsWith('FX_IDC:')
+        ? order.symbol.includes('JPY')
+          ? 3
+          : 5
+        : 2;
+
+    const requestedType: OrderType = order.orderType ?? 'MARKET';
+    const entryPrice = Number(
+      (
+        requestedType === 'MARKET'
+          ? livePrice
+          : typeof order.entryPrice === 'number' && order.entryPrice > 0
+            ? order.entryPrice
+            : livePrice
+      ).toFixed(decimals),
+    );
+    const cleanSl = order.stopLoss > 0 ? Number(order.stopLoss.toFixed(decimals)) : 0;
+    const cleanTp = order.takeProfit > 0 ? Number(order.takeProfit.toFixed(decimals)) : 0;
 
     const riskDollars = Math.max(10, traderProfile.fictionalCapital || 200) * (order.riskPct / 100);
-    const stopDist = Math.max(1e-6, Math.abs(entryPrice - order.stopLoss));
+    const stopDist =
+      cleanSl > 0 ? Math.max(1e-6, Math.abs(entryPrice - cleanSl)) : Math.max(entryPrice * 0.005, 1e-4);
     const quantity = Number((riskDollars / stopDist).toFixed(market === 'forex' ? 0 : 4));
+
+    // Pending Limit / Stop Order: place on chart until live price triggers entry
+    if (requestedType === 'LIMIT' || requestedType === 'STOP') {
+      const pending: PendingOrder = {
+        id: `po-live-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        symbol: order.symbol,
+        market,
+        side: order.side,
+        orderType: requestedType,
+        entryPrice,
+        stopLoss: cleanSl,
+        takeProfit: cleanTp,
+        quantity,
+        riskPct: order.riskPct,
+        mode: 'live',
+        createdTime: latestSymBar?.time ?? Math.floor(Date.now() / 1000),
+        linkedDrawingId: order.linkedDrawingId,
+        note: order.note,
+      };
+      if (!evaluatePendingOrderTrigger(pending, livePrice, livePrice, livePrice)) {
+        setPendingOrders((prev) => [...prev, pending]);
+        showPositionToast(
+          `${order.side === 'LONG' ? 'BUY' : 'SELL'} ${requestedType} placed on ${order.symbol.split(':')[1] || order.symbol} @ ${entryPrice.toFixed(decimals)}`,
+        );
+        return;
+      }
+    }
 
     const tradePayload: Omit<TradeRecord, 'id' | 'ownerId' | 'executedAt' | 'closedAt'> = {
       symbol: order.symbol,
@@ -3987,8 +4226,8 @@ export default function App() {
       entryPrice,
       exitPrice: 0,
       quantity,
-      stopLoss: order.stopLoss,
-      takeProfit: order.takeProfit,
+      stopLoss: cleanSl,
+      takeProfit: cleanTp,
       status: 'OPEN',
       pnl: 0,
       pnlPct: 0,
@@ -3996,12 +4235,16 @@ export default function App() {
       strategyId: activeStrategy?.id ?? '',
       strategyName: activeStrategy?.name ?? 'Manual Order Ticket',
       rationale: {
-        whyConsidered: `Direct ${order.side} paper order placed from chart order panel.`,
+        whyConsidered:
+          order.note || `Direct ${order.side} ${requestedType} paper order placed from chart.`,
         marketConditions: `RSI(14)=${marketAnalysis?.rsi14 ?? 'N/A'}, ATR%=${marketAnalysis?.atrPct ?? 'N/A'}.`,
         prevailingTrend: `${marketAnalysis?.trend ?? 'Intraday'} (${marketAnalysis?.periodChangePct ?? 0}% 2M).`,
-        entryReasoning: `Entry ${entryPrice} with SL ${order.stopLoss} and TP ${order.takeProfit} (${order.riskPct}% risk).`,
+        entryReasoning: `Entry ${entryPrice} with SL ${cleanSl || 'None'} and TP ${cleanTp || 'None'} (${order.riskPct}% risk).`,
       },
       tradeDate: sessionStatus?.tradeDateLocal ?? new Date().toISOString().slice(0, 10),
+      entryTime: latestSymBar?.time ?? Math.floor(Date.now() / 1000),
+      orderType: requestedType,
+      linkedDrawingId: order.linkedDrawingId,
     };
 
     if (user?.uid) {
@@ -4017,6 +4260,9 @@ export default function App() {
         ...prev,
       ]);
     }
+    showPositionToast(
+      `${order.side === 'LONG' ? 'BUY' : 'SELL'} ${order.symbol.split(':')[1] || order.symbol} filled @ ${entryPrice.toFixed(decimals)}`,
+    );
   };
 
   // Watchlists & Alerts CRUD
@@ -4401,6 +4647,8 @@ export default function App() {
 
   const handleCloseTrade = useCallback(
     async (trade: TradeRecord, exitPrice: number) => {
+      const symBars = barsByKey[`${trade.symbol}:${timeframe}`] ?? [];
+      const exitBarTime = symBars[symBars.length - 1]?.time ?? Math.floor(Date.now() / 1000);
       if (user?.uid) await closeTradeInFirestore(trade, exitPrice);
       else {
         const diff =
@@ -4412,14 +4660,326 @@ export default function App() {
         setTrades((prev) =>
           prev.map((t) =>
             t.id === trade.id
-              ? { ...t, status: 'CLOSED', exitPrice, pnl, pnlPct, closedAt: new Date().toISOString() }
+              ? {
+                  ...t,
+                  status: 'CLOSED',
+                  exitPrice,
+                  exitTime: exitBarTime,
+                  pnl,
+                  pnlPct,
+                  closedAt: new Date().toISOString(),
+                }
               : t,
           ),
+        );
+      }
+      if (trade.linkedDrawingId) {
+        setDrawings((prev) =>
+          prev.map((d) =>
+            d.id === trade.linkedDrawingId && d.p2
+              ? { ...d, p2: { ...d.p2, time: Math.max(d.p1.time + 60, exitBarTime) } }
+              : d,
+          ),
+        );
+      }
+    },
+    [user?.uid, barsByKey, timeframe],
+  );
+
+  // Interactive TradingView Chart Position Handlers (Close, Reverse, Drag TP/SL Brackets, Pending Orders)
+  const handleCloseChartPosition = useCallback(
+    (pos: ActivePositionOverlayItem) => {
+      if (pos.source === 'replay') {
+        const bar = activeBars[replayIndex];
+        const exitPx = bar?.close ?? pos.currentPrice;
+        let delta = 0;
+        setReplayTrades((prev) =>
+          prev.map((t) => {
+            if (t.id !== pos.id || t.status !== 'OPEN') return t;
+            const diff = t.side === 'LONG' ? exitPx - t.entryPrice : t.entryPrice - exitPx;
+            const pnl = Number((diff * t.quantity).toFixed(2));
+            delta += pnl;
+            return {
+              ...t,
+              status: 'CLOSED' as const,
+              exitTime: bar?.time ?? Math.floor(Date.now() / 1000),
+              exitPrice: exitPx,
+              pnl,
+              exitReason: 'MANUAL' as const,
+            };
+          }),
+        );
+        if (delta !== 0) setReplayEquity((eq) => Number((eq + delta).toFixed(2)));
+        showPositionToast(`Closed Replay ${pos.side} @ ${exitPx}`);
+        return;
+      }
+      if (pos.rawLiveTrade) {
+        void handleCloseTrade(pos.rawLiveTrade, pos.currentPrice);
+        showPositionToast(`Closed ${pos.side} ${pos.symbol.split(':')[1] || pos.symbol} @ ${pos.currentPrice}`);
+      }
+    },
+    [activeBars, replayIndex, handleCloseTrade, showPositionToast],
+  );
+
+  const handleModifyChartPositionBracket = useCallback(
+    (pos: ActivePositionOverlayItem, patch: { stopLoss?: number; takeProfit?: number }) => {
+      if (pos.source === 'replay') {
+        setReplayTrades((prev) =>
+          prev.map((t) =>
+            t.id === pos.id
+              ? {
+                  ...t,
+                  stopLoss: patch.stopLoss !== undefined ? patch.stopLoss : t.stopLoss,
+                  takeProfit: patch.takeProfit !== undefined ? patch.takeProfit : t.takeProfit,
+                }
+              : t,
+          ),
+        );
+      } else {
+        setTrades((prev) =>
+          prev.map((t) =>
+            t.id === pos.id
+              ? {
+                  ...t,
+                  stopLoss: patch.stopLoss !== undefined ? patch.stopLoss : t.stopLoss,
+                  takeProfit: patch.takeProfit !== undefined ? patch.takeProfit : t.takeProfit,
+                }
+              : t,
+          ),
+        );
+        if (user?.uid) {
+          void updateTradeBracketsInFirestore(pos.id, patch).catch(() => {});
+        }
+      }
+      // Keep any linked Long/Short Position drawing synchronized with dragged TP/SL
+      if (pos.linkedDrawingId) {
+        setDrawings((prev) =>
+          prev.map((d) => {
+            if (d.id !== pos.linkedDrawingId) return d;
+            const nextTp = patch.takeProfit !== undefined && patch.takeProfit > 0 ? patch.takeProfit : d.targetPrice;
+            const nextSl = patch.stopLoss !== undefined && patch.stopLoss > 0 ? patch.stopLoss : d.stopPrice;
+            return {
+              ...d,
+              targetPrice: nextTp,
+              stopPrice: nextSl,
+              p2: d.p2 && nextTp !== undefined ? { ...d.p2, price: nextTp } : d.p2,
+              p3: d.p3 && nextSl !== undefined ? { ...d.p3, price: nextSl } : d.p3,
+            };
+          }),
         );
       }
     },
     [user?.uid],
   );
+
+  const handleReverseChartPosition = useCallback(
+    (pos: ActivePositionOverlayItem) => {
+      const nextSide: 'LONG' | 'SHORT' = pos.side === 'LONG' ? 'SHORT' : 'LONG';
+      const curPx = pos.currentPrice;
+      const slDist = pos.stopLoss > 0 ? Math.abs(pos.entryPrice - pos.stopLoss) : curPx * 0.005;
+      const tpDist = pos.takeProfit > 0 ? Math.abs(pos.takeProfit - pos.entryPrice) : slDist * 2;
+      const nextSl = nextSide === 'LONG' ? curPx - slDist : curPx + slDist;
+      const nextTp = nextSide === 'LONG' ? curPx + tpDist : curPx - tpDist;
+      handleCloseChartPosition(pos);
+      if (pos.source === 'replay') {
+        handlePlaceReplayOrder({
+          side: nextSide,
+          orderType: 'MARKET',
+          stopLoss: nextSl,
+          takeProfit: nextTp,
+          riskPct: settings.riskPerTradePct || 1,
+        });
+      } else {
+        void handlePlacePaperOrder({
+          symbol: pos.symbol,
+          side: nextSide,
+          orderType: 'MARKET',
+          stopLoss: nextSl,
+          takeProfit: nextTp,
+          riskPct: settings.riskPerTradePct || 1,
+          note: `Reversed ${pos.side} to ${nextSide} from chart position bar.`,
+        }).catch((err) => {
+          showPositionToast(err instanceof Error ? err.message : 'Unable to reverse position.');
+        });
+      }
+    },
+    [handleCloseChartPosition, handlePlaceReplayOrder, handlePlacePaperOrder, settings.riskPerTradePct, showPositionToast],
+  );
+
+  const handleModifyPendingOrder = useCallback(
+    (
+      orderId: string,
+      patch: {
+        entryPrice?: number;
+        stopLoss?: number;
+        takeProfit?: number;
+        orderType?: 'LIMIT' | 'STOP';
+      },
+    ) => {
+      setPendingOrders((prev) =>
+        prev.map((o) => (o.id === orderId ? { ...o, ...patch } : o)),
+      );
+    },
+    [],
+  );
+
+  const handleCancelPendingOrder = useCallback(
+    (orderId: string) => {
+      setPendingOrders((prev) => prev.filter((o) => o.id !== orderId));
+      showPositionToast('Pending order cancelled');
+    },
+    [showPositionToast],
+  );
+
+  const handleCreateOrderFromPositionDrawing = useCallback(
+    (drawing: ChartDrawing) => {
+      if (drawing.tool !== 'long_pos' && drawing.tool !== 'short_pos') return;
+      const symMeta = symbols.find((s) => s.symbol === drawing.symbol);
+      const decimals = symMeta?.pricescale
+        ? Math.max(0, Math.min(6, Math.round(Math.log10(Math.max(1, symMeta.pricescale)))))
+        : drawing.symbol.startsWith('FX_IDC:')
+          ? drawing.symbol.includes('JPY')
+            ? 3
+            : 5
+          : 2;
+      const minMove = Math.pow(10, -decimals);
+      const symBars = barsByKey[`${drawing.symbol}:${timeframe}`] ?? activeBars;
+      const barStep =
+        symBars.length >= 2 ? Math.max(60, symBars[symBars.length - 1].time - symBars[symBars.length - 2].time) : 3600;
+      const m = resolvePositionMetrics(drawing, barStep, minMove);
+      const side: 'LONG' | 'SHORT' = m.isLong ? 'LONG' : 'SHORT';
+      const refPrice =
+        replayMode === 'playing'
+          ? currentReplayBar?.close ?? m.entryPrice
+          : currentPrices[drawing.symbol] ?? symBars[symBars.length - 1]?.close ?? m.entryPrice;
+      const inferredType = inferOrderTypeFromPrice(side, m.entryPrice, refPrice, minMove);
+
+      if (replayMode === 'playing') {
+        handlePlaceReplayOrder({
+          side,
+          orderType: inferredType,
+          entryPrice: m.entryPrice,
+          stopLoss: m.stopPrice,
+          takeProfit: m.targetPrice,
+          riskPct: m.riskPct || settings.riskPerTradePct || 1,
+          linkedDrawingId: drawing.id,
+        });
+      } else {
+        void handlePlacePaperOrder({
+          symbol: drawing.symbol,
+          side,
+          orderType: inferredType,
+          entryPrice: m.entryPrice,
+          stopLoss: m.stopPrice,
+          takeProfit: m.targetPrice,
+          riskPct: m.riskPct || settings.riskPerTradePct || 1,
+          linkedDrawingId: drawing.id,
+          note: `Created from ${m.isLong ? 'Long' : 'Short'} Position tool (1:${m.rr.toFixed(2)} R:R).`,
+        }).catch((err) => {
+          showPositionToast(err instanceof Error ? err.message : 'Unable to create order.');
+          setRightDrawer('order');
+        });
+      }
+    },
+    [
+      symbols,
+      barsByKey,
+      timeframe,
+      activeBars,
+      replayMode,
+      currentReplayBar?.close,
+      currentPrices,
+      handlePlaceReplayOrder,
+      handlePlacePaperOrder,
+      settings.riskPerTradePct,
+      showPositionToast,
+    ],
+  );
+
+  // Live Pending Limit/Stop Order Trigger Monitor
+  useEffect(() => {
+    if (replayMode !== 'idle') return;
+    const livePending = pendingOrders.filter((o) => o.mode === 'live');
+    if (livePending.length === 0) return;
+
+    for (const order of livePending) {
+      if (pendingOrderTriggerInFlightRef.current.has(order.id)) continue;
+      const symBars = barsByKey[`${order.symbol}:${timeframe}`] ?? [];
+      const lastBar = symBars[symBars.length - 1];
+      const livePrice = currentPrices[order.symbol] ?? lastBar?.close;
+      if (!livePrice || livePrice <= 0) continue;
+
+      const barLow = lastBar ? Math.min(lastBar.low, livePrice) : livePrice;
+      const barHigh = lastBar ? Math.max(lastBar.high, livePrice) : livePrice;
+      if (!evaluatePendingOrderTrigger(order, barLow, barHigh, livePrice)) continue;
+
+      pendingOrderTriggerInFlightRef.current.add(order.id);
+      setPendingOrders((prev) => prev.filter((o) => o.id !== order.id));
+
+      const tradePayload: Omit<TradeRecord, 'id' | 'ownerId' | 'executedAt' | 'closedAt'> = {
+        symbol: order.symbol,
+        market: order.market,
+        side: order.side,
+        entryPrice: order.entryPrice,
+        exitPrice: 0,
+        quantity: order.quantity,
+        stopLoss: order.stopLoss,
+        takeProfit: order.takeProfit,
+        status: 'OPEN',
+        pnl: 0,
+        pnlPct: 0,
+        session: sessionStatus?.currentPrimarySession ?? 'off_hours',
+        strategyId: activeStrategy?.id ?? '',
+        strategyName: activeStrategy?.name ?? `${order.orderType} Order`,
+        rationale: {
+          whyConsidered:
+            order.note || `${order.side} ${order.orderType} order triggered automatically @ ${order.entryPrice}.`,
+          marketConditions: `Triggered by live price ${livePrice}.`,
+          prevailingTrend: marketAnalysis?.trend ?? 'Intraday',
+          entryReasoning: `Pending ${order.side} ${order.orderType} filled @ ${order.entryPrice} (SL ${order.stopLoss || 'None'} / TP ${order.takeProfit || 'None'}).`,
+        },
+        tradeDate: sessionStatus?.tradeDateLocal ?? new Date().toISOString().slice(0, 10),
+        entryTime: lastBar?.time ?? Math.floor(Date.now() / 1000),
+        orderType: order.orderType,
+        linkedDrawingId: order.linkedDrawingId,
+      };
+
+      const commitTriggered = async () => {
+        try {
+          if (user?.uid) {
+            await createTradeInFirestore(user.uid, tradePayload);
+          } else {
+            setTrades((prev) => [
+              {
+                id: `trade-trig-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                ...tradePayload,
+                executedAt: new Date().toISOString(),
+                closedAt: new Date().toISOString(),
+              },
+              ...prev,
+            ]);
+          }
+          showPositionToast(
+            `${order.side === 'LONG' ? 'BUY' : 'SELL'} ${order.orderType} triggered on ${order.symbol.split(':')[1] || order.symbol} @ ${order.entryPrice}`,
+          );
+        } finally {
+          pendingOrderTriggerInFlightRef.current.delete(order.id);
+        }
+      };
+      void commitTriggered();
+    }
+  }, [
+    pendingOrders,
+    replayMode,
+    barsByKey,
+    timeframe,
+    currentPrices,
+    sessionStatus,
+    activeStrategy,
+    marketAnalysis?.trend,
+    user?.uid,
+    showPositionToast,
+  ]);
 
   // Autonomous SL/TP closing monitor for OPEN live paper trades
   useEffect(() => {
@@ -4436,8 +4996,12 @@ export default function App() {
 
       const barHigh = lastBar ? Math.max(lastBar.high, livePrice) : livePrice;
       const barLow = lastBar ? Math.min(lastBar.low, livePrice) : livePrice;
-      const hitSl = trade.side === 'LONG' ? barLow <= trade.stopLoss : barHigh >= trade.stopLoss;
-      const hitTp = trade.side === 'LONG' ? barHigh >= trade.takeProfit : barLow <= trade.takeProfit;
+      const hitSl =
+        trade.stopLoss > 0 &&
+        (trade.side === 'LONG' ? barLow <= trade.stopLoss : barHigh >= trade.stopLoss);
+      const hitTp =
+        trade.takeProfit > 0 &&
+        (trade.side === 'LONG' ? barHigh >= trade.takeProfit : barLow <= trade.takeProfit);
       if (!hitSl && !hitTp) continue;
 
       const exitPrice = hitSl ? trade.stopLoss : trade.takeProfit;
@@ -4530,19 +5094,27 @@ export default function App() {
     };
 
     const posTool = signal.side === 'LONG' ? 'long_pos' : 'short_pos';
+    const autoDrawId = `ai-auto-pos-${Date.now()}`;
     setDrawings((prev) => [
       ...prev,
       {
-        id: `ai-auto-pos-${Date.now()}`,
+        id: autoDrawId,
         symbol: activeSymbol,
         tool: posTool,
         p1: { time: lastBar.time, price: entryPrice },
         p2: { time: lastBar.time, price: takeProfit },
+        p3: { time: lastBar.time, price: stopLoss },
         points: [{ time: lastBar.time, price: stopLoss }],
+        targetPrice: takeProfit,
+        stopPrice: stopLoss,
+        accountSize: traderProfile.fictionalCapital || 200,
+        riskPct,
         color: signal.side === 'LONG' ? '#089981' : '#F23645',
         note: signal.reason,
       },
     ]);
+    tradePayload.entryTime = lastBar.time;
+    tradePayload.linkedDrawingId = autoDrawId;
 
     const persistAutoTrade = async () => {
       try {
@@ -4691,7 +5263,8 @@ export default function App() {
   const activeMeta = symbolMap.get(activeSymbol);
   const symbolShortName = activeMeta?.name || activeSymbol.split(':')[1] || activeSymbol;
   const activeSymbolDrawingsCount = drawings.filter((d) => d.symbol === activeSymbol).length;
-  const activeSymbolRedoCount = redoDrawings.filter((d) => d.symbol === activeSymbol).length;
+  const canUndoDrawing = drawingUndoStack.length > 0;
+  const canRedoDrawing = drawingRedoStack.length > 0;
 
   return (
     <div className="h-screen w-screen overflow-hidden flex flex-col gap-[4px] bg-[#EBEBEB] dark:bg-[#2A2E39] text-[#131722] dark:text-[#D1D4DC]">
@@ -4922,19 +5495,19 @@ export default function App() {
           {/* Undo / Redo */}
           <button
             type="button"
-            disabled={activeSymbolDrawingsCount === 0}
+            disabled={!canUndoDrawing}
             onClick={handleUndoDrawing}
-            title="Undo Drawing"
-            className="hidden lg:flex w-7 h-7 rounded items-center justify-center text-[#787B86] hover:text-[#131722] dark:hover:text-white hover:bg-[#F0F3FA] dark:hover:bg-[#2A2E39] disabled:opacity-35 shrink-0"
+            title="Undo Drawing (Ctrl+Z)"
+            className="hidden lg:flex w-7 h-7 rounded items-center justify-center text-[#787B86] hover:text-[#131722] dark:hover:text-white hover:bg-[#F0F3FA] dark:hover:bg-[#2A2E39] disabled:opacity-35 shrink-0 cursor-pointer disabled:cursor-not-allowed"
           >
             <Undo2 className="w-3.5 h-3.5" />
           </button>
           <button
             type="button"
-            disabled={activeSymbolRedoCount === 0}
+            disabled={!canRedoDrawing}
             onClick={handleRedoDrawing}
-            title="Redo Drawing"
-            className="hidden lg:flex w-7 h-7 rounded items-center justify-center text-[#787B86] hover:text-[#131722] dark:hover:text-white hover:bg-[#F0F3FA] dark:hover:bg-[#2A2E39] disabled:opacity-35 shrink-0"
+            title="Redo Drawing (Ctrl+Y)"
+            className="hidden lg:flex w-7 h-7 rounded items-center justify-center text-[#787B86] hover:text-[#131722] dark:hover:text-white hover:bg-[#F0F3FA] dark:hover:bg-[#2A2E39] disabled:opacity-35 shrink-0 cursor-pointer disabled:cursor-not-allowed"
           >
             <Redo2 className="w-3.5 h-3.5" />
           </button>
@@ -5659,8 +6232,8 @@ export default function App() {
                 <DrawingToolbar
                   activeTool={activeTool}
                   onSelectTool={setActiveTool}
-                  magnetMode={magnetEnabled}
-                  onToggleMagnet={() => setMagnetEnabled((v) => !v)}
+                  magnetMode={magnetMode}
+                  onChangeMagnetMode={setMagnetMode}
                   stayInDrawingMode={stayInDrawingMode}
                   onToggleStayInDrawingMode={() => setStayInDrawingMode((v) => !v)}
                   drawingsLocked={drawingsLocked}
@@ -5668,9 +6241,7 @@ export default function App() {
                   drawingsHidden={drawingsHidden}
                   onToggleHideDrawings={() => setDrawingsHidden((v) => !v)}
                   drawingsCount={activeSymbolDrawingsCount}
-                  onClearDrawings={() =>
-                    setDrawings((prev) => prev.filter((d) => d.symbol !== activeSymbol))
-                  }
+                  onClearDrawings={() => handleClearSymbolDrawings(activeSymbol)}
                   favoriteTools={favoriteTools}
                   onToggleFavoriteTool={(tool) =>
                     setFavoriteTools((prev) =>
@@ -5714,10 +6285,12 @@ export default function App() {
                   ))}
                   <button
                     type="button"
-                    title="Snap Magnet"
-                    onClick={() => setMagnetEnabled((v) => !v)}
+                    title={`Magnet Mode: ${magnetMode}`}
+                    onClick={() =>
+                      setMagnetMode((m) => (m === 'off' ? 'weak' : m === 'weak' ? 'strong' : 'off'))
+                    }
                     className={`h-7 px-2 rounded shrink-0 ${
-                      magnetEnabled ? 'bg-[#2962FF]/15 text-[#2962FF]' : 'text-[#787B86]'
+                      magnetMode !== 'off' ? 'bg-[#2962FF]/15 text-[#2962FF]' : 'text-[#787B86]'
                     }`}
                   >
                     <Magnet className="w-3.5 h-3.5" />
@@ -5934,34 +6507,112 @@ export default function App() {
                             onAddDrawing={handleAddDrawing}
                             onUpdateDrawing={handleUpdateDrawing}
                             onDeleteDrawing={handleDeleteDrawing}
-                            onClearDrawings={() =>
-                              setDrawings((prev) => prev.filter((d) => d.symbol !== pane.symbol))
-                            }
+                            onClearDrawings={() => handleClearSymbolDrawings(pane.symbol)}
                             onOpenSettingsModal={() => {
                               setIndicatorsModalTab('appearance');
                               setIndicatorsModalOpen(true);
                             }}
-                            onQuickOrder={(side) => {
+                            onQuickOrder={(side, clickedPrice) => {
                               setActiveTab('workspace');
-                              setRightDrawer('order');
-                              const px = currentPrices[pane.symbol] ?? fullPaneBars[fullPaneBars.length - 1]?.close ?? 0;
-                              const atr = marketAnalysis?.atr14 || px * 0.005;
-                              const sl = side === 'LONG' ? px - atr * 1.5 : px + atr * 1.5;
-                              const tp = side === 'LONG' ? px + atr * 3.0 : px - atr * 3.0;
-                              setAiOrderPreview({
-                                side,
-                                stopLoss: sl > 0 ? sl.toFixed(paneMeta?.pricescale && paneMeta.pricescale > 100 ? 5 : 2) : '',
-                                takeProfit: tp > 0 ? tp.toFixed(paneMeta?.pricescale && paneMeta.pricescale > 100 ? 5 : 2) : '',
-                                riskPct: settings.riskPerTradePct || 1,
-                                actionLabel: `Quick ${side === 'LONG' ? 'Buy' : 'Sell'} Order`,
-                                focusedControl: side === 'LONG' ? 'buy_btn' : 'sell_btn',
-                              });
+                              const isPaneReplay = pane.symbol === activeSymbol && replayMode === 'playing';
+                              const livePx = isPaneReplay
+                                ? (currentReplayBar?.close ?? fullPaneBars[fullPaneBars.length - 1]?.close ?? 0)
+                                : (currentPrices[pane.symbol] ?? fullPaneBars[fullPaneBars.length - 1]?.close ?? 0);
+                              if (!livePx || livePx <= 0) {
+                                setRightDrawer('order');
+                                return;
+                              }
+                              const dec = paneMeta?.pricescale
+                                ? Math.max(0, Math.min(6, Math.round(Math.log10(Math.max(1, paneMeta.pricescale)))))
+                                : pane.symbol.startsWith('FX_IDC:')
+                                  ? pane.symbol.includes('JPY')
+                                    ? 3
+                                    : 5
+                                  : 2;
+                              const minMv = Math.pow(10, -dec);
+                              const entryPx =
+                                typeof clickedPrice === 'number' && clickedPrice > 0
+                                  ? Number(clickedPrice.toFixed(dec))
+                                  : livePx;
+                              const orderType: OrderType =
+                                typeof clickedPrice === 'number' && clickedPrice > 0
+                                  ? inferOrderTypeFromPrice(side, entryPx, livePx, minMv)
+                                  : 'MARKET';
+                              const atr = Math.max(
+                                (pane.symbol === activeSymbol ? marketAnalysis?.atr14 : 0) || livePx * 0.004,
+                                minMv * 15,
+                              );
+                              const targetRr = Math.max(1, traderProfile.targetRr || 2);
+                              const slDist = atr * 1.5;
+                              const tpDist = slDist * targetRr;
+                              const sl = Number((side === 'LONG' ? entryPx - slDist : entryPx + slDist).toFixed(dec));
+                              const tp = Number((side === 'LONG' ? entryPx + tpDist : entryPx - tpDist).toFixed(dec));
+                              const riskPct = settings.riskPerTradePct || traderProfile.riskPerTradePct || 1;
+
+                              if (isPaneReplay) {
+                                handlePlaceReplayOrder({
+                                  side,
+                                  orderType,
+                                  entryPrice: entryPx,
+                                  stopLoss: sl,
+                                  takeProfit: tp,
+                                  riskPct,
+                                });
+                              } else {
+                                void handlePlacePaperOrder({
+                                  symbol: pane.symbol,
+                                  side,
+                                  orderType,
+                                  entryPrice: entryPx,
+                                  stopLoss: sl,
+                                  takeProfit: tp,
+                                  riskPct,
+                                  note: `Instant ${side} ${orderType} order from chart.`,
+                                }).catch((err) => {
+                                  showPositionToast(
+                                    err instanceof Error ? err.message : 'Order blocked by risk rules.',
+                                  );
+                                  setRightDrawer('order');
+                                  setAiOrderPreview({
+                                    side,
+                                    stopLoss: sl.toFixed(dec),
+                                    takeProfit: tp.toFixed(dec),
+                                    riskPct,
+                                    actionLabel: `Quick ${side === 'LONG' ? 'Buy' : 'Sell'} Order`,
+                                    focusedControl: side === 'LONG' ? 'buy_btn' : 'sell_btn',
+                                  });
+                                });
+                              }
                             }}
-                            magnetEnabled={magnetEnabled}
+                            pendingOrders={pendingOrders}
+                            accountBalance={
+                              pane.symbol === activeSymbol && replayMode === 'playing'
+                                ? replayEquity
+                                : traderProfile.fictionalCapital || 200
+                            }
+                            livePrice={
+                              pane.symbol === activeSymbol && replayMode === 'playing'
+                                ? (currentReplayBar?.close ?? fullPaneBars[fullPaneBars.length - 1]?.close)
+                                : (currentPrices[pane.symbol] ?? fullPaneBars[fullPaneBars.length - 1]?.close)
+                            }
+                            onClosePosition={handleCloseChartPosition}
+                            onReversePosition={handleReverseChartPosition}
+                            onModifyPositionBracket={handleModifyChartPositionBracket}
+                            onModifyPendingOrder={handleModifyPendingOrder}
+                            onCancelPendingOrder={handleCancelPendingOrder}
+                            onCreateOrderFromPosition={handleCreateOrderFromPositionDrawing}
+                            magnetEnabled={magnetMode !== 'off'}
+                            magnetMode={magnetMode}
                             stayInDrawingMode={stayInDrawingMode}
                             drawingsLocked={drawingsLocked}
                             onToggleLockDrawings={() => setDrawingsLocked((v) => !v)}
                             drawingsHidden={drawingsHidden}
+                            externalSelectedDrawingId={isFocused ? selectedDrawingId : null}
+                            onSelectedDrawingChange={isFocused ? setSelectedDrawingId : undefined}
+                            openSettingsDrawingId={isFocused ? openSettingsDrawingId : null}
+                            onClearOpenSettingsDrawingId={
+                              isFocused ? () => setOpenSettingsDrawingId(null) : undefined
+                            }
                             compact={layoutMode !== '1x1'}
                           />
                         )}
@@ -6001,14 +6652,17 @@ export default function App() {
                     setReplayMode('selecting');
                     setReplayTime(null);
                     setReplayTrades([]);
+                    setPendingOrders((prev) => prev.filter((o) => o.mode !== 'replay'));
                     setReplayEquity(replayStartingCapital);
                   }}
                   onFinishReplay={() => {
                     stopLiveAiReplay();
+                    setPendingOrders((prev) => prev.filter((o) => o.mode !== 'replay'));
                     handleFinishReplay();
                   }}
                   onExitReplay={() => {
                     stopLiveAiReplay();
+                    setPendingOrders((prev) => prev.filter((o) => o.mode !== 'replay'));
                     setReplayMode('idle');
                     setReplayTime(null);
                   }}
@@ -6034,6 +6688,8 @@ export default function App() {
                     activeStrategy={activeStrategy}
                     latestBacktest={latestBacktest}
                     trades={trades}
+                    pendingOrders={pendingOrders.filter((o) => o.mode === 'live')}
+                    startingCapital={traderProfile.fictionalCapital || 200}
                     currentPrices={currentPrices}
                     allowedMarkets={settings.allowedMarkets}
                     onToggleOpen={() => setBottomDockOpen((v) => !v)}
@@ -6046,6 +6702,7 @@ export default function App() {
                     onUpdateStrategyPineMeta={handleUpdateStrategyPineMeta}
                     onOpenFullBacktester={() => setActiveTab('backtester')}
                     onCloseTrade={handleCloseTrade}
+                    onCancelPendingOrder={handleCancelPendingOrder}
                     externalPineDraft={externalPineDraft}
                   />
                 ) : (
@@ -6134,6 +6791,8 @@ export default function App() {
                       replayEquity={replayEquity}
                       fictionalCapital={traderProfile.fictionalCapital}
                       openReplayTrade={openReplayTrade}
+                      pendingOrders={pendingOrders}
+                      onCancelPendingOrder={handleCancelPendingOrder}
                       onPlaceReplayOrder={handlePlaceReplayOrder}
                       onCloseReplayTrade={handleCloseOpenReplayTrade}
                       aiOrderPreview={aiOrderPreview}
@@ -6276,8 +6935,17 @@ export default function App() {
                         </div>
 
                         <div className="space-y-2">
-                          <div className="text-[11px] font-mono uppercase text-[#787B86]">
-                            Drawings on {symbolShortName} ({activeSymbolDrawingsCount})
+                          <div className="flex items-center justify-between text-[11px] font-mono uppercase text-[#787B86]">
+                            <span>Drawings on {symbolShortName} ({activeSymbolDrawingsCount})</span>
+                            {activeSymbolDrawingsCount > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => handleClearSymbolDrawings(activeSymbol)}
+                                className="text-[10.5px] normal-case font-sans text-[#F23645] hover:underline cursor-pointer"
+                              >
+                                Clear all
+                              </button>
+                            )}
                           </div>
                           {activeSymbolDrawingsCount === 0 ? (
                             <div className="text-[#787B86] text-[11px]">No drawings on this symbol.</div>
@@ -6285,20 +6953,91 @@ export default function App() {
                             <div className="divide-y divide-[#E0E3EB] dark:divide-[#2A2E39] border border-[#E0E3EB] dark:border-[#2A2E39] rounded">
                               {drawings
                                 .filter((d) => d.symbol === activeSymbol)
-                                .map((d) => (
-                                  <div key={d.id} className="px-2.5 py-1.5 flex items-center justify-between">
-                                    <span className="font-mono uppercase text-[11px]">
-                                      {d.tool.replace('_', ' ')} @ {d.p1.price}
-                                    </span>
-                                    <button
-                                      type="button"
-                                      onClick={() => handleDeleteDrawing(d.id)}
-                                      className="text-[#787B86] hover:text-[#F23645]"
+                                .map((d) => {
+                                  const isSel = selectedDrawingId === d.id;
+                                  return (
+                                    <div
+                                      key={d.id}
+                                      onClick={() => {
+                                        setActiveTool('cursor');
+                                        setSelectedDrawingId(d.id);
+                                      }}
+                                      className={`px-2 py-1.5 flex items-center justify-between gap-1.5 cursor-pointer transition-colors ${
+                                        isSel
+                                          ? 'bg-[#2962FF]/12 text-[#2962FF]'
+                                          : 'hover:bg-[#F0F3FA] dark:hover:bg-[#2A2E39]/60'
+                                      } ${d.hidden ? 'opacity-50' : ''}`}
                                     >
-                                      <Trash2 className="w-3.5 h-3.5" />
-                                    </button>
-                                  </div>
-                                ))}
+                                      <div className="min-w-0 flex items-center gap-1.5">
+                                        <span
+                                          className="w-2.5 h-2.5 rounded-full shrink-0 border border-black/15"
+                                          style={{ backgroundColor: d.color }}
+                                        />
+                                        <span className="font-mono uppercase text-[10.5px] truncate">
+                                          {d.tool.replace(/_/g, ' ')}
+                                          {d.text ? ` · ${d.text}` : ` @ ${d.p1.price}`}
+                                        </span>
+                                      </div>
+                                      <div
+                                        className="flex items-center gap-0.5 shrink-0"
+                                        onClick={(e) => e.stopPropagation()}
+                                      >
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            handleUpdateDrawing({ ...d, hidden: !d.hidden })
+                                          }
+                                          title={d.hidden ? 'Show drawing' : 'Hide drawing'}
+                                          className="p-1 rounded text-[#787B86] hover:text-[#131722] dark:hover:text-white cursor-pointer"
+                                        >
+                                          {d.hidden ? (
+                                            <EyeOff className="w-3 h-3" />
+                                          ) : (
+                                            <Eye className="w-3 h-3" />
+                                          )}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            handleUpdateDrawing({ ...d, locked: !d.locked })
+                                          }
+                                          title={d.locked ? 'Unlock drawing' : 'Lock drawing'}
+                                          className={`p-1 rounded cursor-pointer ${
+                                            d.locked
+                                              ? 'text-[#2962FF]'
+                                              : 'text-[#787B86] hover:text-[#131722] dark:hover:text-white'
+                                          }`}
+                                        >
+                                          {d.locked ? (
+                                            <Lock className="w-3 h-3" />
+                                          ) : (
+                                            <Unlock className="w-3 h-3" />
+                                          )}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setActiveTool('cursor');
+                                            setSelectedDrawingId(d.id);
+                                            setOpenSettingsDrawingId(d.id);
+                                          }}
+                                          title="Drawing settings"
+                                          className="p-1 rounded text-[#787B86] hover:text-[#131722] dark:hover:text-white cursor-pointer"
+                                        >
+                                          <Settings className="w-3 h-3" />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => handleDeleteDrawing(d.id)}
+                                          title="Delete drawing"
+                                          className="p-1 rounded text-[#787B86] hover:text-[#F23645] cursor-pointer"
+                                        >
+                                          <Trash2 className="w-3 h-3" />
+                                        </button>
+                                      </div>
+                                    </div>
+                                  );
+                                })}
                             </div>
                           )}
                         </div>
@@ -6751,10 +7490,18 @@ export default function App() {
           setReplayMode('selecting');
           setReplayTime(null);
           setReplayTrades([]);
+          setPendingOrders((prev) => prev.filter((o) => o.mode !== 'replay'));
           setReplayEquity(replayStartingCapital);
         }}
         onClose={() => setReplaySummaryOpen(false)}
       />
+
+      {/* Non-blocking TradingView Position / Order Execution Toast */}
+      {positionToast && (
+        <div className="pointer-events-none fixed top-12 left-1/2 -translate-x-1/2 z-[120] px-3.5 py-1.5 rounded-md bg-[#131722]/95 dark:bg-[#2A2E39]/98 text-white border border-white/15 shadow-xl text-xs font-medium tracking-tight">
+          {positionToast}
+        </div>
+      )}
     </div>
   );
 }

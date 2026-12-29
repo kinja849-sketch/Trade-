@@ -19,6 +19,8 @@ import { SymbolBadge, splitPricePipette } from './SymbolBadge';
 import type {
   CustomWatchlist,
   MarketAnalysisReport,
+  OrderType,
+  PendingOrder,
   PriceAlert,
   ReplayTrade,
   SessionStatusSnapshot,
@@ -53,6 +55,8 @@ interface WatchlistAlertsDockProps {
   onPlacePaperOrder: (order: {
     symbol: string;
     side: 'LONG' | 'SHORT';
+    orderType?: OrderType;
+    entryPrice?: number;
     stopLoss: number;
     takeProfit: number;
     riskPct: number;
@@ -62,8 +66,12 @@ interface WatchlistAlertsDockProps {
   replayEquity?: number;
   fictionalCapital?: number;
   openReplayTrade?: ReplayTrade | null;
+  pendingOrders?: PendingOrder[];
+  onCancelPendingOrder?: (orderId: string) => void;
   onPlaceReplayOrder?: (order: {
     side: 'LONG' | 'SHORT';
+    orderType?: OrderType;
+    entryPrice?: number;
     stopLoss: number;
     takeProfit: number;
     riskPct: number;
@@ -111,6 +119,8 @@ export function WatchlistAlertsDock({
   replayEquity = 200,
   fictionalCapital = 200,
   openReplayTrade = null,
+  pendingOrders = [],
+  onCancelPendingOrder,
   onPlaceReplayOrder,
   onCloseReplayTrade,
   aiOrderPreview = null,
@@ -139,6 +149,8 @@ export function WatchlistAlertsDock({
 
   // Order Ticket state
   const [orderSide, setOrderSide] = useState<'LONG' | 'SHORT'>('LONG');
+  const [orderType, setOrderType] = useState<OrderType>('MARKET');
+  const [customEntry, setCustomEntry] = useState('');
   const [orderRiskPct, setOrderRiskPct] = useState(settings.riskPerTradePct);
   const [customSl, setCustomSl] = useState('');
   const [customTp, setCustomTp] = useState('');
@@ -260,11 +272,28 @@ export function WatchlistAlertsDock({
   };
   const decimals = getDecimals(activeSymbol, activeMeta);
   const atr = Math.max(marketAnalysis?.atr14 || currentPrice * 0.008, currentPrice * 0.004);
+  const suggestedLimitEntry = Number(
+    (orderSide === 'LONG' ? currentPrice - atr * 0.6 : currentPrice + atr * 0.6).toFixed(decimals),
+  );
+  const suggestedStopEntry = Number(
+    (orderSide === 'LONG' ? currentPrice + atr * 0.6 : currentPrice - atr * 0.6).toFixed(decimals),
+  );
+  const effectiveEntry =
+    orderType === 'MARKET'
+      ? currentPrice
+      : Number(customEntry || (orderType === 'LIMIT' ? suggestedLimitEntry : suggestedStopEntry));
   const suggestedSl = Number(
-    (orderSide === 'LONG' ? currentPrice - atr * 1.5 : currentPrice + atr * 1.5).toFixed(decimals),
+    (orderSide === 'LONG' ? effectiveEntry - atr * 1.5 : effectiveEntry + atr * 1.5).toFixed(decimals),
   );
   const suggestedTp = Number(
-    (orderSide === 'LONG' ? currentPrice + atr * 3.0 : currentPrice - atr * 3.0).toFixed(decimals),
+    (orderSide === 'LONG' ? effectiveEntry + atr * 3.0 : effectiveEntry - atr * 3.0).toFixed(decimals),
+  );
+  const activeModePendingOrders = useMemo(
+    () =>
+      pendingOrders.filter(
+        (o) => o.symbol === activeSymbol && o.mode === (replayActive ? 'replay' : 'live'),
+      ),
+    [pendingOrders, activeSymbol, replayActive],
   );
 
   const handleCreateList = async (e: React.FormEvent) => {
@@ -308,24 +337,41 @@ export function WatchlistAlertsDock({
   const handleOrderSubmit = async () => {
     if (orderSubmitting || currentPrice <= 0) return;
     setOrderError(null);
+    const entry = orderType === 'MARKET' ? currentPrice : effectiveEntry;
+    if (!Number.isFinite(entry) || entry <= 0) {
+      setOrderError('Enter a valid trigger entry price.');
+      return;
+    }
     const sl = Number(customSl || suggestedSl);
     const tp = Number(customTp || suggestedTp);
 
+    if (orderSide === 'LONG' && sl > 0 && sl >= entry) {
+      setOrderError('Stop loss must be below entry price for a LONG order.');
+      return;
+    }
+    if (orderSide === 'SHORT' && sl > 0 && sl <= entry) {
+      setOrderError('Stop loss must be above entry price for a SHORT order.');
+      return;
+    }
+    if (orderSide === 'LONG' && tp > 0 && tp <= entry) {
+      setOrderError('Take profit must be above entry price for a LONG order.');
+      return;
+    }
+    if (orderSide === 'SHORT' && tp > 0 && tp >= entry) {
+      setOrderError('Take profit must be below entry price for a SHORT order.');
+      return;
+    }
+
     if (replayActive && onPlaceReplayOrder) {
-      if (orderSide === 'LONG' && sl >= currentPrice) {
-        setOrderError('Stop loss must be below entry price for a LONG order.');
-        return;
-      }
-      if (orderSide === 'SHORT' && sl <= currentPrice) {
-        setOrderError('Stop loss must be above entry price for a SHORT order.');
-        return;
-      }
       onPlaceReplayOrder({
         side: orderSide,
+        orderType,
+        entryPrice: entry,
         stopLoss: sl,
         takeProfit: tp,
         riskPct: orderRiskPct,
       });
+      setCustomEntry('');
       setCustomSl('');
       setCustomTp('');
       return;
@@ -336,10 +382,15 @@ export function WatchlistAlertsDock({
       await onPlacePaperOrder({
         symbol: activeSymbol,
         side: orderSide,
+        orderType,
+        entryPrice: entry,
         stopLoss: sl,
         takeProfit: tp,
         riskPct: orderRiskPct,
       });
+      setCustomEntry('');
+      setCustomSl('');
+      setCustomTp('');
     } catch (err) {
       setOrderError(err instanceof Error ? err.message : 'Order blocked.');
     } finally {
@@ -1066,7 +1117,46 @@ export function WatchlistAlertsDock({
             </button>
           </div>
 
+          {/* Order Type Selector: Market / Limit / Stop (TradingView Order Panel) */}
+          <div className="grid grid-cols-3 gap-1 p-0.5 rounded-md bg-[#F0F3FA] dark:bg-[#1E222D] border border-[#E0E3EB] dark:border-[#2A2E39]">
+            {(['MARKET', 'LIMIT', 'STOP'] as const).map((t) => (
+              <button
+                key={t}
+                type="button"
+                onClick={() => {
+                  setOrderType(t);
+                  setCustomEntry('');
+                  setOrderError(null);
+                }}
+                className={`py-1 rounded text-[11px] font-semibold transition-colors cursor-pointer ${
+                  orderType === t
+                    ? 'bg-white dark:bg-[#131722] text-[#2962FF] shadow-xs'
+                    : 'text-[#787B86] hover:text-[#131722] dark:hover:text-white'
+                }`}
+              >
+                {t === 'MARKET' ? 'Market' : t === 'LIMIT' ? 'Limit' : 'Stop'}
+              </button>
+            ))}
+          </div>
+
           <div className="space-y-2">
+            {orderType !== 'MARKET' && (
+              <label className="block space-y-1">
+                <span className="text-[11px] text-slate-500 dark:text-[#787B86]">
+                  {orderType === 'LIMIT' ? 'Limit Trigger Price' : 'Stop Trigger Price'} (Suggested{' '}
+                  {orderType === 'LIMIT' ? suggestedLimitEntry : suggestedStopEntry})
+                </span>
+                <input
+                  type="number"
+                  step="any"
+                  value={customEntry}
+                  onChange={(e) => setCustomEntry(e.target.value)}
+                  placeholder={String(orderType === 'LIMIT' ? suggestedLimitEntry : suggestedStopEntry)}
+                  className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-[#2A2E39] bg-slate-50 dark:bg-[#131722] font-mono tabular-nums text-[#2962FF]"
+                />
+              </label>
+            )}
+
             <label className="block space-y-1">
               <span className="text-[11px] text-slate-500 dark:text-[#787B86]">
                 Risk per Trade (% of ${activeEquity.toLocaleString(undefined, { maximumFractionDigits: 2 })} {replayActive ? 'Replay' : 'Practice'} Equity)
@@ -1109,6 +1199,39 @@ export function WatchlistAlertsDock({
                 className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-[#2A2E39] bg-slate-50 dark:bg-[#131722] font-mono tabular-nums text-[#089981]"
               />
             </label>
+
+            {/* Live Risk / Reward / Qty Preview */}
+            {effectiveEntry > 0 && (() => {
+              const slVal = Number(customSl || suggestedSl);
+              const tpVal = Number(customTp || suggestedTp);
+              const riskAmt = activeEquity * (orderRiskPct / 100);
+              const stopDist = Math.max(1e-6, Math.abs(effectiveEntry - slVal));
+              const rewardDist = Math.max(0, Math.abs(tpVal - effectiveEntry));
+              const qtyEst = riskAmt / stopDist;
+              const rrEst = stopDist > 0 ? rewardDist / stopDist : 0;
+              const rewardAmt = qtyEst * rewardDist;
+              return (
+                <div className="grid grid-cols-3 gap-1.5 rounded bg-[#F8FAFD] dark:bg-[#1E222D] border border-[#E0E3EB] dark:border-[#2A2E39] px-2 py-1.5 font-mono text-[10.5px] tabular-nums">
+                  <div>
+                    <div className="text-[9.5px] text-[#787B86]">QTY</div>
+                    <div className="font-semibold text-[#131722] dark:text-white">
+                      {qtyEst >= 100 ? Math.round(qtyEst).toLocaleString() : qtyEst.toFixed(2)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[9.5px] text-[#787B86]">RISK / REW</div>
+                    <div className="font-semibold">
+                      <span className="text-[#F23645]">-${riskAmt.toFixed(0)}</span>/
+                      <span className="text-[#089981]">+${rewardAmt.toFixed(0)}</span>
+                    </div>
+                  </div>
+                  <div className="text-right">
+                    <div className="text-[9.5px] text-[#787B86]">R:R</div>
+                    <div className="font-semibold text-[#2962FF]">1:{rrEst.toFixed(2)}</div>
+                  </div>
+                </div>
+              );
+            })()}
           </div>
 
           {orderError && (
@@ -1119,9 +1242,13 @@ export function WatchlistAlertsDock({
 
           <button
             type="button"
-            disabled={orderSubmitting || currentPrice <= 0 || (replayActive && Boolean(openReplayTrade))}
+            disabled={
+              orderSubmitting ||
+              currentPrice <= 0 ||
+              (replayActive && orderType === 'MARKET' && Boolean(openReplayTrade))
+            }
             onClick={handleOrderSubmit}
-            className={`w-full py-2 rounded font-semibold text-white transition-all disabled:opacity-50 ${
+            className={`w-full py-2 rounded font-semibold text-white transition-all disabled:opacity-50 cursor-pointer ${
               orderSide === 'LONG'
                 ? 'bg-[#089981] hover:bg-[#07806c]'
                 : 'bg-[#F23645] hover:bg-[#dc2a39]'
@@ -1130,11 +1257,45 @@ export function WatchlistAlertsDock({
             {orderSubmitting
               ? 'Submitting...'
               : replayActive
-                ? openReplayTrade
+                ? orderType === 'MARKET' && openReplayTrade
                   ? 'Close Current Trade First'
-                  : `Place Replay ${orderSide} Order`
-                : `Place ${orderSide} Market Order`}
+                  : `Place Replay ${orderSide === 'LONG' ? 'BUY' : 'SELL'} ${orderType}`
+                : `Place ${orderSide === 'LONG' ? 'BUY' : 'SELL'} ${orderType} Order`}
           </button>
+
+          {/* Active Pending Limit / Stop Orders on this Symbol */}
+          {activeModePendingOrders.length > 0 && (
+            <div className="space-y-1.5 pt-1 border-t border-[#E0E3EB] dark:border-[#2A2E39]">
+              <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[#787B86]">
+                Pending Orders ({activeModePendingOrders.length})
+              </div>
+              {activeModePendingOrders.map((ord) => (
+                <div
+                  key={ord.id}
+                  className="p-2 rounded border border-[#E0E3EB] dark:border-[#2A2E39] bg-[#F8FAFD] dark:bg-[#1E222D] flex items-center justify-between gap-2 font-mono text-[11px]"
+                >
+                  <div className="min-w-0">
+                    <div className={ord.side === 'LONG' ? 'text-[#2962FF] font-semibold' : 'text-[#F23645] font-semibold'}>
+                      {ord.side === 'LONG' ? 'BUY' : 'SELL'} {ord.orderType} @ {ord.entryPrice.toFixed(decimals)}
+                    </div>
+                    <div className="text-[10px] text-[#787B86] truncate">
+                      Qty {ord.quantity} · SL {ord.stopLoss > 0 ? ord.stopLoss.toFixed(decimals) : '—'} · TP {ord.takeProfit > 0 ? ord.takeProfit.toFixed(decimals) : '—'}
+                    </div>
+                  </div>
+                  {onCancelPendingOrder && (
+                    <button
+                      type="button"
+                      onClick={() => onCancelPendingOrder(ord.id)}
+                      title="Cancel order"
+                      className="p-1 rounded text-[#787B86] hover:text-white hover:bg-[#F23645] transition-colors shrink-0 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
 
           <div className="p-2.5 rounded border border-slate-200 dark:border-[#2A2E39] bg-slate-50 dark:bg-[#131722] space-y-1 text-[11px] text-slate-600 dark:text-[#B2B5BE]">
             <div className="flex items-center gap-1 font-semibold text-slate-900 dark:text-white">

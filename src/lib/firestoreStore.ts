@@ -2253,6 +2253,27 @@ export async function closeTradeInFirestore(
   }
 }
 
+export async function updateTradeBracketsInFirestore(
+  tradeId: string,
+  patch: { stopLoss?: number; takeProfit?: number },
+): Promise<void> {
+  const path = `trades/${tradeId}`;
+  const payload: Record<string, number> = {};
+  if (typeof patch.stopLoss === 'number' && Number.isFinite(patch.stopLoss)) {
+    payload.stopLoss = Number(patch.stopLoss);
+  }
+  if (typeof patch.takeProfit === 'number' && Number.isFinite(patch.takeProfit)) {
+    payload.takeProfit = Number(patch.takeProfit);
+  }
+  if (Object.keys(payload).length === 0) return;
+
+  try {
+    await updateDoc(doc(db, 'trades', tradeId), payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
 export function buildBacktestFirestorePayload(
   uid: string,
   bt: BacktestResult,

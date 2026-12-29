@@ -223,7 +223,7 @@ export async function runSimpleConversationalTurn(params: {
     adapter.invokeStructured({
       agentId: 'master_orchestrator',
       stage: '00',
-      model: 'gemini-helium',
+      model: 'gemini-3.5-flash-lite',
       systemInstruction: `You are StratView AI Assistant. Answer concisely in clean plain paragraphs without markdown symbols (*, #, \`\`\`), bullets, or emojis.
 Do NOT invent unrequested EMAs or indicators unless asked.
 If the trader asks about general trading concepts, market hours, or location, answer directly and accurately.`,
@@ -368,7 +368,7 @@ export async function runTraderMethodologyQaTurn(params: {
     adapter.invokeStructured({
       agentId: 'methodology_reconstruction',
       stage: '02',
-      model: 'gemini-helium',
+      model: 'gemini-3.5-flash-lite',
       systemInstruction: `You are Agent 02 — Methodology Reconstruction Agent answering a trader-specific methodology question.
 STRICT ISOLATION RULE: Answer ONLY using the target trader's (${lookup.targetTraderName}, ID: ${lookup.targetTraderId}) isolated glossary and active strategy operational definitions supplied below.
 If foundInTargetTrader is false or the requested term is absent/GAP_UNSPECIFIED in this trader's data, state clearly that this trader has NOT explicitly defined the term and DO NOT import standard textbook definitions or unrelated traders' definitions.

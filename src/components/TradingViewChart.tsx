@@ -47,6 +47,27 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { SymbolBadge, splitPricePipette } from './SymbolBadge';
+import { renderDrawingToolIcon } from './DrawingToolbar';
+import { DrawingSvgLayer, type EditHandleMode } from './DrawingSvgLayer';
+import { DrawingContextMenu, DrawingFloatingToolbar } from './DrawingFloatingToolbar';
+import { DrawingSettingsModal } from './DrawingSettingsModal';
+import { PositionOverlayLayer } from './PositionOverlayLayer';
+import {
+  buildActivePositionItem,
+  inferOrderTypeFromPrice,
+  type ActivePositionOverlayItem,
+} from '../lib/positionEngine';
+import {
+  DRAWING_TOOL_META,
+  DrawingAxisSyncPrimitive,
+  applyShiftAngleSnap,
+  getEffectiveToolDefaults,
+  isDrawingVisibleOnTimeframe,
+  resolveMagnetSnap,
+  resolvePositionMetrics,
+  type ActiveDrawingTool,
+  type AxisBadgeItem,
+} from '../lib/drawingEngine';
 import {
   MARKET_SESSION_RULES,
   getPrimarySessionAtTime,
@@ -78,9 +99,11 @@ import {
   type ComputedCustomStudy,
   type DrawingToolType,
   type IndicatorOverlayData,
+  type MagnetMode,
   type MarketDataProvenance,
   type MarketHourStatus,
   type OHLCVBar,
+  type PendingOrder,
   type ReplayTrade,
   type Timeframe,
   type TradeRecord,
@@ -404,12 +427,37 @@ interface TradingViewChartProps {
   onDeleteDrawing?: (id: string) => void;
   onClearDrawings?: () => void;
   onOpenSettingsModal?: () => void;
-  onQuickOrder?: (side: 'LONG' | 'SHORT') => void;
+  onQuickOrder?: (side: 'LONG' | 'SHORT', price?: number) => void;
+  pendingOrders?: PendingOrder[];
+  accountBalance?: number;
+  livePrice?: number;
+  onClosePosition?: (pos: ActivePositionOverlayItem) => void;
+  onReversePosition?: (pos: ActivePositionOverlayItem) => void;
+  onModifyPositionBracket?: (
+    pos: ActivePositionOverlayItem,
+    patch: { stopLoss?: number; takeProfit?: number },
+  ) => void;
+  onModifyPendingOrder?: (
+    orderId: string,
+    patch: {
+      entryPrice?: number;
+      stopLoss?: number;
+      takeProfit?: number;
+      orderType?: 'LIMIT' | 'STOP';
+    },
+  ) => void;
+  onCancelPendingOrder?: (orderId: string) => void;
+  onCreateOrderFromPosition?: (drawing: ChartDrawing) => void;
   magnetEnabled?: boolean;
+  magnetMode?: MagnetMode;
   stayInDrawingMode?: boolean;
   drawingsLocked?: boolean;
   onToggleLockDrawings?: () => void;
   drawingsHidden?: boolean;
+  externalSelectedDrawingId?: string | null;
+  onSelectedDrawingChange?: (id: string | null) => void;
+  openSettingsDrawingId?: string | null;
+  onClearOpenSettingsDrawingId?: () => void;
   compact?: boolean;
 }
 
@@ -541,28 +589,6 @@ function fmtPrice(value: number, precision: number): string {
   return value.toFixed(precision);
 }
 
-const SINGLE_CLICK_TOOLS: ReadonlySet<DrawingToolType> = new Set([
-  'horizontal',
-  'horizontal_ray',
-  'vertical',
-  'cross_line',
-  'text',
-  'callout',
-  'price_label',
-  'marker',
-]);
-
-const TV_DRAWING_COLORS = [
-  '#2962FF',
-  '#089981',
-  '#F23645',
-  '#F59E0B',
-  '#7E57C2',
-  '#06B6D4',
-  '#D1D4DC',
-  '#131722',
-];
-
 const TV_TIMEZONES: Array<{ id: string; label: string; offset: string }> = [
   { id: 'Etc/UTC', label: 'UTC', offset: 'UTC' },
   { id: 'America/New_York', label: 'New York', offset: 'UTC-5' },
@@ -576,15 +602,6 @@ const TV_TIMEZONES: Array<{ id: string; label: string; offset: string }> = [
   { id: 'Asia/Tokyo', label: 'Tokyo', offset: 'UTC+9' },
   { id: 'Australia/Sydney', label: 'Sydney', offset: 'UTC+11' },
 ];
-
-function getToolColor(tool: Exclude<DrawingToolType, 'cursor' | 'zoom'>, darkMode: boolean): string {
-  if (tool === 'long_pos') return '#089981';
-  if (tool === 'short_pos') return '#F23645';
-  if (tool === 'marker' || tool === 'fib' || tool === 'fib_ext' || tool === 'highlighter') return '#F59E0B';
-  if (tool === 'pattern') return '#7E57C2';
-  if (tool === 'text' || tool === 'callout') return darkMode ? '#D1D4DC' : '#131722';
-  return '#2962FF';
-}
 
 export function TradingViewChart({
   symbol,
@@ -646,11 +663,25 @@ export function TradingViewChart({
   favoriteTools = [],
   showFavoritesToolbar = false,
   onQuickOrder,
+  pendingOrders = [],
+  accountBalance = 200,
+  livePrice: livePriceProp,
+  onClosePosition,
+  onReversePosition,
+  onModifyPositionBracket,
+  onModifyPendingOrder,
+  onCancelPendingOrder,
+  onCreateOrderFromPosition,
   magnetEnabled = false,
+  magnetMode: magnetModeProp,
   stayInDrawingMode = false,
   drawingsLocked: lockedProp,
   onToggleLockDrawings,
   drawingsHidden = false,
+  externalSelectedDrawingId,
+  onSelectedDrawingChange,
+  openSettingsDrawingId,
+  onClearOpenSettingsDrawingId,
   compact = false,
 }: TradingViewChartProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -686,24 +717,43 @@ export function TradingViewChart({
 
   const editDragRef = useRef<{
     drawing: ChartDrawing;
-    mode: 'p1' | 'p2' | 'move';
+    mode: EditHandleMode;
     grabAnchor: AnchorPoint;
     moved: boolean;
   } | null>(null);
 
+  const axisPrimitiveRef = useRef<DrawingAxisSyncPrimitive | null>(null);
+  const axisBadgesGetterRef = useRef<{
+    price: () => AxisBadgeItem[];
+    time: () => AxisBadgeItem[];
+  }>({ price: () => [], time: () => [] });
+
   const [hoveredBar, setHoveredBar] = useState<OHLCVBar | null>(null);
   const [hoverPoint, setHoverPoint] = useState<{ x: number; y: number } | null>(null);
   const [cursorAnchor, setCursorAnchor] = useState<AnchorPoint | null>(null);
-  const [pendingPoint, setPendingPoint] = useState<AnchorPoint | null>(null);
+  const [magnetSnapPoint, setMagnetSnapPoint] = useState<{ x: number; y: number } | null>(null);
+  const [pendingPoints, setPendingPoints] = useState<AnchorPoint[]>([]);
   const [dragPreview, setDragPreview] = useState<{ p1: AnchorPoint; p2: AnchorPoint } | null>(null);
-  const [editPreview, setEditPreview] = useState<{
-    id: string;
-    p1: AnchorPoint;
-    p2?: AnchorPoint;
-    points?: AnchorPoint[];
-  } | null>(null);
+  const [tempMeasureDrawing, setTempMeasureDrawing] = useState<ChartDrawing | null>(null);
+  const [editPreview, setEditPreview] = useState<ChartDrawing | null>(null);
   const [brushDraftPoints, setBrushDraftPoints] = useState<AnchorPoint[]>([]);
-  const [selectedDrawingId, setSelectedDrawingId] = useState<string | null>(null);
+  const [internalSelectedDrawingId, setInternalSelectedDrawingId] = useState<string | null>(null);
+  const selectedDrawingId =
+    externalSelectedDrawingId !== undefined ? externalSelectedDrawingId : internalSelectedDrawingId;
+  const setSelectedDrawingId = useCallback(
+    (id: string | null) => {
+      setInternalSelectedDrawingId(id);
+      onSelectedDrawingChange?.(id);
+    },
+    [onSelectedDrawingChange],
+  );
+  const [hoveredDrawingId, setHoveredDrawingId] = useState<string | null>(null);
+  const [settingsDrawingId, setSettingsDrawingId] = useState<string | null>(null);
+  const [drawingContextMenu, setDrawingContextMenu] = useState<{
+    x: number;
+    y: number;
+    drawing: ChartDrawing;
+  } | null>(null);
   const [selectedBacktestTradeId, setSelectedBacktestTradeId] = useState<string | null>(null);
   const [mtfLayers, setMtfLayers] = useState({
     activeZones: true,
@@ -714,7 +764,6 @@ export function TradingViewChart({
     executedTrades: true,
   });
   const [localLocked, setLocalLocked] = useState(false);
-  const [strokeWidth, setStrokeWidth] = useState<1 | 2>(2);
   const [renderTick, setRenderTick] = useState(0);
   const [chartInstanceVersion, setChartInstanceVersion] = useState(0);
   const bumpRafRef = useRef<number | null>(null);
@@ -734,12 +783,13 @@ export function TradingViewChart({
   const [jumpDateOpen, setJumpDateOpen] = useState(false);
   const [jumpDateValue, setJumpDateValue] = useState('');
   const [textDraft, setTextDraft] = useState<{
-    time: number;
-    price: number;
+    editDrawingId?: string;
+    p1: AnchorPoint;
+    p2?: AnchorPoint;
     x: number;
     y: number;
     value: string;
-    tool?: 'text' | 'callout';
+    tool: 'text' | 'callout';
   } | null>(null);
   const [legendCollapsed, setLegendCollapsed] = useState(false);
   const [scaleMenuOpen, setScaleMenuOpen] = useState(false);
@@ -758,18 +808,53 @@ export function TradingViewChart({
   const onLoadMoreHistoryRef = useRef(onLoadMoreHistory);
   onLoadMoreHistoryRef.current = onLoadMoreHistory;
 
+  const effectiveMagnetMode: MagnetMode = magnetModeProp ?? (magnetEnabled ? 'weak' : 'off');
   const drawingsLocked = lockedProp ?? localLocked;
-  const toggleLocked = onToggleLockDrawings ?? (() => setLocalLocked((v) => !v));
 
   const precision = useMemo(() => getPricePrecision(pricescale), [pricescale]);
   const minMove = useMemo(() => Math.pow(10, -precision), [precision]);
 
   const latestBar = bars[bars.length - 1] ?? null;
   const displayBar = hoveredBar ?? latestBar;
+  const effectiveLivePrice =
+    replayActive
+      ? latestBar?.close ?? 0
+      : typeof livePriceProp === 'number' && livePriceProp > 0
+        ? livePriceProp
+        : latestBar?.close ?? 0;
+
+  // Unified TradingView active open positions & pending orders for this pane
+  const activeOverlayPositions = useMemo(() => {
+    if (replayActive) {
+      return replayTrades
+        .filter((rt) => rt.status === 'OPEN' && rt.symbol === symbol)
+        .map((rt) => buildActivePositionItem({ source: 'replay', data: rt }, effectiveLivePrice, accountBalance));
+    }
+    return trades
+      .filter((t) => t.status === 'OPEN' && t.symbol === symbol)
+      .map((t) => buildActivePositionItem({ source: 'live', data: t }, effectiveLivePrice, accountBalance));
+  }, [replayActive, replayTrades, trades, symbol, effectiveLivePrice, accountBalance]);
+
+  const symbolPendingOrders = useMemo(() => {
+    const mode = replayActive ? 'replay' : 'live';
+    return pendingOrders.filter((o) => o.symbol === symbol && o.mode === mode);
+  }, [pendingOrders, symbol, replayActive]);
   const symbolDrawings = useMemo(
-    () => (drawingsHidden ? [] : drawings.filter((d) => d.symbol === symbol && !d.hidden)),
-    [drawings, symbol, drawingsHidden],
+    () =>
+      drawingsHidden
+        ? []
+        : drawings.filter((d) => d.symbol === symbol && isDrawingVisibleOnTimeframe(d, timeframe)),
+    [drawings, symbol, drawingsHidden, timeframe],
   );
+
+  // Sync external "open settings" trigger from Object Tree
+  useEffect(() => {
+    if (openSettingsDrawingId) {
+      setSelectedDrawingId(openSettingsDrawingId);
+      setSettingsDrawingId(openSettingsDrawingId);
+      onClearOpenSettingsDrawingId?.();
+    }
+  }, [openSettingsDrawingId, onClearOpenSettingsDrawingId, setSelectedDrawingId]);
 
   // Median bar duration in seconds for accurate whitespace / cross-timeframe projection
   const barStepSec = useMemo(() => {
@@ -1267,35 +1352,126 @@ export function TradingViewChart({
 
   // Reset pending drawing drafts on tool or symbol change
   useEffect(() => {
-    setPendingPoint(null);
+    setPendingPoints([]);
     setDragPreview(null);
     setBrushDraftPoints([]);
     setTextDraft(null);
+    setMagnetSnapPoint(null);
+    setDrawingContextMenu(null);
+    if (activeTool !== 'ruler') {
+      setTempMeasureDrawing(null);
+    }
     dragSessionRef.current = null;
   }, [activeTool, symbol]);
 
-  // Keyboard shortcuts: Escape cancels in-progress drawing; Delete/Backspace deletes selected drawing
+  // Helper to commit a multi-point Path drawing (on double-click or Enter)
+  const commitMultiPointPath = useCallback(() => {
+    if (activeTool !== 'path' || pendingPoints.length < 2 || !onAddDrawing) return;
+    const defaults = getEffectiveToolDefaults('path', darkMode);
+    const created: ChartDrawing = {
+      ...defaults,
+      id: `drw-${Date.now()}`,
+      symbol,
+      tool: 'path',
+      p1: pendingPoints[0],
+      p2: pendingPoints[pendingPoints.length - 1],
+      points: pendingPoints,
+      color: defaults.color ?? '#2962FF',
+    };
+    onAddDrawing(created);
+    setSelectedDrawingId(created.id);
+    setPendingPoints([]);
+    if (!stayInDrawingMode && onSelectTool) onSelectTool('cursor');
+  }, [activeTool, pendingPoints, onAddDrawing, darkMode, symbol, setSelectedDrawingId, stayInDrawingMode, onSelectTool]);
+
+  const handleCloneDrawing = useCallback(
+    (source: ChartDrawing) => {
+      if (!onAddDrawing) return;
+      const offsetP = Math.max(minMove * 10, source.p1.price * 0.002);
+      const shiftPt = (pt: AnchorPoint): AnchorPoint => ({
+        time: pt.time + barStepSec * 2,
+        price: Number((pt.price + offsetP).toFixed(precision)),
+      });
+      const cloned: ChartDrawing = {
+        ...source,
+        id: `drw-${Date.now()}`,
+        locked: false,
+        hidden: false,
+        p1: shiftPt(source.p1),
+        p2: source.p2 ? shiftPt(source.p2) : undefined,
+        p3: source.p3 ? shiftPt(source.p3) : undefined,
+        points: source.points ? source.points.map(shiftPt) : undefined,
+        targetPrice:
+          typeof source.targetPrice === 'number'
+            ? Number((source.targetPrice + offsetP).toFixed(precision))
+            : undefined,
+        stopPrice:
+          typeof source.stopPrice === 'number'
+            ? Number((source.stopPrice + offsetP).toFixed(precision))
+            : undefined,
+      };
+      onAddDrawing(cloned);
+      setSelectedDrawingId(cloned.id);
+    },
+    [onAddDrawing, minMove, barStepSec, precision, setSelectedDrawingId],
+  );
+
+  // Keyboard shortcuts: Escape cancels in-progress drawing/deselects; Enter finishes Path; Delete removes selected; Ctrl+D clones
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')) return;
 
       if (e.key === 'Escape') {
-        setPendingPoint(null);
-        setDragPreview(null);
-        setBrushDraftPoints([]);
-        setTextDraft(null);
-        setSelectedDrawingId(null);
-        dragSessionRef.current = null;
+        if (pendingPoints.length > 0 || brushDraftPoints.length > 0 || textDraft || tempMeasureDrawing) {
+          setPendingPoints([]);
+          setDragPreview(null);
+          setBrushDraftPoints([]);
+          setTextDraft(null);
+          setTempMeasureDrawing(null);
+          setMagnetSnapPoint(null);
+          dragSessionRef.current = null;
+        } else if (activeTool !== 'cursor') {
+          onSelectTool?.('cursor');
+        } else {
+          setSelectedDrawingId(null);
+          setDrawingContextMenu(null);
+        }
+      } else if (e.key === 'Enter' && activeTool === 'path' && pendingPoints.length >= 2) {
+        e.preventDefault();
+        commitMultiPointPath();
       } else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedDrawingId && onDeleteDrawing) {
+        const targetDrawing = symbolDrawings.find((d) => d.id === selectedDrawingId);
+        if (targetDrawing?.locked || drawingsLocked) return;
         e.preventDefault();
         onDeleteDrawing(selectedDrawingId);
         setSelectedDrawingId(null);
+        setSettingsDrawingId((curr) => (curr === selectedDrawingId ? null : curr));
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'd' && selectedDrawingId) {
+        const targetDrawing = symbolDrawings.find((d) => d.id === selectedDrawingId);
+        if (targetDrawing) {
+          e.preventDefault();
+          handleCloneDrawing(targetDrawing);
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectedDrawingId, onDeleteDrawing]);
+  }, [
+    pendingPoints,
+    brushDraftPoints,
+    textDraft,
+    tempMeasureDrawing,
+    activeTool,
+    onSelectTool,
+    commitMultiPointPath,
+    selectedDrawingId,
+    onDeleteDrawing,
+    setSelectedDrawingId,
+    symbolDrawings,
+    drawingsLocked,
+    handleCloneDrawing,
+  ]);
 
   // Lock chart drag-panning whenever a drawing tool OR active drawing-edit drag is active
   useEffect(() => {
@@ -1472,6 +1648,16 @@ export function TradingViewChart({
     }
 
     markersPluginRef.current = createSeriesMarkers(mainSeries, []);
+
+    // Attach Lightweight Charts v5 ISeriesPrimitive for zero-drift X/Y sync (including vertical price-scale drag!) + native axis badges
+    const axisPrimitive = new DrawingAxisSyncPrimitive({
+      getPriceAxisBadges: () => axisBadgesGetterRef.current.price(),
+      getTimeAxisBadges: () => axisBadgesGetterRef.current.time(),
+      onViewportChanged: scheduleOverlaySync,
+    });
+    mainSeries.attachPrimitive(axisPrimitive);
+    axisPrimitiveRef.current = axisPrimitive;
+
     setChartInstanceVersion((v) => v + 1);
 
     chart.subscribeCrosshairMove((param) => {
@@ -1550,6 +1736,14 @@ export function TradingViewChart({
       if (bumpRafRef.current !== null) {
         window.cancelAnimationFrame(bumpRafRef.current);
         bumpRafRef.current = null;
+      }
+      if (axisPrimitiveRef.current && mainSeriesRef.current) {
+        try {
+          mainSeriesRef.current.detachPrimitive(axisPrimitiveRef.current);
+        } catch {
+          // ignore if already detached
+        }
+        axisPrimitiveRef.current = null;
       }
       overlaySeriesRef.current = [];
       priceLinesRef.current = [];
@@ -2284,9 +2478,9 @@ export function TradingViewChart({
       markers.push({
         time: rt.entryTime as UTCTimestamp,
         position: rt.side === 'LONG' ? 'belowBar' : 'aboveBar',
-        color: rt.side === 'LONG' ? '#089981' : '#F23645',
+        color: rt.side === 'LONG' ? '#2962FF' : '#F23645',
         shape: rt.side === 'LONG' ? 'arrowUp' : 'arrowDown',
-        text: rt.side === 'LONG' ? 'SIM B' : 'SIM S',
+        text: rt.side === 'LONG' ? 'BUY' : 'SELL',
       });
       if (rt.status === 'CLOSED' && rt.exitTime) {
         markers.push({
@@ -2294,74 +2488,58 @@ export function TradingViewChart({
           position: rt.side === 'LONG' ? 'aboveBar' : 'belowBar',
           color: rt.pnl >= 0 ? '#089981' : '#F23645',
           shape: 'square',
-          text: `${rt.pnl >= 0 ? '+' : ''}$${rt.pnl.toFixed(0)}`,
+          text: `${rt.pnl >= 0 ? '+' : ''}$${rt.pnl.toFixed(2)}`,
         });
-      }
-      if (rt.status === 'OPEN') {
-        priceLinesRef.current.push(
-          mainSeries.createPriceLine({
-            price: rt.entryPrice,
-            color: '#2962FF',
-            lineWidth: 2,
-            lineStyle: 0,
-            axisLabelVisible: true,
-            title: `REPLAY ${rt.side}`,
-          }),
-          mainSeries.createPriceLine({
-            price: rt.stopLoss,
-            color: '#F23645',
-            lineWidth: 1,
-            lineStyle: 0,
-            axisLabelVisible: true,
-            title: 'SL',
-          }),
-          mainSeries.createPriceLine({
-            price: rt.takeProfit,
-            color: '#089981',
-            lineWidth: 1,
-            lineStyle: 0,
-            axisLabelVisible: true,
-            title: 'TP',
-          }),
-        );
       }
     }
 
-    const symbolTrades = trades.filter((t) => t.symbol === symbol && t.status === 'OPEN');
-    for (const t of symbolTrades) {
-      priceLinesRef.current.push(
-        mainSeries.createPriceLine({
-          price: t.entryPrice,
-          color: '#2962FF',
-          lineWidth: 2,
-          lineStyle: 0,
-          axisLabelVisible: true,
-          title: `${t.side} ENTRY`,
-        }),
-      );
-      if (t.stopLoss > 0) {
-        priceLinesRef.current.push(
-          mainSeries.createPriceLine({
-            price: t.stopLoss,
-            color: '#F23645',
-            lineWidth: 1,
-            lineStyle: 0,
-            axisLabelVisible: true,
-            title: 'SL',
-          }),
-        );
-      }
-      if (t.takeProfit > 0) {
-        priceLinesRef.current.push(
-          mainSeries.createPriceLine({
-            price: t.takeProfit,
-            color: '#089981',
-            lineWidth: 1,
-            lineStyle: 0,
-            axisLabelVisible: true,
-            title: 'TP',
-          }),
-        );
+    // Execution arrows & exit badges for live/paper trades on this symbol (TradingView parity)
+    if (!replayActive && bars.length > 0) {
+      const snapToBarTime = (tsSec: number): number | null => {
+        if (!Number.isFinite(tsSec) || tsSec <= 0) return null;
+        if (tsSec < bars[0].time - 86400 * 7) return null;
+        let lo = 0;
+        let hi = bars.length - 1;
+        while (lo <= hi) {
+          const mid = (lo + hi) >> 1;
+          if (bars[mid].time < tsSec) lo = mid + 1;
+          else hi = mid - 1;
+        }
+        const idxR = Math.min(bars.length - 1, Math.max(0, lo));
+        const idxL = Math.max(0, idxR - 1);
+        return Math.abs(bars[idxL].time - tsSec) <= Math.abs(bars[idxR].time - tsSec)
+          ? bars[idxL].time
+          : bars[idxR].time;
+      };
+
+      const symbolAllTrades = trades.filter((t) => t.symbol === symbol);
+      for (const t of symbolAllTrades) {
+        const rawEntryTs =
+          t.entryTime ?? Math.floor((Date.parse(t.executedAt) || 0) / 1000);
+        const entryBarTime = snapToBarTime(rawEntryTs);
+        if (entryBarTime != null) {
+          markers.push({
+            time: entryBarTime as UTCTimestamp,
+            position: t.side === 'LONG' ? 'belowBar' : 'aboveBar',
+            color: t.side === 'LONG' ? '#2962FF' : '#F23645',
+            shape: t.side === 'LONG' ? 'arrowUp' : 'arrowDown',
+            text: t.side === 'LONG' ? 'BUY' : 'SELL',
+          });
+        }
+        if (t.status === 'CLOSED') {
+          const rawExitTs =
+            t.exitTime ?? Math.floor((Date.parse(t.closedAt) || 0) / 1000);
+          const exitBarTime = snapToBarTime(rawExitTs);
+          if (exitBarTime != null) {
+            markers.push({
+              time: exitBarTime as UTCTimestamp,
+              position: t.side === 'LONG' ? 'aboveBar' : 'belowBar',
+              color: t.pnl >= 0 ? '#089981' : '#F23645',
+              shape: 'square',
+              text: `${t.pnl >= 0 ? '+' : ''}$${t.pnl.toFixed(2)}`,
+            });
+          }
+        }
       }
     }
 
@@ -2372,6 +2550,7 @@ export function TradingViewChart({
     bars,
     backtestTrades,
     replayTrades,
+    replayActive,
     trades,
     symbol,
     timeframe,
@@ -2679,62 +2858,14 @@ export function TradingViewChart({
     [bars, timeframe, onRequestRangeTimeframe, onClearFocusTimestamp, scheduleOverlaySync],
   );
 
-  // Exact screen <-> chart anchor helpers (sticks accurately across bars, rightOffset whitespace, and zoom!)
-  const resolveAnchorFromClient = useCallback(
-    (clientX: number, clientY: number): { x: number; y: number; anchor: AnchorPoint } | null => {
-      if (!chartRef.current || !mainSeriesRef.current || !containerRef.current) return null;
-      const rect = containerRef.current.getBoundingClientRect();
-      const x = Math.max(0, Math.min(rect.width, clientX - rect.left));
-      const y = Math.max(0, Math.min(rect.height, clientY - rect.top));
-
-      const ts = chartRef.current.timeScale();
-      const ms = mainSeriesRef.current;
-
-      let t: number;
-      const logical = ts.coordinateToLogical(x);
-      if (logical !== null && bars.length > 0) {
-        const roundedIdx = Math.round(logical);
-        if (roundedIdx >= 0 && roundedIdx < bars.length) {
-          t = bars[roundedIdx].time;
-        } else if (roundedIdx >= bars.length) {
-          t = bars[bars.length - 1].time + (roundedIdx - (bars.length - 1)) * barStepSec;
-        } else {
-          t = bars[0].time + roundedIdx * barStepSec;
-        }
-      } else {
-        const coordTime = ts.coordinateToTime(x);
-        t = typeof coordTime === 'number' ? coordTime : bars[bars.length - 1]?.time ?? Math.floor(Date.now() / 1000);
-      }
-
-      const priceRaw = ms.coordinateToPrice(y);
-      let p = typeof priceRaw === 'number' ? Number(priceRaw.toFixed(precision)) : latestBar?.close ?? 0;
-
-      if (magnetEnabled && bars.length > 0 && p > 0) {
-        let nearest = bars[0];
-        let bestDist = Math.abs(bars[0].time - t);
-        for (const b of bars) {
-          const d = Math.abs(b.time - t);
-          if (d < bestDist) {
-            bestDist = d;
-            nearest = b;
-          }
-        }
-        const candidates = [nearest.open, nearest.high, nearest.low, nearest.close];
-        p = candidates.reduce((best, c) => (Math.abs(c - p) < Math.abs(best - p) ? c : best), candidates[0]);
-      }
-
-      return { x, y, anchor: { time: t, price: Number(p.toFixed(precision)) } };
-    },
-    [bars, barStepSec, precision, latestBar, magnetEnabled],
-  );
-
+  // Exact screen <-> chart anchor helpers (sticks accurately across bars, rightOffset whitespace, zoom, and Y-scale!)
   const anchorTimeToX = useCallback(
     (time: number): number | null => {
       const chart = chartRef.current;
       if (!chart) return null;
       const ts = chart.timeScale();
       const direct = ts.timeToCoordinate(time as UTCTimestamp);
-      if (direct !== null) return direct;
+      if (direct !== null) return Number(direct);
 
       if (bars.length === 0) return null;
       const firstTime = bars[0].time;
@@ -2747,7 +2878,6 @@ export function TradingViewChart({
       } else if (time <= firstTime) {
         logicalIdx = 0 - (firstTime - time) / Math.max(1, barStepSec);
       } else {
-        // Interpolate between adjacent bars (preserves sticky position across timeframe switches!)
         let lo = 0;
         let hi = lastIdx;
         while (lo <= hi) {
@@ -2769,61 +2899,234 @@ export function TradingViewChart({
     [bars, barStepSec],
   );
 
+  const anchorPriceToY = useCallback((price: number): number | null => {
+    const ms = mainSeriesRef.current;
+    if (!ms) return null;
+    const coord = ms.priceToCoordinate(price);
+    return coord !== null && Number.isFinite(Number(coord)) ? Number(coord) : null;
+  }, []);
+
+  const coordYToPrice = useCallback((y: number): number | null => {
+    const ms = mainSeriesRef.current;
+    if (!ms) return null;
+    const p = ms.coordinateToPrice(y);
+    return typeof p === 'number' && Number.isFinite(p) ? p : null;
+  }, []);
+
+  const resolveAnchorFromClient = useCallback(
+    (
+      clientX: number,
+      clientY: number,
+      opts?: {
+        ctrlOrMeta?: boolean;
+        shiftOrigin?: AnchorPoint | null;
+        disableMagnet?: boolean;
+      },
+    ): {
+      x: number;
+      y: number;
+      anchor: AnchorPoint;
+      snappedPoint: { x: number; y: number } | null;
+    } | null => {
+      if (!chartRef.current || !mainSeriesRef.current || !containerRef.current) return null;
+      const rect = containerRef.current.getBoundingClientRect();
+      let x = Math.max(0, Math.min(rect.width, clientX - rect.left));
+      let y = Math.max(0, Math.min(rect.height, clientY - rect.top));
+
+      // Shift-key 45° angle constraint (identical to TradingView)
+      if (opts?.shiftOrigin) {
+        const ox = anchorTimeToX(opts.shiftOrigin.time);
+        const oy = anchorPriceToY(opts.shiftOrigin.price);
+        if (ox != null && oy != null) {
+          const snapped = applyShiftAngleSnap(ox, oy, x, y);
+          x = snapped.x;
+          y = snapped.y;
+        }
+      }
+
+      const ts = chartRef.current.timeScale();
+      const ms = mainSeriesRef.current;
+
+      let t: number;
+      const logical = ts.coordinateToLogical(x);
+      if (logical !== null && bars.length > 0) {
+        const roundedIdx = Math.round(logical);
+        if (roundedIdx >= 0 && roundedIdx < bars.length) {
+          t = bars[roundedIdx].time;
+        } else if (roundedIdx >= bars.length) {
+          t = bars[bars.length - 1].time + (roundedIdx - (bars.length - 1)) * barStepSec;
+        } else {
+          t = bars[0].time + roundedIdx * barStepSec;
+        }
+      } else {
+        const coordTime = ts.coordinateToTime(x);
+        t =
+          typeof coordTime === 'number'
+            ? coordTime
+            : bars[bars.length - 1]?.time ?? Math.floor(Date.now() / 1000);
+      }
+
+      const priceRaw = ms.coordinateToPrice(y);
+      let p = typeof priceRaw === 'number' ? Number(priceRaw.toFixed(precision)) : latestBar?.close ?? 0;
+      let snappedPoint: { x: number; y: number } | null = null;
+
+      // Weak / Strong Magnet + Ctrl/Cmd temporary magnet toggle (TradingView behavior)
+      if (!opts?.disableMagnet && !opts?.shiftOrigin && bars.length > 0) {
+        let activeMagnet: MagnetMode = effectiveMagnetMode;
+        if (opts?.ctrlOrMeta) {
+          activeMagnet = effectiveMagnetMode === 'off' ? 'weak' : 'off';
+        }
+        if (activeMagnet !== 'off') {
+          const snap = resolveMagnetSnap(
+            t,
+            p,
+            y,
+            bars,
+            activeMagnet,
+            anchorPriceToY,
+            anchorTimeToX,
+            28,
+          );
+          if (snap.snapped) {
+            t = snap.time;
+            p = snap.price;
+            if (snap.snappedX !== undefined && snap.snappedY !== undefined) {
+              snappedPoint = { x: snap.snappedX, y: snap.snappedY };
+              x = snap.snappedX;
+              y = snap.snappedY;
+            }
+          }
+        }
+      }
+
+      return { x, y, anchor: { time: t, price: Number(p.toFixed(precision)) }, snappedPoint };
+    },
+    [bars, barStepSec, precision, latestBar, effectiveMagnetMode, anchorTimeToX, anchorPriceToY],
+  );
+
   const finalizeTool = useCallback(() => {
+    setMagnetSnapPoint(null);
     if (!stayInDrawingMode && onSelectTool) {
       onSelectTool('cursor');
     }
   }, [stayInDrawingMode, onSelectTool]);
 
-  const buildPositionEndpoints = useCallback(
-    (tool: 'long_pos' | 'short_pos', p1: AnchorPoint, p2?: AnchorPoint): AnchorPoint => {
-      if (p2 && Math.abs(p2.price - p1.price) > minMove * 2) {
-        return {
-          time: Math.max(p1.time + barStepSec * 4, p2.time),
-          price: p2.price,
-        };
-      }
-      const rangeOffset = Math.max(p1.price * 0.006, minMove * 25);
+  // Smart TradingView Position creation: scales TP/SL cleanly to ~10% / ~5% of visible vertical price range!
+  const buildPositionDrawing = useCallback(
+    (tool: 'long_pos' | 'short_pos', entry: AnchorPoint): ChartDrawing => {
+      const defaults = getEffectiveToolDefaults(tool, darkMode);
       const isLong = tool === 'long_pos';
+      let riskSpan = Math.max(entry.price * 0.004, minMove * 20);
+      if (mainSeriesRef.current && containerRef.current) {
+        const h = containerRef.current.clientHeight || 400;
+        const pTop = mainSeriesRef.current.coordinateToPrice(h * 0.25);
+        const pBot = mainSeriesRef.current.coordinateToPrice(h * 0.75);
+        if (typeof pTop === 'number' && typeof pBot === 'number' && Math.abs(pTop - pBot) > minMove * 6) {
+          riskSpan = Math.abs(pTop - pBot) * 0.14;
+        }
+      }
+      const rewardSpan = riskSpan * 2;
+      const targetPrice = Number((isLong ? entry.price + rewardSpan : entry.price - rewardSpan).toFixed(precision));
+      const stopPrice = Number((isLong ? entry.price - riskSpan : entry.price + riskSpan).toFixed(precision));
+      const endTime = entry.time + barStepSec * 16;
       return {
-        time: p1.time + barStepSec * 14,
-        price: Number((isLong ? p1.price + rangeOffset * 2 : p1.price - rangeOffset * 2).toFixed(precision)),
+        ...defaults,
+        id: `drw-${Date.now()}`,
+        symbol,
+        tool,
+        p1: entry,
+        p2: { time: endTime, price: targetPrice },
+        p3: { time: entry.time, price: stopPrice },
+        targetPrice,
+        stopPrice,
+        accountSize: accountBalance > 0 ? accountBalance : defaults.accountSize ?? 10000,
+        color: defaults.color ?? (isLong ? '#089981' : '#F23645'),
       };
     },
-    [barStepSec, minMove, precision],
+    [darkMode, minMove, precision, barStepSec, symbol, accountBalance],
+  );
+
+  const createConfiguredDrawing = useCallback(
+    (
+      tool: ActiveDrawingTool,
+      payload: Partial<ChartDrawing> & { p1: AnchorPoint },
+    ): ChartDrawing => {
+      const defaults = getEffectiveToolDefaults(tool, darkMode);
+      const maxZ = symbolDrawings.reduce((acc, item) => Math.max(acc, item.zIndex ?? 0), 0);
+      return {
+        ...defaults,
+        ...payload,
+        id: `drw-${Date.now()}`,
+        symbol,
+        tool,
+        color: payload.color ?? defaults.color ?? '#2962FF',
+        zIndex: maxZ + 1,
+      };
+    },
+    [darkMode, symbol, symbolDrawings],
   );
 
   const commitTextDraft = useCallback(() => {
-    if (!textDraft || !onAddDrawing) {
-      setTextDraft(null);
-      return;
-    }
+    if (!textDraft) return;
     const clean = textDraft.value.trim();
-    if (clean) {
-      onAddDrawing({
-        id: `drw-${Date.now()}`,
-        symbol,
-        tool: textDraft.tool || 'text',
-        p1: { time: textDraft.time, price: textDraft.price },
-        color: textDraft.tool === 'callout' ? '#2962FF' : darkMode ? '#D1D4DC' : '#131722',
+    if (textDraft.editDrawingId && onUpdateDrawing) {
+      const existing = drawings.find((item) => item.id === textDraft.editDrawingId);
+      if (existing && clean) {
+        onUpdateDrawing({ ...existing, text: clean });
+      }
+    } else if (clean && onAddDrawing) {
+      const created = createConfiguredDrawing(textDraft.tool, {
+        p1: textDraft.p1,
+        p2: textDraft.p2,
         text: clean,
       });
+      onAddDrawing(created);
+      setSelectedDrawingId(created.id);
       finalizeTool();
     }
     setTextDraft(null);
-  }, [textDraft, onAddDrawing, symbol, darkMode, finalizeTool]);
+  }, [textDraft, onUpdateDrawing, drawings, onAddDrawing, createConfiguredDrawing, setSelectedDrawingId, finalizeTool]);
+
+  const handleBringToFront = useCallback(
+    (target: ChartDrawing) => {
+      if (!onUpdateDrawing) return;
+      const maxZ = symbolDrawings.reduce((acc, item) => Math.max(acc, item.zIndex ?? 0), 0);
+      onUpdateDrawing({ ...target, zIndex: maxZ + 1 });
+    },
+    [onUpdateDrawing, symbolDrawings],
+  );
+
+  const handleSendToBack = useCallback(
+    (target: ChartDrawing) => {
+      if (!onUpdateDrawing) return;
+      const minZ = symbolDrawings.reduce((acc, item) => Math.min(acc, item.zIndex ?? 0), 0);
+      onUpdateDrawing({ ...target, zIndex: minZ - 1 });
+    },
+    [onUpdateDrawing, symbolDrawings],
+  );
 
   const handleContextMenu = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
       if (chartMode !== 'strategy') return;
       e.preventDefault();
-      const resolved = resolveAnchorFromClient(e.clientX, e.clientY);
+      // Right-click while placing a multi-point Path finishes it cleanly (just like TradingView)
+      if (activeTool === 'path' && pendingPoints.length >= 2) {
+        commitMultiPointPath();
+        return;
+      }
+      if (pendingPoints.length > 0) {
+        setPendingPoints([]);
+        setDragPreview(null);
+        return;
+      }
+      const resolved = resolveAnchorFromClient(e.clientX, e.clientY, { disableMagnet: true });
       const rect = canvasWrapperRef.current?.getBoundingClientRect();
       if (!resolved || !rect) return;
       const menuW = 228;
       const menuH = 310;
       const localX = Math.min(Math.max(8, e.clientX - rect.left), Math.max(8, rect.width - menuW - 8));
       const localY = Math.min(Math.max(8, e.clientY - rect.top), Math.max(8, rect.height - menuH - 8));
+      setDrawingContextMenu(null);
       setContextMenu({
         x: localX,
         y: localY,
@@ -2833,46 +3136,127 @@ export function TradingViewChart({
       setScaleMenuOpen(false);
       setTzMenuOpen(false);
     },
-    [chartMode, resolveAnchorFromClient],
+    [chartMode, activeTool, pendingPoints.length, commitMultiPointPath, resolveAnchorFromClient],
+  );
+
+  const handleDrawingContextMenu = useCallback(
+    (e: React.MouseEvent<SVGElement>, d: ChartDrawing) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setSelectedDrawingId(d.id);
+      setContextMenu(null);
+      setScaleMenuOpen(false);
+      setTzMenuOpen(false);
+      const rect = canvasWrapperRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const menuW = 212;
+      const menuH = 260;
+      const localX = Math.min(Math.max(8, e.clientX - rect.left), Math.max(8, rect.width - menuW - 8));
+      const localY = Math.min(Math.max(8, e.clientY - rect.top), Math.max(8, rect.height - menuH - 8));
+      setDrawingContextMenu({ x: localX, y: localY, drawing: d });
+    },
+    [setSelectedDrawingId],
+  );
+
+  const handleDoubleClickDrawing = useCallback(
+    (_e: React.MouseEvent<SVGElement>, d: ChartDrawing) => {
+      setSelectedDrawingId(d.id);
+      setDrawingContextMenu(null);
+      // Double-click Text or Callout opens fast inline editor with existing text
+      if ((d.tool === 'text' || d.tool === 'callout') && !drawingsLocked && !d.locked) {
+        const anchor = d.tool === 'callout' && d.p2 ? d.p2 : d.p1;
+        const x = anchorTimeToX(anchor.time) ?? 120;
+        const y = anchorPriceToY(anchor.price) ?? 120;
+        setTextDraft({
+          editDrawingId: d.id,
+          p1: d.p1,
+          p2: d.p2,
+          x,
+          y,
+          value: d.text ?? '',
+          tool: d.tool,
+        });
+        return;
+      }
+      setSettingsDrawingId(d.id);
+    },
+    [setSelectedDrawingId, drawingsLocked, anchorTimeToX, anchorPriceToY],
   );
 
   const startEditDrawingDrag = useCallback(
-    (e: React.PointerEvent<SVGElement>, d: ChartDrawing, mode: 'p1' | 'p2' | 'move') => {
-      if (e.button !== 0 || drawingsLocked || replaySelecting) return;
+    (e: React.PointerEvent<SVGElement>, d: ChartDrawing, mode: EditHandleMode) => {
+      if (e.button !== 0 || replaySelecting) return;
       e.stopPropagation();
-      const resolved = resolveAnchorFromClient(e.clientX, e.clientY);
+      setContextMenu(null);
+      setDrawingContextMenu(null);
+      setSelectedDrawingId(d.id);
+
+      if (drawingsLocked || d.locked) return;
+
+      const resolved = resolveAnchorFromClient(e.clientX, e.clientY, {
+        ctrlOrMeta: e.ctrlKey || e.metaKey,
+        disableMagnet: mode === 'move',
+      });
       if (!resolved) return;
 
-      setSelectedDrawingId(d.id);
+      // SYNCHRONOUSLY disable Lightweight Charts drag-pan BEFORE it can begin panning!
+      chartRef.current?.applyOptions({
+        handleScroll: {
+          mouseWheel: true,
+          pressedMouseMove: false,
+          horzTouchDrag: false,
+          vertTouchDrag: false,
+        },
+      });
+
       editDragRef.current = {
         drawing: d,
         mode,
         grabAnchor: resolved.anchor,
         moved: false,
       };
-      setEditPreview({
-        id: d.id,
-        p1: d.p1,
-        p2: d.p2,
-        points: d.points,
-      });
+      setEditPreview(d);
       try {
         canvasWrapperRef.current?.setPointerCapture(e.pointerId);
       } catch {
         // ignore
       }
     },
-    [drawingsLocked, replaySelecting, resolveAnchorFromClient],
+    [drawingsLocked, replaySelecting, resolveAnchorFromClient, setSelectedDrawingId],
+  );
+
+  const handleCanvasDoubleClick = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      if (activeTool === 'path' && pendingPoints.length >= 2) {
+        e.preventDefault();
+        e.stopPropagation();
+        commitMultiPointPath();
+      }
+    },
+    [activeTool, pendingPoints.length, commitMultiPointPath],
   );
 
   const handlePointerDown = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
       if (e.button !== 0 || chartMode !== 'strategy') return;
-      const resolved = resolveAnchorFromClient(e.clientX, e.clientY);
+      setDrawingContextMenu(null);
+      setContextMenu(null);
+      setScaleMenuOpen(false);
+      setTzMenuOpen(false);
+
+      // Dismiss temporary Measure tool on next click
+      if (tempMeasureDrawing && activeTool === 'ruler' && pendingPoints.length === 0) {
+        setTempMeasureDrawing(null);
+      }
+
+      const resolved = resolveAnchorFromClient(e.clientX, e.clientY, {
+        ctrlOrMeta: e.ctrlKey || e.metaKey,
+      });
       if (!resolved) return;
 
       setHoverPoint({ x: resolved.x, y: resolved.y });
       setCursorAnchor(resolved.anchor);
+      setMagnetSnapPoint(activeTool !== 'cursor' && activeTool !== 'zoom' ? resolved.snappedPoint : null);
 
       if (replaySelecting || activeTool === 'cursor' || activeTool === 'zoom' || drawingsLocked) {
         dragSessionRef.current = {
@@ -2886,10 +3270,9 @@ export function TradingViewChart({
         return;
       }
 
-      setContextMenu(null);
-      setScaleMenuOpen(false);
-      setTzMenuOpen(false);
-      if (activeTool === 'brush' || activeTool === 'highlighter') {
+      const toolMeta = DRAWING_TOOL_META[activeTool as ActiveDrawingTool];
+
+      if (toolMeta.interaction === 'freehand') {
         e.currentTarget.setPointerCapture(e.pointerId);
         dragSessionRef.current = {
           startClientX: e.clientX,
@@ -2911,11 +3294,11 @@ export function TradingViewChart({
         lastScreenX: resolved.x,
         lastScreenY: resolved.y,
       };
-      if (!SINGLE_CLICK_TOOLS.has(activeTool) && !pendingPoint) {
+      if (toolMeta.interaction === 'two_point' && pendingPoints.length === 0) {
         e.currentTarget.setPointerCapture(e.pointerId);
       }
     },
-    [chartMode, resolveAnchorFromClient, replaySelecting, activeTool, drawingsLocked, pendingPoint],
+    [chartMode, tempMeasureDrawing, activeTool, pendingPoints.length, resolveAnchorFromClient, replaySelecting, drawingsLocked],
   );
 
   const handlePointerMove = useCallback(
@@ -2924,56 +3307,201 @@ export function TradingViewChart({
       if (e.buttons > 0) {
         scheduleOverlaySync();
       }
+
+      const isActiveDrawTool = !drawingsLocked && activeTool !== 'cursor' && activeTool !== 'zoom' && !replaySelecting;
       const needsLiveCursor =
         replaySelecting ||
         Boolean(editDragRef.current) ||
-        Boolean(dragSessionRef.current && !drawingsLocked && activeTool !== 'cursor' && activeTool !== 'zoom') ||
-        Boolean(pendingPoint && activeTool !== 'cursor' && activeTool !== 'zoom');
-      if (!needsLiveCursor) return;
+        Boolean(dragSessionRef.current && isActiveDrawTool) ||
+        isActiveDrawTool;
+      if (!needsLiveCursor) {
+        if (magnetSnapPoint) setMagnetSnapPoint(null);
+        return;
+      }
 
-      const resolved = resolveAnchorFromClient(e.clientX, e.clientY);
+      const edit = editDragRef.current;
+      const isLineShiftEligible =
+        (activeTool === 'trendline' ||
+          activeTool === 'ray' ||
+          activeTool === 'extended' ||
+          activeTool === 'info_line' ||
+          activeTool === 'arrow') ||
+        (edit &&
+          (edit.mode === 'p1' || edit.mode === 'p2') &&
+          (edit.drawing.tool === 'trendline' ||
+            edit.drawing.tool === 'ray' ||
+            edit.drawing.tool === 'extended' ||
+            edit.drawing.tool === 'info_line' ||
+            edit.drawing.tool === 'arrow'));
+
+      let shiftOrigin: AnchorPoint | null = null;
+      if (e.shiftKey && isLineShiftEligible) {
+        if (edit) {
+          shiftOrigin = edit.mode === 'p1' ? (edit.drawing.p2 ?? null) : edit.drawing.p1;
+        } else if (pendingPoints.length > 0) {
+          shiftOrigin = pendingPoints[pendingPoints.length - 1];
+        } else if (dragSessionRef.current) {
+          shiftOrigin = dragSessionRef.current.startAnchor;
+        }
+      }
+
+      const resolved = resolveAnchorFromClient(e.clientX, e.clientY, {
+        ctrlOrMeta: e.ctrlKey || e.metaKey,
+        shiftOrigin,
+        disableMagnet: edit?.mode === 'move' || activeTool === 'brush' || activeTool === 'highlighter',
+      });
       if (!resolved) return;
 
       if (replaySelecting) {
         setHoverPoint({ x: resolved.x, y: resolved.y });
       }
-      if (pendingPoint || (activeTool !== 'cursor' && activeTool !== 'zoom')) {
+      if (isActiveDrawTool || edit) {
         setCursorAnchor(resolved.anchor);
+        setMagnetSnapPoint(resolved.snappedPoint);
       }
 
-      // Priority: Active handle/body drag to rectify an existing drawing
-      const edit = editDragRef.current;
+      // Priority 1: Active handle or body drag to modify an existing drawing
       if (edit && !drawingsLocked) {
         edit.moved = true;
         const { drawing, mode, grabAnchor } = edit;
         const dt = Math.round(resolved.anchor.time - grabAnchor.time);
         const dp = resolved.anchor.price - grabAnchor.price;
 
-        if (mode === 'p1') {
-          setEditPreview({
-            id: drawing.id,
-            p1: resolved.anchor,
-            p2: drawing.p2,
-            points: drawing.points,
-          });
-        } else if (mode === 'p2') {
-          setEditPreview({
-            id: drawing.id,
-            p1: drawing.p1,
-            p2: resolved.anchor,
-            points: drawing.points,
-          });
-        } else {
+        if (mode === 'move') {
           const shiftAnchor = (pt: AnchorPoint): AnchorPoint => ({
             time: pt.time + dt,
             price: Number((pt.price + dp).toFixed(precision)),
           });
           setEditPreview({
-            id: drawing.id,
+            ...drawing,
             p1: shiftAnchor(drawing.p1),
             p2: drawing.p2 ? shiftAnchor(drawing.p2) : undefined,
+            p3: drawing.p3 ? shiftAnchor(drawing.p3) : undefined,
             points: drawing.points ? drawing.points.map(shiftAnchor) : undefined,
+            targetPrice:
+              typeof drawing.targetPrice === 'number'
+                ? Number((drawing.targetPrice + dp).toFixed(precision))
+                : undefined,
+            stopPrice:
+              typeof drawing.stopPrice === 'number'
+                ? Number((drawing.stopPrice + dp).toFixed(precision))
+                : undefined,
           });
+          return;
+        }
+
+        if (mode === 'p1') {
+          if (drawing.tool === 'long_pos' || drawing.tool === 'short_pos') {
+            // Dragging Position Entry shifts the entire position cleanly
+            const shiftAnchor = (pt: AnchorPoint): AnchorPoint => ({
+              time: pt.time + dt,
+              price: Number((pt.price + dp).toFixed(precision)),
+            });
+            const m = resolvePositionMetrics(drawing, barStepSec, minMove);
+            setEditPreview({
+              ...drawing,
+              p1: shiftAnchor(drawing.p1),
+              p2: { time: m.endTime + dt, price: Number((m.targetPrice + dp).toFixed(precision)) },
+              p3: { time: drawing.p1.time + dt, price: Number((m.stopPrice + dp).toFixed(precision)) },
+              targetPrice: Number((m.targetPrice + dp).toFixed(precision)),
+              stopPrice: Number((m.stopPrice + dp).toFixed(precision)),
+            });
+          } else {
+            setEditPreview({ ...drawing, p1: resolved.anchor });
+          }
+          return;
+        }
+
+        if (mode === 'p2') {
+          setEditPreview({ ...drawing, p2: resolved.anchor });
+          return;
+        }
+
+        if (mode === 'p3') {
+          setEditPreview({ ...drawing, p3: resolved.anchor });
+          return;
+        }
+
+        // Long / Short Position independent TP, SL, and Right-Width handles
+        if (mode === 'pos_tp' || mode === 'pos_sl' || mode === 'pos_width') {
+          const m = resolvePositionMetrics(drawing, barStepSec, minMove);
+          if (mode === 'pos_tp') {
+            const clampedTp = m.isLong
+              ? Math.max(drawing.p1.price + minMove * 2, resolved.anchor.price)
+              : Math.min(drawing.p1.price - minMove * 2, resolved.anchor.price);
+            const nextTp = Number(clampedTp.toFixed(precision));
+            setEditPreview({
+              ...drawing,
+              targetPrice: nextTp,
+              stopPrice: m.stopPrice,
+              p2: { time: m.endTime, price: nextTp },
+            });
+          } else if (mode === 'pos_sl') {
+            const clampedSl = m.isLong
+              ? Math.min(drawing.p1.price - minMove * 2, resolved.anchor.price)
+              : Math.max(drawing.p1.price + minMove * 2, resolved.anchor.price);
+            const nextSl = Number(clampedSl.toFixed(precision));
+            setEditPreview({
+              ...drawing,
+              targetPrice: m.targetPrice,
+              stopPrice: nextSl,
+              p3: { time: drawing.p1.time, price: nextSl },
+              points: [{ time: drawing.p1.time, price: nextSl }],
+            });
+          } else {
+            const nextEndTime = Math.max(drawing.p1.time + barStepSec * 2, resolved.anchor.time);
+            setEditPreview({
+              ...drawing,
+              targetPrice: m.targetPrice,
+              stopPrice: m.stopPrice,
+              p2: { time: nextEndTime, price: m.targetPrice },
+            });
+          }
+          return;
+        }
+
+        // Rectangle 4-corner resize handles
+        if (
+          (mode === 'rect_tl' || mode === 'rect_tr' || mode === 'rect_bl' || mode === 'rect_br') &&
+          drawing.p2
+        ) {
+          const tMin = Math.min(drawing.p1.time, drawing.p2.time);
+          const tMax = Math.max(drawing.p1.time, drawing.p2.time);
+          const pMax = Math.max(drawing.p1.price, drawing.p2.price);
+          const pMin = Math.min(drawing.p1.price, drawing.p2.price);
+          let nextP1: AnchorPoint;
+          let nextP2: AnchorPoint;
+          if (mode === 'rect_tl') {
+            nextP1 = resolved.anchor;
+            nextP2 = { time: tMax, price: pMin };
+          } else if (mode === 'rect_tr') {
+            nextP1 = { time: tMin, price: resolved.anchor.price };
+            nextP2 = { time: resolved.anchor.time, price: pMin };
+          } else if (mode === 'rect_bl') {
+            nextP1 = { time: resolved.anchor.time, price: pMax };
+            nextP2 = { time: tMax, price: resolved.anchor.price };
+          } else {
+            nextP1 = { time: tMin, price: pMax };
+            nextP2 = resolved.anchor;
+          }
+          setEditPreview({ ...drawing, p1: nextP1, p2: nextP2 });
+          return;
+        }
+
+        // Multi-point vertex drag (XABCD Pattern / Path)
+        if (mode.startsWith('pt_')) {
+          const idx = Number.parseInt(mode.slice(3), 10);
+          const pts = [...(drawing.points ?? [drawing.p1])];
+          if (idx >= 0 && idx < pts.length) {
+            pts[idx] = resolved.anchor;
+            setEditPreview({
+              ...drawing,
+              p1: pts[0],
+              p2: pts[pts.length - 1],
+              points: pts,
+            });
+          }
+          return;
         }
         return;
       }
@@ -2982,9 +3510,10 @@ export function TradingViewChart({
       if (!session || drawingsLocked || replaySelecting) return;
       if (activeTool === 'cursor' || activeTool === 'zoom') return;
 
-      if ((activeTool === 'brush' || activeTool === 'highlighter') && session.isDragging) {
+      const toolMeta = DRAWING_TOOL_META[activeTool as ActiveDrawingTool];
+      if (toolMeta.interaction === 'freehand' && session.isDragging) {
         const dist = Math.hypot(resolved.x - session.lastScreenX, resolved.y - session.lastScreenY);
-        if (dist >= 5) {
+        if (dist >= 4) {
           session.lastScreenX = resolved.x;
           session.lastScreenY = resolved.y;
           setBrushDraftPoints((prev) => [...prev, resolved.anchor]);
@@ -2992,15 +3521,28 @@ export function TradingViewChart({
         return;
       }
 
-      if (!SINGLE_CLICK_TOOLS.has(activeTool) && !pendingPoint) {
+      // Intentional drag (>18px prevents accidental tiny micro-lines on a normal click!)
+      if (toolMeta.interaction === 'two_point' && pendingPoints.length === 0) {
         const movedPx = Math.hypot(e.clientX - session.startClientX, e.clientY - session.startClientY);
-        if (movedPx > 6) {
+        if (movedPx > 18) {
           session.isDragging = true;
           setDragPreview({ p1: session.startAnchor, p2: resolved.anchor });
         }
       }
     },
-    [chartMode, resolveAnchorFromClient, drawingsLocked, replaySelecting, activeTool, pendingPoint, precision],
+    [
+      chartMode,
+      scheduleOverlaySync,
+      drawingsLocked,
+      activeTool,
+      replaySelecting,
+      magnetSnapPoint,
+      pendingPoints,
+      resolveAnchorFromClient,
+      precision,
+      barStepSec,
+      minMove,
+    ],
   );
 
   const handlePointerUp = useCallback(
@@ -3014,26 +3556,50 @@ export function TradingViewChart({
         // ignore
       }
 
-      // Commit rectified drawing when dragging a handle or shape body
+      // Commit modified drawing after handle/body drag & restore chart scroll immediately
       const edit = editDragRef.current;
       if (edit) {
         editDragRef.current = null;
         if (edit.moved && editPreview && onUpdateDrawing) {
-          onUpdateDrawing({
-            ...edit.drawing,
-            p1: editPreview.p1,
-            p2: editPreview.p2,
-            points: editPreview.points,
-          });
+          onUpdateDrawing(editPreview);
         }
         setEditPreview(null);
+        setMagnetSnapPoint(null);
+        const keepLocked = !drawingsLocked && activeTool !== 'cursor' && activeTool !== 'zoom' && !replaySelecting;
+        chartRef.current?.applyOptions({
+          handleScroll: {
+            mouseWheel: true,
+            pressedMouseMove: !keepLocked,
+            horzTouchDrag: !keepLocked,
+            vertTouchDrag: !keepLocked,
+          },
+        });
         return;
       }
 
-      const resolved = resolveAnchorFromClient(e.clientX, e.clientY);
       const session = dragSessionRef.current;
       dragSessionRef.current = null;
       setDragPreview(null);
+
+      const isLineShiftEligible =
+        activeTool === 'trendline' ||
+        activeTool === 'ray' ||
+        activeTool === 'extended' ||
+        activeTool === 'info_line' ||
+        activeTool === 'arrow';
+      const shiftOrigin =
+        e.shiftKey && isLineShiftEligible
+          ? pendingPoints.length > 0
+            ? pendingPoints[pendingPoints.length - 1]
+            : session?.isDragging
+              ? session.startAnchor
+              : null
+          : null;
+
+      const resolved = resolveAnchorFromClient(e.clientX, e.clientY, {
+        ctrlOrMeta: e.ctrlKey || e.metaKey,
+        shiftOrigin,
+      });
       if (!resolved) return;
 
       // Priority 1: Replay start bar selection
@@ -3049,7 +3615,8 @@ export function TradingViewChart({
           const range = chartRef.current.timeScale().getVisibleLogicalRange();
           if (range) {
             const span = Math.max(15, range.to - range.from);
-            const center = chartRef.current.timeScale().coordinateToLogical(resolved.x) ?? (range.from + range.to) / 2;
+            const center =
+              chartRef.current.timeScale().coordinateToLogical(resolved.x) ?? (range.from + range.to) / 2;
             const nextSpan = e.shiftKey ? span * 1.6 : span * 0.55;
             chartRef.current.timeScale().setVisibleLogicalRange({
               from: center - nextSpan / 2,
@@ -3060,212 +3627,348 @@ export function TradingViewChart({
         return;
       }
 
+      // Cursor click on empty chart deselects drawing & dismisses temp measure
       if (activeTool === 'cursor') {
-        setSelectedDrawingId(null);
+        const moved = session ? Math.hypot(e.clientX - session.startClientX, e.clientY - session.startClientY) : 0;
+        if (moved < 6) {
+          setSelectedDrawingId(null);
+          setTempMeasureDrawing(null);
+        }
         return;
       }
 
       if (drawingsLocked || !onAddDrawing) return;
+      const toolKey = activeTool as ActiveDrawingTool;
+      const toolMeta = DRAWING_TOOL_META[toolKey];
 
-      // Freehand brush / highlighter commit
-      if (activeTool === 'brush' || activeTool === 'highlighter') {
+      // 1. Freehand Brush / Highlighter
+      if (toolMeta.interaction === 'freehand') {
         const stroke = brushDraftPoints.length > 1 ? brushDraftPoints : [resolved.anchor];
         if (stroke.length >= 2) {
-          onAddDrawing({
-            id: `drw-${Date.now()}`,
-            symbol,
-            tool: activeTool,
+          const created = createConfiguredDrawing(toolKey, {
             p1: stroke[0],
             p2: stroke[stroke.length - 1],
             points: stroke,
-            color: getToolColor(activeTool, darkMode),
           });
+          onAddDrawing(created);
+          setSelectedDrawingId(created.id);
           finalizeTool();
         }
         setBrushDraftPoints([]);
         return;
       }
 
-      // Press-Drag-Release two-point commit
-      if (session?.isDragging && !SINGLE_CLICK_TOOLS.has(activeTool)) {
-        const toolKey = activeTool as Exclude<DrawingToolType, 'cursor' | 'zoom'>;
-        const p2Final =
-          toolKey === 'long_pos' || toolKey === 'short_pos'
-            ? buildPositionEndpoints(toolKey, session.startAnchor, resolved.anchor)
-            : resolved.anchor;
-        onAddDrawing({
-          id: `drw-${Date.now()}`,
-          symbol,
-          tool: toolKey,
-          p1: session.startAnchor,
-          p2: p2Final,
-          color: getToolColor(toolKey, darkMode),
-        });
-        setPendingPoint(null);
+      // 2. Single-Click Tools (H-Line, H-Ray, V-Line, Cross, Price Label, Marker, Text, Long/Short Pos)
+      if (toolMeta.interaction === 'single') {
+        if (toolKey === 'text') {
+          setTextDraft({
+            p1: resolved.anchor,
+            x: resolved.x,
+            y: resolved.y,
+            value: '',
+            tool: 'text',
+          });
+          return;
+        }
+        if (toolKey === 'long_pos' || toolKey === 'short_pos') {
+          const created = buildPositionDrawing(toolKey, resolved.anchor);
+          onAddDrawing(created);
+          setSelectedDrawingId(created.id);
+          finalizeTool();
+          return;
+        }
+        const created = createConfiguredDrawing(toolKey, { p1: resolved.anchor });
+        onAddDrawing(created);
+        setSelectedDrawingId(created.id);
         finalizeTool();
         return;
       }
 
-      // Click interactions
-      if (activeTool === 'text' || activeTool === 'callout') {
-        setTextDraft({
-          time: resolved.anchor.time,
-          price: resolved.anchor.price,
-          x: resolved.x,
-          y: resolved.y,
-          value: '',
-          tool: activeTool,
-        });
+      // 3. Two-Point Tools (Intentional Press-Drag-Release OR Click-Move-Click)
+      if (toolMeta.interaction === 'two_point') {
+        const commitTwoPoint = (p1: AnchorPoint, p2: AnchorPoint) => {
+          if (toolKey === 'ruler') {
+            // Measure tool is temporary (like TradingView) — never pollutes saved drawings!
+            setTempMeasureDrawing(
+              createConfiguredDrawing('ruler', { p1, p2 }),
+            );
+            setPendingPoints([]);
+            finalizeTool();
+            return;
+          }
+          if (toolKey === 'callout') {
+            const boxX = anchorTimeToX(p2.time) ?? resolved.x;
+            const boxY = anchorPriceToY(p2.price) ?? resolved.y;
+            setPendingPoints([]);
+            setTextDraft({
+              p1,
+              p2,
+              x: boxX,
+              y: boxY,
+              value: '',
+              tool: 'callout',
+            });
+            return;
+          }
+          const created = createConfiguredDrawing(toolKey, { p1, p2 });
+          onAddDrawing(created);
+          setSelectedDrawingId(created.id);
+          setPendingPoints([]);
+          finalizeTool();
+        };
+
+        if (session?.isDragging) {
+          commitTwoPoint(session.startAnchor, resolved.anchor);
+          return;
+        }
+        if (pendingPoints.length === 0) {
+          setPendingPoints([resolved.anchor]);
+        } else {
+          commitTwoPoint(pendingPoints[0], resolved.anchor);
+        }
         return;
       }
 
-      if (activeTool === 'long_pos' || activeTool === 'short_pos') {
-        const p2Pos = buildPositionEndpoints(activeTool, resolved.anchor);
-        onAddDrawing({
-          id: `drw-${Date.now()}`,
-          symbol,
-          tool: activeTool,
-          p1: resolved.anchor,
-          p2: p2Pos,
-          color: getToolColor(activeTool, darkMode),
-        });
-        finalizeTool();
+      // 4. Three-Point Tools (Parallel Channel & Trend-Based Fib Extension)
+      if (toolMeta.interaction === 'three_point') {
+        if (pendingPoints.length < 2) {
+          setPendingPoints([...pendingPoints, resolved.anchor]);
+        } else {
+          const [p1, p2] = pendingPoints;
+          const created = createConfiguredDrawing(toolKey, { p1, p2, p3: resolved.anchor });
+          onAddDrawing(created);
+          setSelectedDrawingId(created.id);
+          setPendingPoints([]);
+          finalizeTool();
+        }
         return;
       }
 
-      if (SINGLE_CLICK_TOOLS.has(activeTool)) {
-        const toolKey = activeTool as Exclude<DrawingToolType, 'cursor' | 'zoom'>;
-        onAddDrawing({
-          id: `drw-${Date.now()}`,
-          symbol,
-          tool: toolKey,
-          p1: resolved.anchor,
-          color: getToolColor(toolKey, darkMode),
-        });
-        finalizeTool();
+      // 5. Five-Point Tool (XABCD Harmonic Pattern)
+      if (toolMeta.interaction === 'five_point') {
+        const nextPts = [...pendingPoints, resolved.anchor];
+        if (nextPts.length < 5) {
+          setPendingPoints(nextPts);
+        } else {
+          const created = createConfiguredDrawing('pattern', {
+            p1: nextPts[0],
+            p2: nextPts[4],
+            points: nextPts,
+          });
+          onAddDrawing(created);
+          setSelectedDrawingId(created.id);
+          setPendingPoints([]);
+          finalizeTool();
+        }
         return;
       }
 
-      // Click-Move-Click two-point tools
-      if (!pendingPoint) {
-        setPendingPoint(resolved.anchor);
-      } else {
-        const toolKey = activeTool as Exclude<DrawingToolType, 'cursor' | 'zoom'>;
-        onAddDrawing({
-          id: `drw-${Date.now()}`,
-          symbol,
-          tool: toolKey,
-          p1: pendingPoint,
-          p2: resolved.anchor,
-          color: getToolColor(toolKey, darkMode),
+      // 6. Variable Multi-Point Tool (Path — finishes on Double-Click, Enter, or Right-Click)
+      if (toolMeta.interaction === 'multi_point') {
+        setPendingPoints((prev) => {
+          const last = prev[prev.length - 1];
+          // Avoid duplicate vertex from the 2nd click of a double-click
+          if (last && last.time === resolved.anchor.time && Math.abs(last.price - resolved.anchor.price) < minMove * 2) {
+            return prev;
+          }
+          return [...prev, resolved.anchor];
         });
-        setPendingPoint(null);
-        finalizeTool();
       }
     },
     [
       chartMode,
       editPreview,
       onUpdateDrawing,
-      resolveAnchorFromClient,
-      replaySelecting,
-      onSelectReplayStartTime,
-      activeTool,
       drawingsLocked,
+      activeTool,
+      replaySelecting,
+      pendingPoints,
+      resolveAnchorFromClient,
+      onSelectReplayStartTime,
+      setSelectedDrawingId,
       onAddDrawing,
       brushDraftPoints,
-      symbol,
-      darkMode,
+      createConfiguredDrawing,
       finalizeTool,
-      buildPositionEndpoints,
-      pendingPoint,
+      buildPositionDrawing,
+      anchorTimeToX,
+      anchorPriceToY,
+      minMove,
     ],
   );
 
-  // Project saved drawings + live rubber-band draft + PA zones using exact coordinate helpers
-  const projectedDrawings = useMemo(() => {
-    void renderTick;
-    if (chartMode !== 'strategy' || !chartRef.current || !mainSeriesRef.current) return [];
-    const ms = mainSeriesRef.current;
+  // Merge active edit preview cleanly into rendered drawings list + include temporary measure tool if active
+  const renderedDrawings = useMemo(() => {
+    if (chartMode !== 'strategy') return [];
+    const list = symbolDrawings.map((d) => (editPreview && editPreview.id === d.id ? editPreview : d));
+    if (tempMeasureDrawing) list.push(tempMeasureDrawing);
+    return list;
+  }, [chartMode, symbolDrawings, editPreview, tempMeasureDrawing]);
 
-    const mapDrawing = (orig: ChartDrawing) => {
-      const d =
-        editPreview && editPreview.id === orig.id
-          ? {
-              ...orig,
-              p1: editPreview.p1,
-              p2: editPreview.p2,
-              points: editPreview.points,
-            }
-          : orig;
-      const x1 = anchorTimeToX(d.p1.time);
-      const y1 = ms.priceToCoordinate(d.p1.price);
-      const x2 = d.p2 ? anchorTimeToX(d.p2.time) : null;
-      const y2 = d.p2 ? ms.priceToCoordinate(d.p2.price) : null;
-      const projectedPoints = d.points
-        ? d.points
-            .map((pt) => {
-              const px = anchorTimeToX(pt.time);
-              const py = ms.priceToCoordinate(pt.price);
-              return px !== null && py !== null ? ([px, Number(py)] as const) : null;
-            })
-            .filter((v): v is readonly [number, number] => v !== null)
-        : undefined;
-      return { d, x1, y1, x2, y2, projectedPoints };
-    };
+  // Live rubber-band draft drawing for 2-point, 3-point, 5-point, multi-point & freehand tools
+  const draftDrawing = useMemo<ChartDrawing | null>(() => {
+    if (chartMode !== 'strategy' || activeTool === 'cursor' || activeTool === 'zoom') return null;
+    const toolKey = activeTool as ActiveDrawingTool;
+    const defaults = getEffectiveToolDefaults(toolKey, darkMode);
 
-    return symbolDrawings.map(mapDrawing);
-  }, [symbolDrawings, editPreview, chartMode, renderTick, anchorTimeToX]);
-
-  const projectedDraft = useMemo(() => {
-    void renderTick;
-    if (chartMode !== 'strategy' || !chartRef.current || !mainSeriesRef.current) return null;
-    const ms = mainSeriesRef.current;
-
-    if ((activeTool === 'brush' || activeTool === 'highlighter') && brushDraftPoints.length >= 2) {
-      const pts = brushDraftPoints
-        .map((pt) => {
-          const px = anchorTimeToX(pt.time);
-          const py = ms.priceToCoordinate(pt.price);
-          return px !== null && py !== null ? ([px, Number(py)] as const) : null;
-        })
-        .filter((v): v is readonly [number, number] => v !== null);
-      if (pts.length >= 2) {
-        return { kind: 'brush' as const, pts, isHighlighter: activeTool === 'highlighter' };
-      }
+    if ((toolKey === 'brush' || toolKey === 'highlighter') && brushDraftPoints.length >= 2) {
+      return {
+        ...defaults,
+        id: 'draft-preview',
+        symbol,
+        tool: toolKey,
+        p1: brushDraftPoints[0],
+        p2: brushDraftPoints[brushDraftPoints.length - 1],
+        points: brushDraftPoints,
+        color: defaults.color ?? '#2962FF',
+      };
     }
 
-    const activePair =
-      dragPreview ?? (pendingPoint && cursorAnchor ? { p1: pendingPoint, p2: cursorAnchor } : null);
-    if (!activePair || activeTool === 'cursor' || activeTool === 'zoom') return null;
+    if (dragPreview) {
+      return {
+        ...defaults,
+        id: 'draft-preview',
+        symbol,
+        tool: toolKey,
+        p1: dragPreview.p1,
+        p2: dragPreview.p2,
+        color: defaults.color ?? '#2962FF',
+      };
+    }
 
-    const x1 = anchorTimeToX(activePair.p1.time);
-    const y1 = ms.priceToCoordinate(activePair.p1.price);
-    const x2 = anchorTimeToX(activePair.p2.time);
-    const y2 = ms.priceToCoordinate(activePair.p2.price);
-    if (x1 == null || y1 == null || x2 == null || y2 == null) return null;
+    if (pendingPoints.length > 0 && cursorAnchor) {
+      const toolMeta = DRAWING_TOOL_META[toolKey];
+      if (toolMeta.interaction === 'three_point') {
+        if (pendingPoints.length === 1) {
+          return {
+            ...defaults,
+            id: 'draft-preview',
+            symbol,
+            tool: toolKey === 'channel' ? 'trendline' : toolKey,
+            p1: pendingPoints[0],
+            p2: cursorAnchor,
+            color: defaults.color ?? '#2962FF',
+          };
+        }
+        return {
+          ...defaults,
+          id: 'draft-preview',
+          symbol,
+          tool: toolKey,
+          p1: pendingPoints[0],
+          p2: pendingPoints[1],
+          p3: cursorAnchor,
+          color: defaults.color ?? '#2962FF',
+        };
+      }
+      if (toolMeta.interaction === 'five_point' || toolMeta.interaction === 'multi_point') {
+        const pts = [...pendingPoints, cursorAnchor];
+        return {
+          ...defaults,
+          id: 'draft-preview',
+          symbol,
+          tool: toolKey,
+          p1: pts[0],
+          p2: pts[pts.length - 1],
+          points: pts,
+          color: defaults.color ?? '#2962FF',
+        };
+      }
+      return {
+        ...defaults,
+        id: 'draft-preview',
+        symbol,
+        tool: toolKey,
+        p1: pendingPoints[0],
+        p2: cursorAnchor,
+        color: defaults.color ?? '#2962FF',
+      };
+    }
 
-    return {
-      kind: 'pair' as const,
-      tool: activeTool as Exclude<DrawingToolType, 'cursor' | 'zoom'>,
-      p1: activePair.p1,
-      p2: activePair.p2,
-      x1,
-      y1,
-      x2,
-      y2,
-      color: getToolColor(activeTool as Exclude<DrawingToolType, 'cursor' | 'zoom'>, darkMode),
+    return null;
+  }, [chartMode, activeTool, darkMode, brushDraftPoints, symbol, dragPreview, pendingPoints, cursorAnchor]);
+
+  // Synchronize native TradingView Price Axis & Time Axis highlight pills via LWC ISeriesPrimitive
+  useEffect(() => {
+    axisBadgesGetterRef.current = {
+      price: () => {
+        const badges: AxisBadgeItem[] = [];
+        const addPrice = (price: number, backColor: string, textColor = '#FFFFFF') => {
+          const coord = anchorPriceToY(price);
+          if (coord !== null) {
+            badges.push({ coordinate: coord, text: fmtPrice(price, precision), backColor, textColor });
+          }
+        };
+        for (const d of renderedDrawings) {
+          const isSelected = d.id === selectedDrawingId;
+          if (
+            (d.tool === 'horizontal' || d.tool === 'horizontal_ray' || d.tool === 'cross_line') &&
+            d.showPriceLabel !== false
+          ) {
+            addPrice(d.p1.price, d.color);
+          } else if (isSelected) {
+            if (d.tool === 'long_pos' || d.tool === 'short_pos') {
+              const m = resolvePositionMetrics(d, barStepSec, minMove);
+              addPrice(m.entryPrice, '#434651');
+              addPrice(m.targetPrice, d.profitColor ?? '#089981');
+              addPrice(m.stopPrice, d.stopColor ?? '#F23645');
+            } else if (d.tool !== 'vertical') {
+              addPrice(d.p1.price, '#2962FF');
+              if (d.p2) addPrice(d.p2.price, '#2962FF');
+              if (d.p3) addPrice(d.p3.price, '#2962FF');
+            }
+          }
+        }
+        // Active Position & Bracket Right-Axis Price Tags (TradingView style)
+        for (const pos of activeOverlayPositions) {
+          addPrice(pos.entryPrice, pos.side === 'LONG' ? '#2962FF' : '#F23645');
+          if (pos.takeProfit > 0) addPrice(pos.takeProfit, '#089981');
+          if (pos.stopLoss > 0) addPrice(pos.stopLoss, '#F23645');
+        }
+        for (const ord of symbolPendingOrders) {
+          addPrice(ord.entryPrice, ord.side === 'LONG' ? '#2962FF' : '#F23645');
+          if (ord.takeProfit > 0) addPrice(ord.takeProfit, '#089981');
+          if (ord.stopLoss > 0) addPrice(ord.stopLoss, '#F23645');
+        }
+        return badges;
+      },
+      time: () => {
+        const badges: AxisBadgeItem[] = [];
+        const addTime = (t: number, backColor: string) => {
+          const coord = anchorTimeToX(t);
+          if (coord !== null) {
+            badges.push({
+              coordinate: coord,
+              text: formatBarTime(t, timezoneRef.current, timeframe),
+              backColor,
+              textColor: '#FFFFFF',
+            });
+          }
+        };
+        for (const d of renderedDrawings) {
+          const isSelected = d.id === selectedDrawingId;
+          if ((d.tool === 'vertical' || d.tool === 'cross_line') && d.showPriceLabel !== false) {
+            addTime(d.p1.time, d.color);
+          } else if (isSelected && d.tool !== 'horizontal') {
+            addTime(d.p1.time, '#2962FF');
+            if (d.p2) addTime(d.p2.time, '#2962FF');
+          }
+        }
+        return badges;
+      },
     };
+    axisPrimitiveRef.current?.requestRedraw();
   }, [
-    chartMode,
-    renderTick,
-    activeTool,
-    brushDraftPoints,
-    dragPreview,
-    pendingPoint,
-    cursorAnchor,
+    renderedDrawings,
+    selectedDrawingId,
+    activeOverlayPositions,
+    symbolPendingOrders,
+    precision,
+    barStepSec,
+    minMove,
+    timeframe,
+    anchorPriceToY,
     anchorTimeToX,
-    darkMode,
   ]);
 
   const projectedZones = useMemo(() => {
@@ -3797,482 +4500,14 @@ export function TradingViewChart({
   const shortTicker = symbol.split(':')[1] || symbol;
   const isForexOrMetal = symbol.startsWith('FX_IDC:') || symbol.startsWith('METALS:');
 
-  const renderProjectedShape = (
-    d: ChartDrawing,
-    x1: number | null,
-    y1: number | null,
-    x2: number | null,
-    y2: number | null,
-    projectedPoints?: Array<readonly [number, number]>,
-    isDraft = false,
-  ) => {
-    const isSelected = !isDraft && selectedDrawingId === d.id;
-    const editable = !isDraft && !drawingsLocked && (activeTool === 'cursor' || isSelected);
-    const bodyClass = editable ? 'pointer-events-auto cursor-move' : undefined;
-    const effectiveWidth = d.lineWidth ?? strokeWidth;
-    const effectiveDash =
-      d.lineStyle === 'dashed'
-        ? '6 4'
-        : d.lineStyle === 'dotted'
-          ? '2 3'
-          : isDraft
-            ? '4 3'
-            : undefined;
-    const onBodyDown = (ev: React.PointerEvent<SVGElement>) => {
-      if (!editable) return;
-      startEditDrawingDrag(ev, d, 'move');
-    };
-    const renderHandle = (cx: number, cy: number, mode: 'p1' | 'p2') => {
-      if (isDraft) {
-        return <circle cx={cx} cy={cy} r={3.5} fill="#FFFFFF" stroke={d.color} strokeWidth={1.5} />;
-      }
-      return (
-        <g
-          onPointerDown={(ev) => {
-            if (drawingsLocked) return;
-            startEditDrawingDrag(ev, d, mode);
-          }}
-          className={drawingsLocked ? undefined : 'pointer-events-auto cursor-grab active:cursor-grabbing'}
-        >
-          <circle cx={cx} cy={cy} r={9} fill="transparent" />
-          <circle
-            cx={cx}
-            cy={cy}
-            r={isSelected ? 5 : 3.75}
-            fill="#FFFFFF"
-            stroke={isSelected ? '#2962FF' : d.color}
-            strokeWidth={isSelected ? 2 : 1.5}
-          />
-        </g>
-      );
-    };
-
-    if (d.tool === 'horizontal' && y1 != null) {
-      return (
-        <g key={d.id} onPointerDown={onBodyDown} className={editable ? 'pointer-events-auto cursor-ns-resize' : undefined}>
-          <line x1={0} y1={y1} x2="100%" y2={y1} stroke="transparent" strokeWidth={12} />
-          <line
-            x1={0}
-            y1={y1}
-            x2="100%"
-            y2={y1}
-            stroke={d.color}
-            strokeWidth={isSelected ? effectiveWidth + 1 : effectiveWidth}
-            strokeDasharray={d.lineStyle === 'solid' ? undefined : effectiveDash ?? '4 4'}
-          />
-          <text x={12} y={y1 - 4} fill={d.color} fontSize="10" fontFamily="monospace">
-            {fmtPrice(d.p1.price, precision)}
-          </text>
-        </g>
-      );
-    }
-
-    if (d.tool === 'horizontal_ray' && x1 != null && y1 != null) {
-      return (
-        <g key={d.id} onPointerDown={onBodyDown} className={bodyClass}>
-          <line x1={x1} y1={y1} x2="100%" y2={y1} stroke="transparent" strokeWidth={12} />
-          <line x1={x1} y1={y1} x2="100%" y2={y1} stroke={d.color} strokeWidth={isSelected ? effectiveWidth + 1 : effectiveWidth} strokeDasharray={effectiveDash} />
-          {renderHandle(x1, y1, 'p1')}
-        </g>
-      );
-    }
-
-    if (d.tool === 'vertical' && x1 != null) {
-      return (
-        <g key={d.id} onPointerDown={onBodyDown} className={editable ? 'pointer-events-auto cursor-ew-resize' : undefined}>
-          <line x1={x1} y1={0} x2={x1} y2="100%" stroke="transparent" strokeWidth={12} />
-          <line x1={x1} y1={0} x2={x1} y2="100%" stroke={d.color} strokeWidth={isSelected ? effectiveWidth + 1 : effectiveWidth} strokeDasharray={d.lineStyle === 'solid' ? undefined : effectiveDash ?? '4 3'} />
-        </g>
-      );
-    }
-
-    if (d.tool === 'cross_line' && x1 != null && y1 != null) {
-      return (
-        <g key={d.id} onPointerDown={onBodyDown} className={bodyClass}>
-          <line x1={0} y1={y1} x2="100%" y2={y1} stroke="transparent" strokeWidth={12} />
-          <line x1={x1} y1={0} x2={x1} y2="100%" stroke="transparent" strokeWidth={12} />
-          <line x1={0} y1={y1} x2="100%" y2={y1} stroke={d.color} strokeWidth={isSelected ? effectiveWidth + 1 : effectiveWidth} strokeDasharray={effectiveDash} />
-          <line x1={x1} y1={0} x2={x1} y2="100%" stroke={d.color} strokeWidth={isSelected ? effectiveWidth + 1 : effectiveWidth} strokeDasharray={effectiveDash} />
-          {renderHandle(x1, y1, 'p1')}
-        </g>
-      );
-    }
-
-    if ((d.tool === 'trendline' || d.tool === 'info_line' || d.tool === 'arrow') && x1 != null && y1 != null && x2 != null && y2 != null) {
-      const dx = x2 - x1;
-      const dy = y2 - y1;
-      const angle = Math.atan2(dy, dx);
-      const arrowLen = 10;
-      const ax1 = x2 - arrowLen * Math.cos(angle - Math.PI / 6);
-      const ay1 = y2 - arrowLen * Math.sin(angle - Math.PI / 6);
-      const ax2 = x2 - arrowLen * Math.cos(angle + Math.PI / 6);
-      const ay2 = y2 - arrowLen * Math.sin(angle + Math.PI / 6);
-      const diff = (d.p2?.price ?? d.p1.price) - d.p1.price;
-      const pct = d.p1.price ? (diff / d.p1.price) * 100 : 0;
-      const barSpan = Math.max(1, Math.round(Math.abs((d.p2?.time ?? d.p1.time) - d.p1.time) / Math.max(1, barStepSec)));
-      return (
-        <g key={d.id} onPointerDown={onBodyDown} className={bodyClass}>
-          <line x1={x1} y1={y1} x2={x2} y2={y2} stroke="transparent" strokeWidth={14} />
-          <line x1={x1} y1={y1} x2={x2} y2={y2} stroke={d.color} strokeWidth={isSelected ? effectiveWidth + 1 : effectiveWidth} strokeDasharray={effectiveDash} />
-          {d.tool === 'arrow' && (
-            <polyline
-              points={`${ax1},${ay1} ${x2},${y2} ${ax2},${ay2}`}
-              fill="none"
-              stroke={d.color}
-              strokeWidth={isSelected ? effectiveWidth + 1 : effectiveWidth}
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-          )}
-          {d.tool === 'info_line' && (
-            <g>
-              <rect
-                x={(x1 + x2) / 2 - 68}
-                y={(y1 + y2) / 2 - 22}
-                width={136}
-                height={18}
-                rx={3}
-                fill={darkMode ? '#1E222D' : '#FFFFFF'}
-                stroke={d.color}
-                strokeWidth={0.9}
-              />
-              <text
-                x={(x1 + x2) / 2}
-                y={(y1 + y2) / 2 - 10}
-                textAnchor="middle"
-                fill={darkMode ? '#D1D4DC' : '#131722'}
-                fontSize="9.5"
-                fontFamily="monospace"
-              >
-                {diff >= 0 ? '+' : ''}{pct.toFixed(2)}% · {barSpan} bars
-              </text>
-            </g>
-          )}
-          {renderHandle(x1, y1, 'p1')}
-          {renderHandle(x2, y2, 'p2')}
-        </g>
-      );
-    }
-
-    if ((d.tool === 'ray' || d.tool === 'extended') && x1 != null && y1 != null && x2 != null && y2 != null) {
-      const dx = x2 - x1;
-      const dy = y2 - y1;
-      const len = Math.hypot(dx, dy) || 1;
-      const nx = dx / len;
-      const ny = dy / len;
-      const extX1 = d.tool === 'extended' ? x1 - nx * 2400 : x1;
-      const extY1 = d.tool === 'extended' ? y1 - ny * 2400 : y1;
-      const extX2 = x2 + nx * 2400;
-      const extY2 = y2 + ny * 2400;
-      return (
-        <g key={d.id} onPointerDown={onBodyDown} className={bodyClass}>
-          <line x1={extX1} y1={extY1} x2={extX2} y2={extY2} stroke="transparent" strokeWidth={14} />
-          <line x1={extX1} y1={extY1} x2={extX2} y2={extY2} stroke={d.color} strokeWidth={isSelected ? strokeWidth + 1 : strokeWidth} strokeDasharray={isDraft ? '4 3' : undefined} />
-          {renderHandle(x1, y1, 'p1')}
-          {renderHandle(x2, y2, 'p2')}
-        </g>
-      );
-    }
-
-    if (d.tool === 'channel' && x1 != null && y1 != null && x2 != null && y2 != null) {
-      const offset = 36;
-      return (
-        <g key={d.id} onPointerDown={onBodyDown} className={bodyClass}>
-          <polygon
-            points={`${x1},${y1} ${x2},${y2} ${x2},${y2 + offset} ${x1},${y1 + offset}`}
-            fill="rgba(41, 98, 255, 0.08)"
-          />
-          <line x1={x1} y1={y1} x2={x2} y2={y2} stroke={d.color} strokeWidth={isSelected ? strokeWidth + 1 : strokeWidth} />
-          <line x1={x1} y1={y1 + offset / 2} x2={x2} y2={y2 + offset / 2} stroke={d.color} strokeWidth={1} strokeDasharray="3 3" />
-          <line x1={x1} y1={y1 + offset} x2={x2} y2={y2 + offset} stroke={d.color} strokeWidth={isSelected ? strokeWidth + 1 : strokeWidth} />
-          {renderHandle(x1, y1, 'p1')}
-          {renderHandle(x2, y2, 'p2')}
-        </g>
-      );
-    }
-
-    if ((d.tool === 'fib' || d.tool === 'fib_ext') && x1 != null && y1 != null && x2 != null && y2 != null) {
-      const left = Math.min(x1, x2);
-      const right = Math.max(x1, x2, left + 90);
-      const levels = d.tool === 'fib_ext' ? [0, 0.618, 1, 1.272, 1.618] : [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1];
-      return (
-        <g key={d.id} onPointerDown={onBodyDown} className={bodyClass}>
-          <rect x={left} y={Math.min(y1, y2)} width={Math.max(10, right - left)} height={Math.max(10, Math.abs(y2 - y1))} fill="transparent" />
-          <line x1={x1} y1={y1} x2={x2} y2={y2} stroke={d.color} strokeWidth={1} strokeDasharray="3 3" strokeOpacity={0.6} />
-          {levels.map((lvl) => {
-            const ly = y1 + (y2 - y1) * lvl;
-            const levelPrice = d.p1.price + ((d.p2?.price ?? d.p1.price) - d.p1.price) * lvl;
-            return (
-              <g key={lvl}>
-                <line x1={left} y1={ly} x2={right} y2={ly} stroke={d.color} strokeWidth={isSelected ? 1.5 : 1} strokeOpacity={0.85} />
-                <text x={left + 4} y={ly - 3} fill={d.color} fontSize="9.5" fontFamily="monospace">
-                  {lvl.toFixed(3)} ({fmtPrice(levelPrice, precision)})
-                </text>
-              </g>
-            );
-          })}
-          {renderHandle(x1, y1, 'p1')}
-          {renderHandle(x2, y2, 'p2')}
-        </g>
-      );
-    }
-
-    if (d.tool === 'pattern' && x1 != null && y1 != null && x2 != null && y2 != null) {
-      const mx1 = x1 + (x2 - x1) * 0.28;
-      const my1 = y1 - (y2 - y1) * 0.45;
-      const mx2 = x1 + (x2 - x1) * 0.54;
-      const my2 = y1 + (y2 - y1) * 0.22;
-      const mx3 = x1 + (x2 - x1) * 0.78;
-      const my3 = y1 - (y2 - y1) * 0.2;
-      const pts = [
-        [x1, y1, 'X'],
-        [mx1, my1, 'A'],
-        [mx2, my2, 'B'],
-        [mx3, my3, 'C'],
-        [x2, y2, 'D'],
-      ] as const;
-      return (
-        <g key={d.id} onPointerDown={onBodyDown} className={bodyClass}>
-          <polyline
-            points={pts.map((p) => `${p[0]},${p[1]}`).join(' ')}
-            fill="rgba(126,87,194,0.08)"
-            stroke={d.color}
-            strokeWidth={isSelected ? 2.2 : 1.6}
-          />
-          {pts.map(([px, py, lbl]) => (
-            <g key={lbl}>
-              <circle cx={px} cy={py} r={3.5} fill="#FFFFFF" stroke={d.color} strokeWidth={1.5} />
-              <text x={px} y={py - 7} textAnchor="middle" fill={d.color} fontSize="10" fontWeight="600">
-                {lbl}
-              </text>
-            </g>
-          ))}
-          {renderHandle(x1, y1, 'p1')}
-          {renderHandle(x2, y2, 'p2')}
-        </g>
-      );
-    }
-
-    if ((d.tool === 'rect' || d.tool === 'date_range' || d.tool === 'price_range') && x1 != null && y1 != null && x2 != null && y2 != null) {
-      const left = Math.min(x1, x2);
-      const top = Math.min(y1, y2);
-      const width = Math.max(4, Math.abs(x2 - x1));
-      const height = Math.max(4, Math.abs(y2 - y1));
-      const diff = (d.p2?.price ?? d.p1.price) - d.p1.price;
-      const pct = d.p1.price ? (diff / d.p1.price) * 100 : 0;
-      const label =
-        d.tool === 'price_range'
-          ? `${diff >= 0 ? '+' : ''}${fmtPrice(diff, precision)} (${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%)`
-          : d.tool === 'date_range'
-            ? `${Math.max(1, Math.round(Math.abs((d.p2?.time ?? d.p1.time) - d.p1.time) / 3600))}h span`
-            : '';
-      return (
-        <g key={d.id} onPointerDown={onBodyDown} className={bodyClass}>
-          <rect
-            x={left}
-            y={top}
-            width={width}
-            height={height}
-            fill="rgba(41, 98, 255, 0.12)"
-            stroke={d.color}
-            strokeWidth={isSelected ? 2 : 1.4}
-          />
-          {label && (
-            <text x={left + width / 2} y={top + height / 2 + 4} textAnchor="middle" fill={d.color} fontSize="10" fontFamily="monospace">
-              {label}
-            </text>
-          )}
-          {renderHandle(x1, y1, 'p1')}
-          {renderHandle(x2, y2, 'p2')}
-        </g>
-      );
-    }
-
-    if (d.tool === 'circle' && x1 != null && y1 != null && x2 != null && y2 != null) {
-      const cx = (x1 + x2) / 2;
-      const cy = (y1 + y2) / 2;
-      const r = Math.max(8, Math.hypot(x2 - x1, y2 - y1) / 2);
-      return (
-        <g key={d.id} onPointerDown={onBodyDown} className={bodyClass}>
-          <circle cx={cx} cy={cy} r={r} fill="rgba(41, 98, 255, 0.1)" stroke={d.color} strokeWidth={isSelected ? 2 : 1.4} />
-          {renderHandle(x1, y1, 'p1')}
-          {renderHandle(x2, y2, 'p2')}
-        </g>
-      );
-    }
-
-    if ((d.tool === 'brush' || d.tool === 'highlighter') && projectedPoints && projectedPoints.length >= 2) {
-      const isHl = d.tool === 'highlighter';
-      return (
-        <g key={d.id} onPointerDown={onBodyDown} className={bodyClass}>
-          <polyline
-            points={projectedPoints.map(([px, py]) => `${px},${py}`).join(' ')}
-            fill="none"
-            stroke="transparent"
-            strokeWidth={isHl ? 20 : 14}
-          />
-          <polyline
-            points={projectedPoints.map(([px, py]) => `${px},${py}`).join(' ')}
-            fill="none"
-            stroke={d.color}
-            strokeOpacity={isHl ? 0.34 : 1}
-            strokeWidth={isHl ? 14 : isSelected ? effectiveWidth + 1 : effectiveWidth}
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-        </g>
-      );
-    }
-
-    if ((d.tool === 'path' || d.tool === 'brush') && x1 != null && y1 != null && x2 != null && y2 != null) {
-      const mx = (x1 + x2) / 2;
-      return (
-        <g key={d.id} onPointerDown={onBodyDown} className={bodyClass}>
-          <path
-            d={`M ${x1} ${y1} L ${mx} ${y1} L ${x2} ${y2}`}
-            fill="none"
-            stroke={d.color}
-            strokeWidth={isSelected ? strokeWidth + 1 : strokeWidth}
-            strokeLinecap="round"
-          />
-          {renderHandle(x1, y1, 'p1')}
-          {renderHandle(x2, y2, 'p2')}
-        </g>
-      );
-    }
-
-    if (d.tool === 'ruler' && x1 != null && y1 != null && x2 != null && y2 != null) {
-      const left = Math.min(x1, x2);
-      const top = Math.min(y1, y2);
-      const width = Math.max(4, Math.abs(x2 - x1));
-      const height = Math.max(4, Math.abs(y2 - y1));
-      const diff = (d.p2?.price ?? d.p1.price) - d.p1.price;
-      const pct = d.p1.price ? (diff / d.p1.price) * 100 : 0;
-      const labelText = `${diff >= 0 ? '+' : ''}${fmtPrice(diff, precision)} (${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%)`;
-      return (
-        <g key={d.id} onPointerDown={onBodyDown} className={bodyClass}>
-          <rect x={left} y={top} width={width} height={height} fill="rgba(41, 98, 255, 0.14)" stroke="#2962FF" strokeWidth={1.5} />
-          <line x1={(x1 + x2) / 2} y1={y1} x2={(x1 + x2) / 2} y2={y2} stroke="#2962FF" strokeWidth={1.5} />
-          {renderHandle(x1, y1, 'p1')}
-          {renderHandle(x2, y2, 'p2')}
-          <rect x={left + width / 2 - 78} y={top + height + 6} width={156} height={22} rx={4} fill={darkMode ? '#1E222D' : '#FFFFFF'} stroke={darkMode ? '#2A2E39' : '#E0E3EB'} />
-          <text x={left + width / 2} y={top + height + 21} textAnchor="middle" fill={darkMode ? '#D1D4DC' : '#131722'} fontSize="10" fontFamily="monospace">
-            {labelText}
-          </text>
-        </g>
-      );
-    }
-
-    if ((d.tool === 'long_pos' || d.tool === 'short_pos') && x1 != null && y1 != null && mainSeriesRef.current) {
-      const ms = mainSeriesRef.current;
-      const isLong = d.tool === 'long_pos';
-      const tpPrice = d.p2?.price ?? (isLong ? d.p1.price * 1.012 : d.p1.price * 0.988);
-      const explicitSl = d.points?.[0]?.price;
-      const halfDelta = Math.abs(tpPrice - d.p1.price) / 2;
-      const slPrice =
-        typeof explicitSl === 'number' && Number.isFinite(explicitSl)
-          ? explicitSl
-          : isLong
-            ? d.p1.price - halfDelta
-            : d.p1.price + halfDelta;
-      const riskDist = Math.max(1e-8, Math.abs(d.p1.price - slPrice));
-      const rrVal = Math.abs(tpPrice - d.p1.price) / riskDist;
-      const tpY = ms.priceToCoordinate(tpPrice) ?? (isLong ? y1 - 44 : y1 + 44);
-      const slY = ms.priceToCoordinate(slPrice) ?? (isLong ? y1 + 24 : y1 - 24);
-      const boxWidth = x2 != null ? Math.max(54, Math.abs(x2 - x1)) : 120;
-      const boxX = x2 != null ? Math.min(x1, x2) : x1;
-      return (
-        <g key={d.id} onPointerDown={onBodyDown} className={bodyClass}>
-          <rect x={boxX} y={Math.min(y1, tpY)} width={boxWidth} height={Math.max(4, Math.abs(tpY - y1))} fill="rgba(8, 153, 129, 0.16)" stroke="#089981" strokeWidth={1} />
-          <rect x={boxX} y={Math.min(y1, slY)} width={boxWidth} height={Math.max(4, Math.abs(slY - y1))} fill="rgba(242, 54, 69, 0.16)" stroke="#F23645" strokeWidth={1} />
-          <line x1={boxX} y1={y1} x2={boxX + boxWidth} y2={y1} stroke={darkMode ? '#D1D4DC' : '#131722'} strokeWidth={1} />
-          <text x={boxX + 6} y={y1 - 4} fill={darkMode ? '#FFFFFF' : '#131722'} fontSize="10" fontFamily="monospace">
-            {isLong ? 'LONG' : 'SHORT'} @ {fmtPrice(d.p1.price, precision)} ({rrVal.toFixed(1)}R)
-          </text>
-          {renderHandle(x1, y1, 'p1')}
-          {x2 != null && renderHandle(x2, tpY, 'p2')}
-        </g>
-      );
-    }
-
-    if (d.tool === 'text' && x1 != null && y1 != null) {
-      return (
-        <text
-          key={d.id}
-          x={x1}
-          y={y1}
-          fill={d.color}
-          fontSize="12"
-          fontWeight="500"
-          fontFamily="-apple-system, BlinkMacSystemFont, 'Trebuchet MS', Roboto, sans-serif"
-          onPointerDown={onBodyDown}
-          className={bodyClass}
-        >
-          {d.text || 'Note'}
-        </text>
-      );
-    }
-
-    if (d.tool === 'callout' && x1 != null && y1 != null) {
-      const txt = d.text || 'Callout';
-      const boxW = Math.max(68, txt.length * 7 + 16);
-      return (
-        <g key={d.id} onPointerDown={onBodyDown} className={bodyClass}>
-          <line x1={x1} y1={y1} x2={x1 + 18} y2={y1 - 22} stroke={d.color} strokeWidth={1.3} />
-          <rect
-            x={x1 + 14}
-            y={y1 - 44}
-            width={boxW}
-            height={24}
-            rx={4}
-            fill={darkMode ? '#1E222D' : '#FFFFFF'}
-            stroke={d.color}
-            strokeWidth={1.3}
-          />
-          <text
-            x={x1 + 22}
-            y={y1 - 28}
-            fill={darkMode ? '#D1D4DC' : '#131722'}
-            fontSize="11"
-            fontWeight="500"
-          >
-            {txt}
-          </text>
-          {renderHandle(x1, y1, 'p1')}
-        </g>
-      );
-    }
-
-    if (d.tool === 'price_label' && x1 != null && y1 != null) {
-      const pTxt = fmtPrice(d.p1.price, precision);
-      return (
-        <g key={d.id} onPointerDown={onBodyDown} className={bodyClass}>
-          <polygon
-            points={`${x1},${y1} ${x1 + 8},${y1 - 10} ${x1 + 74},${y1 - 10} ${x1 + 74},${y1 + 10} ${x1 + 8},${y1 + 10}`}
-            fill={d.color}
-          />
-          <text x={x1 + 13} y={y1 + 3.5} fill="#FFFFFF" fontSize="10.5" fontWeight="600" fontFamily="monospace">
-            {pTxt}
-          </text>
-        </g>
-      );
-    }
-
-    if (d.tool === 'marker' && x1 != null && y1 != null) {
-      return (
-        <g key={d.id} onPointerDown={onBodyDown} className={bodyClass}>
-          <circle cx={x1} cy={y1} r={9} fill="rgba(245, 158, 11, 0.18)" stroke={d.color} strokeWidth={1.5} />
-          <circle cx={x1} cy={y1} r={2.5} fill={d.color} />
-        </g>
-      );
-    }
-
-    return null;
-  };
-
   const selectedDrawing = useMemo(
     () => (selectedDrawingId ? symbolDrawings.find((d) => d.id === selectedDrawingId) ?? null : null),
     [selectedDrawingId, symbolDrawings],
+  );
+
+  const settingsDrawing = useMemo(
+    () => (settingsDrawingId ? drawings.find((d) => d.id === settingsDrawingId) ?? null : null),
+    [settingsDrawingId, drawings],
   );
 
   // Live two-line Current Price + Countdown Pill Y-coordinate on right price scale (clamped to Pane 0)
@@ -4373,6 +4608,7 @@ export function TradingViewChart({
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}
+            onDoubleClick={handleCanvasDoubleClick}
             onContextMenu={handleContextMenu}
             onWheel={scheduleOverlaySync}
           >
@@ -4502,8 +4738,8 @@ export function TradingViewChart({
                   })()}
                 </div>
 
-                {/* Row 2: TradingView Exact Stacked SELL / Spread / BUY Quick Order Boxes (68×34px, rounded-6px, superscript pipette) */}
-                {!compact && !replayActive && latestBar && onQuickOrder && appearance.showBuySellButtons !== false && (() => {
+                {/* Row 2: TradingView Exact Stacked SELL / Spread / BUY Quick Order Boxes (works in Live AND Bar Replay!) */}
+                {!compact && latestBar && onQuickOrder && appearance.showBuySellButtons !== false && (() => {
                   const isFx = symbol.startsWith('FX_IDC:');
                   const spread = isFx
                     ? Math.max(minMove * 3, latestBar.close * 0.00007)
@@ -4920,30 +5156,36 @@ export function TradingViewChart({
                     </span>
                   </button>
                 )}
-                {onQuickOrder && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onQuickOrder('LONG');
-                        setContextMenu(null);
-                      }}
-                      className="w-full px-3 py-1.5 text-left hover:bg-[#F0F3FA] dark:hover:bg-[#2A2E39] flex items-center gap-2 text-[#2962FF]"
-                    >
-                      <span>Buy {shortTicker} @ {fmtPrice(contextMenu.price, precision)}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onQuickOrder('SHORT');
-                        setContextMenu(null);
-                      }}
-                      className="w-full px-3 py-1.5 text-left hover:bg-[#F0F3FA] dark:hover:bg-[#2A2E39] flex items-center gap-2 text-[#F23645]"
-                    >
-                      <span>Sell {shortTicker} @ {fmtPrice(contextMenu.price, precision)}</span>
-                    </button>
-                  </>
-                )}
+                {onQuickOrder && (() => {
+                  const buyType = inferOrderTypeFromPrice('LONG', contextMenu.price, effectiveLivePrice, minMove);
+                  const sellType = inferOrderTypeFromPrice('SHORT', contextMenu.price, effectiveLivePrice, minMove);
+                  const buyLbl = buyType === 'MARKET' ? 'Buy' : buyType === 'LIMIT' ? 'Buy Limit' : 'Buy Stop';
+                  const sellLbl = sellType === 'MARKET' ? 'Sell' : sellType === 'LIMIT' ? 'Sell Limit' : 'Sell Stop';
+                  return (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onQuickOrder('LONG', contextMenu.price);
+                          setContextMenu(null);
+                        }}
+                        className="w-full px-3 py-1.5 text-left hover:bg-[#F0F3FA] dark:hover:bg-[#2A2E39] flex items-center gap-2 text-[#2962FF]"
+                      >
+                        <span>{buyLbl} {shortTicker} @ {fmtPrice(contextMenu.price, precision)}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onQuickOrder('SHORT', contextMenu.price);
+                          setContextMenu(null);
+                        }}
+                        className="w-full px-3 py-1.5 text-left hover:bg-[#F0F3FA] dark:hover:bg-[#2A2E39] flex items-center gap-2 text-[#F23645]"
+                      >
+                        <span>{sellLbl} {shortTicker} @ {fmtPrice(contextMenu.price, precision)}</span>
+                      </button>
+                    </>
+                  );
+                })()}
                 <button
                   type="button"
                   onClick={() => {
@@ -5029,43 +5271,32 @@ export function TradingViewChart({
               </div>
             )}
 
-            {/* TradingView Floating Favorite Drawings Toolbar (when toggled via bottom star) */}
+            {/* TradingView Floating Favorite Drawings Toolbar (crisp SVG tool icons) */}
             {showFavoritesToolbar && favoriteTools.length > 0 && !compact && !replayActive && onSelectTool && (
               <div
                 onPointerDown={(e) => e.stopPropagation()}
-                className="absolute top-2.5 right-[80px] z-30 flex items-center gap-0.5 px-1.5 py-1 rounded-md border border-[#E0E3EB] dark:border-[#2A2E39] bg-white/95 dark:bg-[#1E222D]/95 shadow-md"
+                onMouseDown={(e) => e.stopPropagation()}
+                className="absolute top-2.5 right-[80px] z-30 flex items-center gap-0.5 px-1 py-1 rounded-[7px] border border-[#E0E3EB] dark:border-[#2A2E39] bg-white/98 dark:bg-[#1E222D]/98 shadow-[0_4px_14px_rgba(19,23,34,0.16)]"
               >
-                {favoriteTools.map((toolId) => (
-                  <button
-                    key={toolId}
-                    type="button"
-                    onClick={() => onSelectTool(toolId)}
-                    title={toolId.replace(/_/g, ' ')}
-                    className={`px-2 py-1 rounded text-[11px] font-medium capitalize transition-colors ${
-                      activeTool === toolId
-                        ? 'bg-[#2962FF]/15 text-[#2962FF]'
-                        : 'text-[#131722] dark:text-[#D1D4DC] hover:bg-[#F0F3FA] dark:hover:bg-[#2A2E39]'
-                    }`}
-                  >
-                    {toolId === 'trendline'
-                      ? 'TL'
-                      : toolId === 'horizontal'
-                        ? 'H-Line'
-                        : toolId === 'horizontal_ray'
-                          ? 'H-Ray'
-                          : toolId === 'vertical'
-                            ? 'V-Line'
-                            : toolId === 'fib'
-                              ? 'Fib'
-                              : toolId === 'long_pos'
-                                ? 'Long'
-                                : toolId === 'short_pos'
-                                  ? 'Short'
-                                  : toolId === 'rect'
-                                    ? 'Box'
-                                    : toolId.replace(/_/g, ' ')}
-                  </button>
-                ))}
+                {favoriteTools.map((toolId) => {
+                  const meta = toolId !== 'cursor' && toolId !== 'zoom' ? DRAWING_TOOL_META[toolId] : null;
+                  return (
+                    <button
+                      key={toolId}
+                      type="button"
+                      onClick={() => onSelectTool(toolId)}
+                      title={meta?.label ?? toolId.replace(/_/g, ' ')}
+                      aria-label={meta?.label ?? toolId}
+                      className={`h-7 w-7 rounded-[5px] flex items-center justify-center transition-colors cursor-pointer ${
+                        activeTool === toolId
+                          ? 'bg-[#2962FF]/15 text-[#2962FF]'
+                          : 'text-[#131722] dark:text-[#D1D4DC] hover:bg-[#F0F3FA] dark:hover:bg-[#2A2E39]'
+                      }`}
+                    >
+                      {renderDrawingToolIcon(toolId)}
+                    </button>
+                  );
+                })}
               </div>
             )}
 
@@ -5474,50 +5705,54 @@ export function TradingViewChart({
                 </g>
               )}
 
-              {/* Saved Sticky Drawings */}
-              {projectedDrawings.map(({ d, x1, y1, x2, y2, projectedPoints }) =>
-                renderProjectedShape(d, x1, y1, x2, y2, projectedPoints, false),
-              )}
-
-              {/* Live Rubber-Band Preview while clicking or dragging */}
-              {projectedDraft?.kind === 'brush' && (
-                <polyline
-                  points={projectedDraft.pts.map(([px, py]) => `${px},${py}`).join(' ')}
-                  fill="none"
-                  stroke={projectedDraft.isHighlighter ? '#F59E0B' : '#2962FF'}
-                  strokeOpacity={projectedDraft.isHighlighter ? 0.35 : 1}
-                  strokeWidth={projectedDraft.isHighlighter ? 14 : strokeWidth}
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
+              {/* Clipped TradingView Drawing Engine Layer (strictly inside Pane 0 plot area — never bleeds onto axes or sub-panes!) */}
+              <g clipPath={`url(#${plotClipId})`}>
+                <DrawingSvgLayer
+                  drawings={renderedDrawings}
+                  draftDrawing={draftDrawing}
+                  pendingPoints={pendingPoints}
+                  selectedDrawingId={selectedDrawingId}
+                  hoveredDrawingId={hoveredDrawingId}
+                  activeTool={activeTool}
+                  drawingsLocked={drawingsLocked}
+                  darkMode={darkMode}
+                  precision={precision}
+                  minMove={minMove}
+                  barStepSec={barStepSec}
+                  bars={bars}
+                  livePrice={effectiveLivePrice}
+                  plotRight={sessionOverlays.plotRight}
+                  plotBottom={sessionOverlays.plotBottom}
+                  magnetSnapPoint={magnetSnapPoint}
+                  timeToX={anchorTimeToX}
+                  priceToY={anchorPriceToY}
+                  onStartEdit={startEditDrawingDrag}
+                  onHoverDrawing={setHoveredDrawingId}
+                  onDoubleClickDrawing={handleDoubleClickDrawing}
+                  onContextMenuDrawing={handleDrawingContextMenu}
                 />
-              )}
-
-              {projectedDraft?.kind === 'pair' &&
-                renderProjectedShape(
-                  {
-                    id: 'draft-preview',
-                    symbol,
-                    tool: projectedDraft.tool,
-                    p1: projectedDraft.p1,
-                    p2: projectedDraft.p2,
-                    color: projectedDraft.color,
-                  },
-                  projectedDraft.x1,
-                  projectedDraft.y1,
-                  projectedDraft.x2,
-                  projectedDraft.y2,
-                  undefined,
-                  true,
-                )}
-
-              {/* First pending click anchor dot */}
-              {pendingPoint && (() => {
-                const px = anchorTimeToX(pendingPoint.time);
-                const py = mainSeriesRef.current?.priceToCoordinate(pendingPoint.price) ?? null;
-                if (px == null || py == null) return null;
-                return <circle cx={px} cy={py} r={4.5} fill="#2962FF" stroke="#FFFFFF" strokeWidth={1.5} />;
-              })()}
+              </g>
             </svg>
+
+            {/* Interactive TradingView Active Positions, Draggable TP/SL Brackets & Pending Limit/Stop Orders */}
+            <PositionOverlayLayer
+              positions={activeOverlayPositions}
+              pendingOrders={symbolPendingOrders}
+              currentPrice={effectiveLivePrice}
+              precision={precision}
+              minMove={minMove}
+              darkMode={darkMode}
+              plotRight={sessionOverlays.plotRight}
+              plotBottom={sessionOverlays.plotBottom}
+              priceToY={anchorPriceToY}
+              yToPrice={coordYToPrice}
+              timeToX={anchorTimeToX}
+              onClosePosition={onClosePosition}
+              onReversePosition={onReversePosition}
+              onModifyPositionBracket={onModifyPositionBracket}
+              onModifyPendingOrder={onModifyPendingOrder}
+              onCancelPendingOrder={onCancelPendingOrder}
+            />
 
             {/* Inline Text Annotation Composer */}
             {textDraft && (
@@ -5526,13 +5761,18 @@ export function TradingViewChart({
                 autoFocus
                 placeholder="Type label, press Enter"
                 value={textDraft.value}
+                onPointerDown={(e) => e.stopPropagation()}
+                onMouseDown={(e) => e.stopPropagation()}
                 onChange={(e) => setTextDraft({ ...textDraft, value: e.target.value })}
                 onBlur={commitTextDraft}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') commitTextDraft();
                   if (e.key === 'Escape') setTextDraft(null);
                 }}
-                style={{ left: Math.max(8, textDraft.x), top: Math.max(8, textDraft.y - 14) }}
+                style={{
+                  left: Math.max(8, Math.min((containerRef.current?.clientWidth ?? 400) - 200, textDraft.x)),
+                  top: Math.max(8, Math.min((containerRef.current?.clientHeight ?? 300) - 40, textDraft.y - 14)),
+                }}
                 className="absolute z-40 rounded border border-[#2962FF] bg-white dark:bg-[#1E222D] px-2 py-1 text-xs text-[#131722] dark:text-white shadow-md outline-none"
               />
             )}
@@ -5735,154 +5975,59 @@ export function TradingViewChart({
               )
             )}
 
-            {/* TradingView Floating Drawing Properties Toolbar (appears when a drawing is selected or active) */}
-            {(selectedDrawing || symbolDrawings.length > 0) && !compact && !replayActive && (
-              <div
-                onPointerDown={(e) => e.stopPropagation()}
-                className="absolute top-2.5 left-1/2 -translate-x-1/2 z-30 bg-white/98 dark:bg-[#1E222D]/98 border border-[#E0E3EB] dark:border-[#2A2E39] shadow-[0_2px_10px_rgba(19,23,34,0.14)] rounded-md px-2 py-1 flex items-center gap-1.5 text-xs"
-              >
-                {selectedDrawing && onUpdateDrawing && (
-                  <>
-                    <div className="flex items-center gap-1 pr-1 border-r border-[#E0E3EB] dark:border-[#2A2E39]">
-                      {TV_DRAWING_COLORS.map((hex) => (
-                        <button
-                          key={hex}
-                          type="button"
-                          onClick={() => onUpdateDrawing({ ...selectedDrawing, color: hex })}
-                          title={`Color ${hex}`}
-                          className={`w-4 h-4 rounded-sm border transition-transform hover:scale-110 ${
-                            selectedDrawing.color === hex
-                              ? 'ring-2 ring-[#2962FF] ring-offset-1 dark:ring-offset-[#1E222D]'
-                              : 'border-black/15 dark:border-white/20'
-                          }`}
-                          style={{ backgroundColor: hex }}
-                        />
-                      ))}
-                    </div>
+            {/* TradingView Draggable Floating Drawing Properties Toolbar (appears when a drawing is selected) */}
+            {selectedDrawing && onUpdateDrawing && onDeleteDrawing && !compact && (
+              <DrawingFloatingToolbar
+                drawing={selectedDrawing}
+                darkMode={darkMode}
+                onUpdate={onUpdateDrawing}
+                onClone={handleCloneDrawing}
+                onDelete={(id) => {
+                  onDeleteDrawing(id);
+                  setSelectedDrawingId(null);
+                  setSettingsDrawingId((curr) => (curr === id ? null : curr));
+                }}
+                onOpenSettings={(d) => setSettingsDrawingId(d.id)}
+                onCreateOrderFromPosition={onCreateOrderFromPosition}
+              />
+            )}
 
-                    <div className="flex items-center gap-0.5 pr-1 border-r border-[#E0E3EB] dark:border-[#2A2E39]">
-                      {([1, 2, 3, 4] as const).map((w) => (
-                        <button
-                          key={w}
-                          type="button"
-                          onClick={() => onUpdateDrawing({ ...selectedDrawing, lineWidth: w })}
-                          title={`${w}px stroke`}
-                          className={`px-1.5 py-0.5 rounded text-[11px] font-medium ${
-                            (selectedDrawing.lineWidth ?? strokeWidth) === w
-                              ? 'bg-[#2962FF]/15 text-[#2962FF]'
-                              : 'text-[#787B86] hover:bg-[#F0F3FA] dark:hover:bg-[#2A2E39]'
-                          }`}
-                        >
-                          {w}px
-                        </button>
-                      ))}
-                    </div>
+            {/* TradingView Drawing Right-Click Context Menu */}
+            {drawingContextMenu && onUpdateDrawing && onDeleteDrawing && (
+              <DrawingContextMenu
+                x={drawingContextMenu.x}
+                y={drawingContextMenu.y}
+                drawing={drawingContextMenu.drawing}
+                onOpenSettings={(d) => setSettingsDrawingId(d.id)}
+                onCreateOrderFromPosition={onCreateOrderFromPosition}
+                onClone={handleCloneDrawing}
+                onToggleLock={(d) => onUpdateDrawing({ ...d, locked: !d.locked })}
+                onHide={(d) => {
+                  onUpdateDrawing({ ...d, hidden: true });
+                  setSelectedDrawingId(null);
+                }}
+                onBringToFront={handleBringToFront}
+                onSendToBack={handleSendToBack}
+                onDelete={(id) => {
+                  onDeleteDrawing(id);
+                  setSelectedDrawingId(null);
+                  setSettingsDrawingId((curr) => (curr === id ? null : curr));
+                }}
+                onClose={() => setDrawingContextMenu(null)}
+              />
+            )}
 
-                    <div className="flex items-center gap-0.5 pr-1 border-r border-[#E0E3EB] dark:border-[#2A2E39]">
-                      {(
-                        [
-                          ['solid', '—'],
-                          ['dashed', '- -'],
-                          ['dotted', '···'],
-                        ] as const
-                      ).map(([st, glyph]) => (
-                        <button
-                          key={st}
-                          type="button"
-                          onClick={() => onUpdateDrawing({ ...selectedDrawing, lineStyle: st })}
-                          title={`${st} line`}
-                          className={`px-1.5 py-0.5 rounded text-[10px] font-mono ${
-                            (selectedDrawing.lineStyle ?? 'solid') === st
-                              ? 'bg-[#2962FF]/15 text-[#2962FF]'
-                              : 'text-[#787B86] hover:bg-[#F0F3FA] dark:hover:bg-[#2A2E39]'
-                          }`}
-                        >
-                          {glyph}
-                        </button>
-                      ))}
-                    </div>
-
-                    {onAddDrawing && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const offsetP = Math.max(minMove * 10, selectedDrawing.p1.price * 0.002);
-                          onAddDrawing({
-                            ...selectedDrawing,
-                            id: `drw-${Date.now()}`,
-                            p1: { ...selectedDrawing.p1, price: Number((selectedDrawing.p1.price + offsetP).toFixed(precision)) },
-                            p2: selectedDrawing.p2
-                              ? { ...selectedDrawing.p2, price: Number((selectedDrawing.p2.price + offsetP).toFixed(precision)) }
-                              : undefined,
-                          });
-                        }}
-                        title="Clone drawing"
-                        className="p-1 rounded text-[#787B86] hover:text-[#131722] dark:hover:text-white hover:bg-[#F0F3FA] dark:hover:bg-[#2A2E39]"
-                      >
-                        <Copy className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                  </>
-                )}
-
-                {!selectedDrawing && (
-                  <button
-                    type="button"
-                    onClick={() => setStrokeWidth((w) => (w === 2 ? 1 : 2))}
-                    className="px-1.5 py-0.5 rounded text-[11px] text-[#131722] dark:text-white hover:bg-[#F0F3FA] dark:hover:bg-[#2A2E39]"
-                    title="Default line thickness"
-                  >
-                    — {strokeWidth}px
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  onClick={toggleLocked}
-                  title={drawingsLocked ? 'Unlock drawings' : 'Lock drawings'}
-                  className={`p-1 rounded ${drawingsLocked ? 'text-[#2962FF]' : 'text-[#787B86] hover:text-[#131722] dark:hover:text-white'}`}
-                >
-                  {drawingsLocked ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
-                </button>
-                {onDeleteDrawing && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const targetId = selectedDrawingId || symbolDrawings[symbolDrawings.length - 1]?.id;
-                      if (targetId) {
-                        onDeleteDrawing(targetId);
-                        setSelectedDrawingId(null);
-                      }
-                      setPendingPoint(null);
-                      setDragPreview(null);
-                      setBrushDraftPoints([]);
-                      setTextDraft(null);
-                      onSelectTool?.('cursor');
-                    }}
-                    title={selectedDrawingId ? 'Delete selected drawing (Del)' : 'Delete last drawing'}
-                    className="p-1 rounded text-[#787B86] hover:text-[#F23645]"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                )}
-                {onClearDrawings && !selectedDrawing && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onClearDrawings();
-                      setSelectedDrawingId(null);
-                      setPendingPoint(null);
-                      setDragPreview(null);
-                      setBrushDraftPoints([]);
-                      setTextDraft(null);
-                      onSelectTool?.('cursor');
-                    }}
-                    className="text-[11px] text-[#787B86] hover:text-[#F23645] px-1"
-                  >
-                    Clear
-                  </button>
-                )}
-              </div>
+            {/* TradingView Full Drawing Settings Modal (Style / Text / Coordinates / Visibility) */}
+            {settingsDrawing && onUpdateDrawing && (
+              <DrawingSettingsModal
+                drawing={settingsDrawing}
+                precision={precision}
+                minMove={minMove}
+                barStepSec={barStepSec}
+                darkMode={darkMode}
+                onClose={() => setSettingsDrawingId(null)}
+                onSave={onUpdateDrawing}
+              />
             )}
 
             {/* Hover Floating Chart Navigation Bar (Zoom Out, Zoom In, Back, Forward, Reset to Live) */}
@@ -5951,12 +6096,19 @@ export function TradingViewChart({
             {activeTool !== 'cursor' && !replaySelecting && (
               <div className="pointer-events-none absolute bottom-[76px] left-1/2 -translate-x-1/2 z-30 px-2.5 py-1 rounded bg-[#2962FF] text-white text-[11px] font-medium shadow-sm whitespace-nowrap">
                 {activeTool === 'zoom'
-                  ? 'Click chart to zoom in · Shift+Click to zoom out'
-                  : activeTool === 'brush'
-                    ? 'Press & drag freely on chart to sketch'
-                    : pendingPoint
-                      ? 'Click second point (Esc to cancel · Cursor to adjust)'
-                      : `${activeTool.replace('_', ' ')} — Drag or click two points${stayInDrawingMode ? ' · Continuous' : ''}`}
+                  ? 'Zoom — Click chart to zoom in · Shift+Click to zoom out'
+                  : (() => {
+                      const meta = DRAWING_TOOL_META[activeTool as ActiveDrawingTool];
+                      const progress =
+                        meta.requiredPoints > 2 && pendingPoints.length > 0
+                          ? ` (${pendingPoints.length + 1}/${meta.requiredPoints})`
+                          : meta.interaction === 'multi_point' && pendingPoints.length > 0
+                            ? ` (${pendingPoints.length} pts)`
+                            : '';
+                      const base =
+                        pendingPoints.length > 0 && meta.hintNext ? meta.hintNext : meta.hintFirst;
+                      return `${base}${progress}${stayInDrawingMode ? ' · Continuous' : ''}`;
+                    })()}
               </div>
             )}
           </div>

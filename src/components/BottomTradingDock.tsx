@@ -18,6 +18,7 @@ import { authFetch } from '../lib/authFetch';
 import type {
   BacktestResult,
   MarketCategory,
+  PendingOrder,
   StrategyVisualSpec,
   Timeframe,
   TradeRecord,
@@ -48,6 +49,8 @@ interface BottomTradingDockProps {
   activeStrategy: TradingStrategy | null;
   latestBacktest: BacktestResult | null;
   trades: TradeRecord[];
+  pendingOrders?: PendingOrder[];
+  startingCapital?: number;
   currentPrices: Record<string, number>;
   allowedMarkets?: MarketCategory[];
   onToggleOpen: () => void;
@@ -60,6 +63,7 @@ interface BottomTradingDockProps {
   ) => void;
   onOpenFullBacktester: () => void;
   onCloseTrade: (trade: TradeRecord, exitPrice: number) => Promise<void>;
+  onCancelPendingOrder?: (orderId: string) => void;
   externalPineDraft?: { code: string; title: string; nonce: number } | null;
 }
 
@@ -96,6 +100,8 @@ export function BottomTradingDock({
   activeStrategy,
   latestBacktest,
   trades,
+  pendingOrders = [],
+  startingCapital = 200,
   currentPrices,
   allowedMarkets,
   onToggleOpen,
@@ -105,6 +111,7 @@ export function BottomTradingDock({
   onUpdateStrategyPineMeta,
   onOpenFullBacktester,
   onCloseTrade,
+  onCancelPendingOrder,
   externalPineDraft,
 }: BottomTradingDockProps) {
   const [pineCode, setPineCode] = useState(DEFAULT_PINE);
@@ -268,7 +275,7 @@ export function BottomTradingDock({
           <span className="hidden md:inline text-[11px] font-mono tabular-nums text-slate-500 dark:text-[#787B86]">
             Paper Equity:{' '}
             <span className="text-slate-900 dark:text-white">
-              ${(100000 + closedPnl + unrealizedPnl).toLocaleString(undefined, { maximumFractionDigits: 0 })}
+              ${(startingCapital + closedPnl + unrealizedPnl).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
             </span>
           </span>
           <button
@@ -573,16 +580,16 @@ export function BottomTradingDock({
 
           {activeTab === 'trading' && (
             <div className="h-full overflow-auto">
-              {openTrades.length === 0 ? (
+              {openTrades.length === 0 && pendingOrders.length === 0 ? (
                 <div className="h-full flex items-center justify-center px-4 text-center text-xs text-slate-500 dark:text-[#787B86]">
-                  No open paper positions. Use the Order Ticket or ask AI Copilot to execute an authorized trade.
+                  No open paper positions or pending orders. Click BUY/SELL on the chart, use the Order Ticket, or convert a Long/Short Position drawing.
                 </div>
               ) : (
                 <table className="w-full min-w-[640px] text-left text-xs">
                   <thead className="sticky top-0 bg-slate-100 dark:bg-[#181C27] text-[10px] font-mono uppercase text-slate-500 dark:text-[#787B86]">
                     <tr>
                       <th className="px-3 py-1.5">Symbol</th>
-                      <th className="px-3 py-1.5">Side</th>
+                      <th className="px-3 py-1.5">Type / Side</th>
                       <th className="px-3 py-1.5">Qty</th>
                       <th className="px-3 py-1.5">Entry</th>
                       <th className="px-3 py-1.5">Mark</th>
@@ -613,24 +620,60 @@ export function BottomTradingDock({
                           <td className="px-3 py-1.5">{t.entryPrice}</td>
                           <td className="px-3 py-1.5">{mark}</td>
                           <td className="px-3 py-1.5 text-[11px]">
-                            <span className="text-[#F23645]">{t.stopLoss}</span> /{' '}
-                            <span className="text-[#089981]">{t.takeProfit}</span>
+                            <span className="text-[#F23645]">{t.stopLoss > 0 ? t.stopLoss : '—'}</span> /{' '}
+                            <span className="text-[#089981]">{t.takeProfit > 0 ? t.takeProfit : '—'}</span>
                           </td>
                           <td
                             className={`px-3 py-1.5 font-semibold ${
                               uPnl >= 0 ? 'text-[#089981]' : 'text-[#F23645]'
                             }`}
                           >
-                            {uPnl >= 0 ? '+' : ''}${uPnl}
+                            {uPnl >= 0 ? '+' : ''}${uPnl.toFixed(2)}
                           </td>
                           <td className="px-3 py-1.5 text-right">
                             <button
                               type="button"
                               onClick={() => onCloseTrade(t, mark)}
-                              className="px-2 py-0.5 text-[11px] rounded border border-[#F23645]/40 text-[#F23645] hover:bg-[#F23645] hover:text-white"
+                              className="px-2 py-0.5 text-[11px] rounded border border-[#F23645]/40 text-[#F23645] hover:bg-[#F23645] hover:text-white cursor-pointer"
                             >
                               Close
                             </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                    {pendingOrders.map((o) => {
+                      const mark = currentPrices[o.symbol] ?? o.entryPrice;
+                      return (
+                        <tr key={o.id} className="bg-[#2962FF]/[0.03]">
+                          <td className="px-3 py-1.5 font-semibold text-slate-900 dark:text-white">
+                            {o.symbol}
+                          </td>
+                          <td
+                            className={`px-3 py-1.5 font-semibold ${
+                              o.side === 'LONG' ? 'text-[#2962FF]' : 'text-[#F23645]'
+                            }`}
+                          >
+                            {o.side === 'LONG' ? 'BUY' : 'SELL'} {o.orderType}
+                          </td>
+                          <td className="px-3 py-1.5">{o.quantity}</td>
+                          <td className="px-3 py-1.5">{o.entryPrice}</td>
+                          <td className="px-3 py-1.5">{mark}</td>
+                          <td className="px-3 py-1.5 text-[11px]">
+                            <span className="text-[#F23645]">{o.stopLoss > 0 ? o.stopLoss : '—'}</span> /{' '}
+                            <span className="text-[#089981]">{o.takeProfit > 0 ? o.takeProfit : '—'}</span>
+                          </td>
+                          <td className="px-3 py-1.5 text-[11px] text-[#787B86]">PENDING</td>
+                          <td className="px-3 py-1.5 text-right">
+                            {onCancelPendingOrder && (
+                              <button
+                                type="button"
+                                onClick={() => onCancelPendingOrder(o.id)}
+                                className="px-2 py-0.5 text-[11px] rounded border border-slate-300 dark:border-[#363A45] text-[#787B86] hover:bg-[#F23645] hover:border-[#F23645] hover:text-white cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            )}
                           </td>
                         </tr>
                       );

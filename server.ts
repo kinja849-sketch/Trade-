@@ -10,6 +10,19 @@ import path from 'path';
 import { analyzeTraderBehavior } from './server/behaviorEngine';
 import { computeIndicatorOverlays, runStrategyBacktest } from './server/backtestEngine';
 import {
+  getForexFactoryEventsForQuery,
+  getForexFactorySkillMarkdown,
+  importForexFactoryCalendarData,
+  syncLiveForexFactoryFeeds,
+} from './server/forexFactoryService';
+import {
+  evaluateAiAgentSignalOnBars,
+  inferStrategyTrailingStopConfig,
+  operationalizeStrategyForAiAgent,
+  runComprehensiveDeepDive,
+} from './src/lib/aiTradingAgent';
+import { resolveTraderTimeframeHierarchy } from './src/lib/marketStructureEngine';
+import {
   analyzeKnowledgeSource,
   comprehendPineScriptWithGemini,
   generateOrRectifyPineWithGemini,
@@ -49,7 +62,39 @@ import {
   runDatafeedComplianceCheck,
   searchSymbolsLive,
 } from './server/marketData';
+import { liveMarketTickHub } from './server/liveTickStream';
 import { runOrchestratedChatTurn, sanitizeAiPlainText } from './server/multiAgentOrchestrator';
+import { assembleCognitiveMemory } from './server/cognitiveMemory';
+import { routeCognitiveIntent } from './server/intentRouter';
+import {
+  compareStrategyAgainstLibrary,
+  computeStrategyOperationalFingerprint,
+} from './server/strategyFingerprinter';
+import {
+  listWorkspaceAuditEntries,
+  planWorkspaceToolCommands,
+  validateWorkspaceToolCommand,
+  verifyWorkspaceCommandExecution,
+} from './server/workspaceController';
+import { verifyRenderedChartObservation } from './server/visualObservationBrain';
+import {
+  closePaperOrderManually,
+  evaluatePaperSessionOnBars,
+  getPaperTradingSession,
+  listPaperOrders,
+  listPaperTradingSessions,
+  startPaperTradingScheduler,
+  startPaperTradingSession,
+  updatePaperSessionStatus,
+} from './server/paperTradingRuntime';
+import {
+  applyControlledCorrection,
+  classifyOperationalFailure,
+  diagnoseAndProposeCorrection,
+  getRollbackSnapshot,
+  listControlledCorrections,
+  listSharedTechnicalLessons,
+} from './server/controlledLearning';
 import { classifyRequestIntent, createGeminiAgentAdapter } from './server/phase2cAgents';
 import { auditPineScriptAgainstIR } from './server/pineAuditor';
 import {
@@ -87,8 +132,12 @@ import type {
   BacktestResult,
   ChartControlAction,
   ChartIndicatorInstance,
+  ControlledCorrectionProposal,
+  CorrectionRootCause,
   ExecutionAssumptions,
+  KnowledgeDocument,
   OHLCVBar,
+  PaperTradingRiskConfig,
   Timeframe,
   TradeRecord,
   TraderBehaviorProfile,
@@ -97,7 +146,10 @@ import type {
   TraderProfile,
   TradingSettings,
   TradingStrategy,
+  VisualChartObservationInput,
   WorkflowRun,
+  WorkspaceChartStateSnapshot,
+  WorkspaceToolCommand,
 } from './src/types/trading';
 
 export const app = express();
@@ -671,6 +723,69 @@ app.get('/api/market/quotes', async (req, res) => {
   }
 });
 
+// Real-time Server-Sent Events (SSE) market tick stream backed by live Yahoo WS & Binance WS
+app.get('/api/market/stream', (req, res) => {
+  const raw = String(req.query.symbols || '');
+  const list = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .slice(0, 40);
+
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  if (typeof res.flushHeaders === 'function') {
+    res.flushHeaders();
+  }
+
+  let closed = false;
+  const writeEvent = (payload: Record<string, unknown>) => {
+    if (closed || res.writableEnded) return;
+    try {
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    } catch {
+      closed = true;
+    }
+  };
+
+  writeEvent({ type: 'connected', symbols: list, ts: Math.floor(Date.now() / 1000) });
+
+  const unsubscribe =
+    list.length > 0
+      ? liveMarketTickHub.subscribe(list, (tick) => {
+          writeEvent({
+            type: 'tick',
+            symbol: tick.symbol,
+            price: tick.price,
+            bid: tick.bid,
+            ask: tick.ask,
+            change: tick.change,
+            changePct: tick.changePct,
+            ts: tick.tsSec,
+            provider: tick.provider,
+          });
+        })
+      : () => {};
+
+  const heartbeat = setInterval(() => {
+    if (closed || res.writableEnded) return;
+    try {
+      res.write(': ping\n\n');
+    } catch {
+      closed = true;
+    }
+  }, 15_000);
+  if (typeof heartbeat.unref === 'function') heartbeat.unref();
+
+  req.on('close', () => {
+    closed = true;
+    clearInterval(heartbeat);
+    unsubscribe();
+  });
+});
+
 // TwelveData Provider Direct Proxy Endpoints
 app.get('/api/market/twelvedata/status', (_req, res) => {
   res.json({
@@ -721,10 +836,18 @@ app.get('/api/datafeed/history', async (req, res) => {
     const from = req.query.from ? Number(req.query.from) : 0;
     const to = req.query.to ? Number(req.query.to) : Math.floor(Date.now() / 1000) + 86400;
     const before = req.query.before ? Number(req.query.before) : undefined;
+    const startDate = typeof req.query.startDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.startDate)
+      ? req.query.startDate
+      : undefined;
+    const endDate = typeof req.query.endDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.endDate)
+      ? req.query.endDate
+      : undefined;
 
     const { meta, bars, dataSource, provider, fetchedAt, earliestTime, latestTime, hasMoreHistory } =
       await getTwoMonthBars(symbol, tf, {
         beforeTime: before && Number.isFinite(before) ? before : undefined,
+        startDate,
+        endDate,
       });
     const filtered = before
       ? bars
@@ -935,6 +1058,7 @@ app.post('/api/knowledge/analyze', async (req, res) => {
       fileSizeBytes,
       symbol: reqSymbol,
       traders: reqTraders,
+      strategies: reqStrategies,
       settings: reqSettings,
       idempotencyKey,
       jobId: reqJobId,
@@ -953,6 +1077,7 @@ app.post('/api/knowledge/analyze', async (req, res) => {
       ownerId?: string;
       symbol?: string;
       traders?: TraderMethodologyProfile[];
+      strategies?: TradingStrategy[];
       settings?: TradingSettings;
       idempotencyKey?: string;
       jobId?: string;
@@ -1058,12 +1183,20 @@ app.post('/api/knowledge/analyze', async (req, res) => {
       // Do not fail document extraction if verification telemetry lookup errors
     }
 
+    const fingerprintReport = compareStrategyAgainstLibrary({
+      incomingStrategy: { ...previewStrat, pineScript },
+      incomingTraderName: extracted.document.title,
+      existingTraders: Array.isArray(reqTraders) ? reqTraders : [],
+      existingStrategies: Array.isArray(reqStrategies) ? reqStrategies : [],
+    });
+
     res.json({
       ...extracted,
       strategy: {
         ...extracted.strategy,
         pineScript,
       },
+      fingerprintReport,
       workflowRun,
     });
   } catch (error) {
@@ -1271,8 +1404,70 @@ function buildBaselinePriceActionStrategy(tf: Timeframe): TradingStrategy {
   };
 }
 
-// 4b. Streaming Knowledge Extraction (emits progress + durable cloud checkpoints for YouTube/PDF/Docs)
+interface StreamAnalysisStatusEntry {
+  jobId: string;
+  ownerId: string;
+  status: 'running' | 'completed' | 'failed';
+  step: string;
+  data?: Record<string, unknown>;
+  error?: string;
+  updatedAt: number;
+}
+
+const STREAM_STATUS_TTL_MS = 30 * 60_000;
+const streamAnalysisStatuses = new Map<string, StreamAnalysisStatusEntry>();
+
+function pruneStreamStatuses(): void {
+  const cutoff = Date.now() - STREAM_STATUS_TTL_MS;
+  for (const [k, v] of streamAnalysisStatuses.entries()) {
+    if (v.updatedAt < cutoff) streamAnalysisStatuses.delete(k);
+  }
+  while (streamAnalysisStatuses.size > 128) {
+    const oldest = streamAnalysisStatuses.keys().next().value;
+    if (!oldest) break;
+    streamAnalysisStatuses.delete(oldest);
+  }
+}
+
+// 4a. Poll status/result of an in-flight or recently finished /api/knowledge/analyze/stream job
+// Enables seamless client recovery if an idle proxy/browser connection drops mid-analysis.
+app.get('/api/knowledge/analyze/stream-status/:jobId', async (req, res) => {
+  pruneStreamStatuses();
+  const authResult = await verifyOptionalAnalyzeRequestAuth(req);
+  if (!authResult.ok) {
+    res.status(authResult.status).json({ error: authResult.error });
+    return;
+  }
+  const jobId = String(req.params.jobId || '').trim();
+  const entry = streamAnalysisStatuses.get(jobId);
+  if (!entry || entry.ownerId !== authResult.ownerId) {
+    // Also check persistent ingestion job store for owner-scoped recovery
+    const job = getIngestionJob<ExtractedKnowledgeOutput>(jobId, authResult.ownerId);
+    if (!job) {
+      res.status(404).json({ error: 'Analysis job not found or expired.' });
+      return;
+    }
+    res.json({
+      jobId: job.id,
+      status: job.status === 'completed' ? 'completed' : job.status === 'failed' || job.status === 'cancelled' ? 'failed' : 'running',
+      step: job.currentStep,
+      error: job.error,
+      job: serializeJobSummary(job),
+    });
+    return;
+  }
+  res.json({
+    jobId: entry.jobId,
+    status: entry.status,
+    step: entry.step,
+    data: entry.status === 'completed' ? entry.data : undefined,
+    error: entry.status === 'failed' ? entry.error : undefined,
+  });
+});
+
+// 4b. Streaming Knowledge Extraction (emits progress + heartbeats + durable cloud checkpoints for YouTube/PDF/Docs)
 app.post('/api/knowledge/analyze/stream', async (req, res) => {
+  pruneStreamStatuses();
   const authResult = await verifyOptionalAnalyzeRequestAuth(req);
   if (!authResult.ok) {
     res.status(authResult.status).json({ error: authResult.error });
@@ -1281,16 +1476,56 @@ app.post('/api/knowledge/analyze/stream', async (req, res) => {
   const verifiedOwnerId = authResult.ownerId;
 
   res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  let streamClosed = false;
+  req.on('close', () => {
+    streamClosed = true;
+  });
 
   const sendEvent = (payload: Record<string, unknown>) => {
-    if (!res.writableEnded) {
-      res.write(`${JSON.stringify(payload)}\n`);
+    if (!streamClosed && !res.writableEnded && !res.destroyed) {
+      try {
+        res.write(`${JSON.stringify(payload)}\n`);
+      } catch {
+        streamClosed = true;
+      }
     }
   };
 
   let uploadIdToClean: string | null = null;
+  let streamJobId = `stream-${randomUUID()}`;
+  let lastProgressStep = 'Initializing strategy analysis…';
+  const updateStatus = (
+    patch: Partial<Pick<StreamAnalysisStatusEntry, 'status' | 'step' | 'data' | 'error'>>,
+  ) => {
+    if (patch.step) lastProgressStep = patch.step;
+    const prev = streamAnalysisStatuses.get(streamJobId);
+    streamAnalysisStatuses.set(streamJobId, {
+      jobId: streamJobId,
+      ownerId: verifiedOwnerId,
+      status: patch.status ?? prev?.status ?? 'running',
+      step: patch.step ?? prev?.step ?? lastProgressStep,
+      data: patch.data ?? prev?.data,
+      error: patch.error ?? prev?.error,
+      updatedAt: Date.now(),
+    });
+  };
+
+  const heartbeatTimer = setInterval(() => {
+    updateStatus({});
+    sendEvent({
+      type: 'heartbeat',
+      ts: Date.now(),
+      jobId: streamJobId,
+      step: lastProgressStep,
+    });
+  }, 10_000);
+  heartbeatTimer.unref?.();
+
   try {
     const {
       sourceType,
@@ -1305,6 +1540,7 @@ app.post('/api/knowledge/analyze/stream', async (req, res) => {
       fileSizeBytes,
       symbol: reqSymbol,
       traders: reqTraders,
+      strategies: reqStrategies,
       settings: reqSettings,
       idempotencyKey,
       jobId: reqJobId,
@@ -1323,6 +1559,7 @@ app.post('/api/knowledge/analyze/stream', async (req, res) => {
       ownerId?: string;
       symbol?: string;
       traders?: TraderMethodologyProfile[];
+      strategies?: TradingStrategy[];
       settings?: TradingSettings;
       idempotencyKey?: string;
       jobId?: string;
@@ -1330,6 +1567,7 @@ app.post('/api/knowledge/analyze/stream', async (req, res) => {
     };
 
     if (!sourceType || !sourceRef) {
+      updateStatus({ status: 'failed', error: 'sourceType and sourceRef are required.' });
       sendEvent({ type: 'error', error: 'sourceType and sourceRef are required.' });
       res.end();
       return;
@@ -1343,7 +1581,9 @@ app.post('/api/knowledge/analyze/stream', async (req, res) => {
     if (uploadId) {
       const entry = uploadRegistry.get(String(uploadId));
       if (!entry || !fs.existsSync(entry.filePath)) {
-        sendEvent({ type: 'error', error: 'Uploaded file session not found or expired. Please upload again.' });
+        const msg = 'Uploaded file session not found or expired. Please upload again.';
+        updateStatus({ status: 'failed', error: msg });
+        sendEvent({ type: 'error', error: msg });
         res.end();
         return;
       }
@@ -1354,36 +1594,41 @@ app.post('/api/knowledge/analyze/stream', async (req, res) => {
       resolvedName = resolvedName || entry.fileName;
     }
 
-    const activeJob =
-      verifiedOwnerId !== 'guest'
-        ? findOrCreateIdempotentJob<ExtractedKnowledgeOutput>({
-            id: reqJobId,
-            ownerId: verifiedOwnerId,
-            idempotencyKey,
-            sourceType,
-            sourceRef,
-            title,
-            textContent,
-          }).job
-        : undefined;
-    if (activeJob && cloudCheckpoints) {
+    const activeJob = findOrCreateIdempotentJob<ExtractedKnowledgeOutput>({
+      id: reqJobId,
+      ownerId: verifiedOwnerId,
+      idempotencyKey,
+      sourceType,
+      sourceRef,
+      title,
+      textContent,
+    }).job;
+    streamJobId = activeJob.id;
+    if (cloudCheckpoints) {
       hydrateJobFromCloudCheckpoints(activeJob, cloudCheckpoints);
     }
 
-    if (sourceType === 'youtube') {
-      sendEvent({ type: 'progress', step: 'Opening YouTube video link & reading metadata…' });
-    } else {
-      sendEvent({ type: 'progress', step: `Reading ${resolvedName || title || 'document'}…` });
-    }
+    updateStatus({
+      status: 'running',
+      step:
+        sourceType === 'youtube'
+          ? 'Opening YouTube video link & reading metadata…'
+          : `Reading ${resolvedName || title || 'document'}…`,
+    });
+    sendEvent({ type: 'job_started', jobId: streamJobId });
+    sendEvent({ type: 'progress', step: lastProgressStep });
 
     await new Promise((r) => setTimeout(r, 80));
 
-    sendEvent({
-      type: 'progress',
+    updateStatus({
       step:
         sourceType === 'youtube'
           ? 'Watching video frames, reading chart annotations, and compiling exact rules…'
           : 'Parsing strategy rules, citations, and golden examples…',
+    });
+    sendEvent({
+      type: 'progress',
+      step: lastProgressStep,
     });
 
     const extracted = await analyzeKnowledgeSource({
@@ -1399,7 +1644,10 @@ app.post('/api/knowledge/analyze/stream', async (req, res) => {
       fileSizeBytes: resolvedSize,
       ownerId: verifiedOwnerId,
       jobRecord: activeJob,
-      onProgress: (step) => sendEvent({ type: 'progress', step }),
+      onProgress: (step) => {
+        updateStatus({ step });
+        sendEvent({ type: 'progress', step });
+      },
       onJobCheckpoint: (j, seg) => {
         if (verifiedOwnerId !== 'guest') {
           sendEvent({ type: 'job_checkpoint', job: serializeCloudJobCheckpoint(j) });
@@ -1410,7 +1658,8 @@ app.post('/api/knowledge/analyze/stream', async (req, res) => {
       },
     });
 
-    sendEvent({ type: 'progress', step: 'Compiling Pine Script v6 indicator & chart overlays…' });
+    updateStatus({ step: 'Compiling Pine Script v6 indicator & chart overlays…' });
+    sendEvent({ type: 'progress', step: lastProgressStep });
 
     const previewStrat: TradingStrategy = {
       id: 'preview',
@@ -1453,12 +1702,22 @@ app.post('/api/knowledge/analyze/stream', async (req, res) => {
         sourceLabel: extracted.document.title,
         rawNotes: textContent,
         forceFullPipeline: true,
-        onProgress: (step) => sendEvent({ type: 'progress', step }),
+        onProgress: (step) => {
+          updateStatus({ step });
+          sendEvent({ type: 'progress', step });
+        },
       });
       workflowRun = wfRes.workflowRun;
     } catch {
       // Keep extracted result available even if downstream workflow step encounters transient data error
     }
+
+    const fingerprintReport = compareStrategyAgainstLibrary({
+      incomingStrategy: { ...previewStrat, pineScript },
+      incomingTraderName: extracted.document.title,
+      existingTraders: Array.isArray(reqTraders) ? reqTraders : [],
+      existingStrategies: Array.isArray(reqStrategies) ? reqStrategies : [],
+    });
 
     const finalPayload = {
       ...extracted,
@@ -1466,6 +1725,7 @@ app.post('/api/knowledge/analyze/stream', async (req, res) => {
         ...extracted.strategy,
         pineScript,
       },
+      fingerprintReport,
       workflowRun,
     };
 
@@ -1486,21 +1746,31 @@ app.post('/api/knowledge/analyze/stream', async (req, res) => {
       }
     }
 
+    updateStatus({
+      status: 'completed',
+      step: 'Applying strategy directly onto chart…',
+      data: finalPayload as unknown as Record<string, unknown>,
+    });
     sendEvent({ type: 'progress', step: 'Applying strategy directly onto chart…' });
     sendEvent({
       type: 'result',
       data: finalPayload,
     });
   } catch (error) {
+    const errMessage = error instanceof Error ? error.message : 'Knowledge extraction failed.';
+    updateStatus({ status: 'failed', error: errMessage });
     sendEvent({
       type: 'error',
-      error: error instanceof Error ? error.message : 'Knowledge extraction failed.',
+      error: errMessage,
     });
   } finally {
+    clearInterval(heartbeatTimer);
     if (uploadIdToClean) {
       removeUploadEntry(uploadIdToClean);
     }
-    res.end();
+    if (!res.writableEnded && !res.destroyed) {
+      res.end();
+    }
   }
 });
 
@@ -1516,6 +1786,7 @@ async function processChatRequest(
     activeStrategy: TradingStrategy | null;
     strategies?: TradingStrategy[];
     traders?: TraderMethodologyProfile[];
+    knowledgeDocs?: KnowledgeDocument[];
     settings: TradingSettings;
     tradesTodayCount: number;
     openTradesCount: number;
@@ -1538,6 +1809,7 @@ async function processChatRequest(
     activeStrategy,
     strategies,
     traders,
+    knowledgeDocs,
     settings,
     tradesTodayCount,
     openTradesCount,
@@ -1621,6 +1893,78 @@ async function processChatRequest(
   });
 
   const autoTradeReq = detectAutonomousTradeRequest(message);
+  const deepDiveReq =
+    !btPlan.shouldRun &&
+    /\b(deep[\s-]?dive|deep\s+analysis|full\s+(?:chart\s+|market\s+)?breakdown|comprehensive\s+(?:chart\s+|market\s+|strategy\s+)?analysis|analyze\s+deeply)\b/i.test(
+      message,
+    );
+
+  // Detect optional trailing stop preference from chat prompt
+  const trailingStopForRun = /\b(no\s+trail|without\s+trail|disable\s+trail)\b/i.test(message)
+    ? { enabled: false, mode: 'off' as const, triggerRr: 1.0 }
+    : /\b(atr\s+trail|trailing\s+atr)\b/i.test(message)
+      ? { enabled: true, mode: 'atr_trail' as const, triggerRr: 1.0, lockRr: 0.1, trailAtrMult: 1.25 }
+      : /\b(break[\s-]?even|be\s+trail|move\s+to\s+be)\b/i.test(message)
+        ? { enabled: true, mode: 'breakeven_rr' as const, triggerRr: 1.0, lockRr: 0.08 }
+        : inferStrategyTrailingStopConfig(resolvedStrategyForTurn);
+
+  if (deepDiveReq) {
+    onProgress?.(`Running multi-timeframe & strategy-rule Deep Dive on ${targetSymbol} (${tf.toUpperCase()})...`);
+    const fetchedLtf = await getTwoMonthBars(targetSymbol, tf);
+    const hierarchy = resolveTraderTimeframeHierarchy(resolvedStrategyForTurn, tf);
+    let htfBars: OHLCVBar[] | undefined;
+    if (hierarchy.isMultiTimeframe && hierarchy.biasTimeframe !== tf) {
+      try {
+        const fetchedHtf = await getTwoMonthBars(targetSymbol, hierarchy.biasTimeframe);
+        if (fetchedHtf.bars.length >= 16) htfBars = fetchedHtf.bars;
+      } catch {
+        // causal resampling fallback handled inside engine
+      }
+    }
+    const symMeta = findSymbolMeta(targetSymbol);
+    const ffData = await getForexFactoryEventsForQuery({
+      symbol: targetSymbol,
+      tryLiveSync: true,
+    });
+    const deepDiveReport = runComprehensiveDeepDive({
+      bars: fetchedLtf.bars,
+      htfBars,
+      strategy: resolvedStrategyForTurn,
+      symbol: targetSymbol,
+      timeframe: tf,
+      accountCapital: Math.max(100, Number(traderProfile?.fictionalCapital || 10000)),
+      riskPct: Number(resolvedSettings.riskPerTradePct || 1.0),
+      pricescale: symMeta.pricescale,
+      trailingStop: trailingStopForRun,
+      newsEvents: ffData.events,
+    });
+    requestedAction.symbol = targetSymbol;
+    if (tf !== timeframe) requestedAction.timeframe = tf;
+    requestedAction.highlightMode = 'structure';
+    requestedAction.deepDiveReport = deepDiveReport;
+    requestedAction.trailingStop = trailingStopForRun;
+
+    const marketAnalysisSnapshot = await analyzeTwoMonthMarket(targetSymbol, tf);
+    return {
+      reply: sanitizeAiPlainText(deepDiveReport.plainTextSummary),
+      intentTier: 'SIMPLE_CONVERSATIONAL' as const,
+      agentTrace: [
+        {
+          agent: 'analytical_market' as const,
+          agentLabel: 'AI Deep Dive Analyst',
+          status: 'completed' as const,
+          finding: `HTF ${deepDiveReport.htfTimeframe.toUpperCase()}=${deepDiveReport.htfBias.toUpperCase()}, LTF ${tf.toUpperCase()}=${deepDiveReport.executionBias.toUpperCase()}, Confluence ${deepDiveReport.confluenceScore}/100, ${deepDiveReport.activeZones.length} active zone(s), ${deepDiveReport.liquidityPools.length} liquidity pool(s).`,
+          confidence: 'high' as const,
+          deterministicVerified: true,
+        },
+      ],
+      chartAction: requestedAction,
+      marketAnalysis: marketAnalysisSnapshot,
+      sessionStatus,
+      backtestResult: null,
+      deepDiveReport,
+    };
+  }
 
   onProgress?.(
     intent.tier === 'SIMPLE_CONVERSATIONAL' && !btPlan.shouldRun && !autoTradeReq
@@ -1685,6 +2029,8 @@ async function processChatRequest(
       executionAssumptions: unifiedCfg.assumptions,
       configSourceOfTruth: unifiedCfg.snapshot.sourceOfTruth,
       barsOverride: fetchedBars.bars,
+      useAiAgentMode: true,
+      trailingStop: trailingStopForRun,
     });
     pipelineBars = fetchedBars.bars;
     executedBacktest = btResult;
@@ -1694,7 +2040,12 @@ async function processChatRequest(
         requestedAction.timeframe = btPlan.timeframe;
       }
       requestedAction.highlightMode = 'backtest';
-      requestedAction.startLiveReplay = btPlan.wantsReplay;
+      const optedOutReplay =
+        /\b(no\s+replay|without\s+replay|skip\s+replay|instant\s+only|stats\s+only|summary\s+only|no\s+bar\s+replay)\b/i.test(
+          message,
+        );
+      requestedAction.startLiveReplay = !optedOutReplay;
+      requestedAction.trailingStop = trailingStopForRun;
       if (btResult.trades.length > 0 && !requestedAction.focusTimestamp) {
         requestedAction.focusTimestamp = btResult.trades[btResult.trades.length - 1].entryTime;
       }
@@ -1721,20 +2072,43 @@ async function processChatRequest(
       if (autoTradeReq) {
         onProgress?.(`Evaluating live ${activeStrategy?.name || 'Price Action'} setup on ${targetSymbol}...`);
         const evalStrat = activeStrategy || buildBaselinePriceActionStrategy(tf);
+        const symMetaForAuto = findSymbolMeta(targetSymbol);
+        const dec = Math.max(0, Math.min(6, Math.round(Math.log10(Math.max(1, symMetaForAuto.pricescale)))));
+        const hierarchyAuto = resolveTraderTimeframeHierarchy(evalStrat, tf);
+        let htfBarsAuto: OHLCVBar[] | undefined;
+        if (hierarchyAuto.isMultiTimeframe && hierarchyAuto.biasTimeframe !== tf) {
+          try {
+            const hRes = await getTwoMonthBars(targetSymbol, hierarchyAuto.biasTimeframe);
+            if (hRes.bars.length >= 16) htfBarsAuto = hRes.bars;
+          } catch {
+            // fallback to causal resampling
+          }
+        }
+        const ffAutoData = await getForexFactoryEventsForQuery({
+          symbol: targetSymbol,
+          tryLiveSync: true,
+        });
         for (let offset = 0; offset < 3 && bars.length - offset >= 35; offset++) {
           const sliceEnd = bars.length - offset;
-          const res = evaluateStrategyOnVisibleBars(
-            bars.slice(Math.max(0, sliceEnd - 260), sliceEnd),
-            evalStrat,
-          );
-          if (res.signal) {
+          const aiEval = evaluateAiAgentSignalOnBars({
+            visibleBars: bars.slice(Math.max(0, sliceEnd - 260), sliceEnd),
+            htfBars: htfBarsAuto,
+            strategy: evalStrat,
+            symbol: targetSymbol,
+            timeframe: tf,
+            accountCapital: Math.max(100, Number(traderProfile?.fictionalCapital || 10000)),
+            riskPct: Number(resolvedSettings.riskPerTradePct || 1.0),
+            decimals: dec,
+            newsEvents: ffAutoData.events,
+          });
+          if (aiEval.signal) {
             autonomousSignal = {
-              side: res.signal.side,
-              entryPrice: marketAnalysis.currentPrice || res.signal.entryPrice,
-              stopLoss: res.signal.stopLoss,
-              takeProfit: res.signal.takeProfit,
-              reason: res.signal.reason,
-              riskReward: res.signal.riskReward,
+              side: aiEval.signal.side,
+              entryPrice: marketAnalysis.currentPrice || aiEval.signal.entryPrice,
+              stopLoss: aiEval.signal.stopLoss,
+              takeProfit: aiEval.signal.takeProfit,
+              reason: aiEval.signal.reason,
+              riskReward: aiEval.signal.riskReward,
             };
             break;
           }
@@ -1773,7 +2147,9 @@ async function processChatRequest(
     marketAnalysis,
     bars: pipelineBars,
     activeStrategy: resolvedStrategyForTurn,
+    strategies: Array.isArray(strategies) ? strategies : undefined,
     traders: Array.isArray(traders) ? traders : undefined,
+    knowledgeDocs: Array.isArray(knowledgeDocs) ? knowledgeDocs : undefined,
     settings: resolvedSettings,
     sessionStatus,
     tradesTodayCount: Number(tradesTodayCount || 0),
@@ -1790,6 +2166,15 @@ async function processChatRequest(
     onProgress: (step) => onProgress?.(step),
   });
 
+  const workspacePlan = planWorkspaceToolCommands({
+    message: message.trim(),
+    currentSymbol: symbol || 'FX_IDC:EURUSD',
+    currentTimeframe: timeframe || '1h',
+    latestBarTime: pipelineBars.length > 0 ? pipelineBars[pipelineBars.length - 1].time : undefined,
+    activeStrategy: resolvedStrategyForTurn,
+    catalogSymbols: TRADINGVIEW_SYMBOLS,
+  });
+
   const mergedChartAction: ChartControlAction | undefined = (() => {
     const merged: ChartControlAction = {
       ...(result.chartAction || {}),
@@ -1799,6 +2184,12 @@ async function processChatRequest(
     if (!merged.timeframe && result.chartAction?.timeframe) merged.timeframe = result.chartAction.timeframe;
     if (!merged.focusTimestamp && result.chartAction?.focusTimestamp) {
       merged.focusTimestamp = result.chartAction.focusTimestamp;
+    }
+    if (workspacePlan.commands.length > 0) {
+      merged.workspaceCommands = workspacePlan.commands;
+    }
+    if (workspacePlan.requestVisualVerification) {
+      merged.requestVisualVerification = true;
     }
     return Object.keys(merged).length > 0 ? merged : undefined;
   })();
@@ -1825,6 +2216,595 @@ app.post('/api/ai/chat', optionalClerkAuth, async (req, res) => {
     const message = error instanceof Error ? error.message : 'AI strategist chat failed.';
     res.status(500).json({ error: message });
   }
+});
+
+// Phase P2: Intent & Cognitive Routing Inspector (Section 4)
+app.post('/api/ai/intent/route', optionalClerkAuth, (req, res) => {
+  try {
+    const body = (req.body || {}) as {
+      message?: string;
+      activeStrategy?: TradingStrategy | null;
+      strategies?: TradingStrategy[];
+      traders?: TraderMethodologyProfile[];
+      symbol?: string;
+      timeframe?: Timeframe;
+      hasSourcePayload?: boolean;
+      revisionFromStage?: AgentStageNumber;
+      forceFullPipeline?: boolean;
+    };
+    if (!body.message || !String(body.message).trim()) {
+      res.status(400).json({ error: 'message is required.' });
+      return;
+    }
+    const plan = routeCognitiveIntent({
+      message: String(body.message),
+      activeStrategy: body.activeStrategy || null,
+      strategies: Array.isArray(body.strategies) ? body.strategies : [],
+      traders: Array.isArray(body.traders) ? body.traders : [],
+      currentSymbol: body.symbol,
+      currentTimeframe: body.timeframe,
+      hasSourcePayload: Boolean(body.hasSourcePayload),
+      revisionFromStage: body.revisionFromStage,
+      forceFullPipeline: Boolean(body.forceFullPipeline),
+      catalogSymbols: TRADINGVIEW_SYMBOLS,
+    });
+    res.json({ plan });
+  } catch (error) {
+    res.status(500).json({ error: error instanceof Error ? error.message : 'Intent routing failed.' });
+  }
+});
+
+// Phase P2: Strategy Fingerprinting & Methodology Recognition (Section 10)
+app.post('/api/strategies/fingerprint', optionalClerkAuth, (req, res) => {
+  try {
+    const body = (req.body || {}) as {
+      incomingStrategy?: Partial<TradingStrategy>;
+      incomingTraderName?: string;
+      incomingTraderId?: string;
+      existingTraders?: TraderMethodologyProfile[];
+      existingStrategies?: TradingStrategy[];
+    };
+    if (!body.incomingStrategy) {
+      res.status(400).json({ error: 'incomingStrategy is required.' });
+      return;
+    }
+    const fingerprint = computeStrategyOperationalFingerprint(body.incomingStrategy);
+    const report = compareStrategyAgainstLibrary({
+      incomingStrategy: body.incomingStrategy,
+      incomingTraderName: body.incomingTraderName,
+      incomingTraderId: body.incomingTraderId,
+      existingTraders: Array.isArray(body.existingTraders) ? body.existingTraders : [],
+      existingStrategies: Array.isArray(body.existingStrategies) ? body.existingStrategies : [],
+    });
+    res.json({ fingerprint, report });
+  } catch (error) {
+    res.status(500).json({ error: error instanceof Error ? error.message : 'Strategy fingerprinting failed.' });
+  }
+});
+
+// Phase P2: Isolated Multi-Category Cognitive Memory Retrieval (Section 9)
+app.post('/api/memory/retrieve', optionalClerkAuth, (req, res) => {
+  try {
+    const body = (req.body || {}) as {
+      query?: string;
+      targetTraderId?: string;
+      targetTraderName?: string;
+      activeStrategy?: TradingStrategy | null;
+      traders?: TraderMethodologyProfile[];
+      strategies?: TradingStrategy[];
+      knowledgeDocs?: KnowledgeDocument[];
+      symbol?: string;
+      timeframe?: Timeframe;
+      latestBacktest?: BacktestResult | null;
+      maxPassages?: number;
+    };
+    const memory = assembleCognitiveMemory({
+      query: String(body.query || ''),
+      targetTraderId: body.targetTraderId,
+      targetTraderName: body.targetTraderName,
+      activeStrategy: body.activeStrategy || null,
+      traders: Array.isArray(body.traders) ? body.traders : [],
+      strategies: Array.isArray(body.strategies) ? body.strategies : [],
+      knowledgeDocs: Array.isArray(body.knowledgeDocs) ? body.knowledgeDocs : [],
+      symbol: body.symbol || 'FX_IDC:EURUSD',
+      timeframe: body.timeframe || '1h',
+      latestBacktest: body.latestBacktest ?? null,
+      maxPassages: typeof body.maxPassages === 'number' ? body.maxPassages : undefined,
+    });
+    res.json({ memory });
+  } catch (error) {
+    res.status(500).json({ error: error instanceof Error ? error.message : 'Cognitive memory retrieval failed.' });
+  }
+});
+
+// Phase P3: Autonomous Workspace Control Planner (Section 26)
+app.post('/api/workspace/plan', optionalClerkAuth, (req, res) => {
+  try {
+    const body = (req.body || {}) as {
+      message?: string;
+      symbol?: string;
+      timeframe?: Timeframe;
+      latestBarTime?: number;
+      activeStrategy?: TradingStrategy | null;
+    };
+    if (!body.message || !String(body.message).trim()) {
+      res.status(400).json({ error: 'message is required.' });
+      return;
+    }
+    const plan = planWorkspaceToolCommands({
+      message: String(body.message),
+      currentSymbol: body.symbol || 'FX_IDC:EURUSD',
+      currentTimeframe: body.timeframe || '1h',
+      latestBarTime: typeof body.latestBarTime === 'number' ? body.latestBarTime : undefined,
+      activeStrategy: body.activeStrategy || null,
+      catalogSymbols: TRADINGVIEW_SYMBOLS,
+    });
+    const validations = plan.commands.map((c) => ({
+      commandId: c.commandId,
+      tool: c.tool,
+      ...validateWorkspaceToolCommand(c),
+    }));
+    res.json({ ...plan, validations });
+  } catch (error) {
+    res.status(500).json({ error: error instanceof Error ? error.message : 'Workspace planning failed.' });
+  }
+});
+
+// Phase P3: Post-Action Workspace Verification & Audit Trail (Section 26)
+app.post('/api/workspace/verify', optionalClerkAuth, (req, res) => {
+  try {
+    const ownerId = req.verifiedAuth?.uid || String(req.body?.ownerId || 'guest');
+    const body = (req.body || {}) as {
+      command?: WorkspaceToolCommand;
+      observedState?: WorkspaceChartStateSnapshot;
+      returnedObjectId?: string;
+      executionError?: string;
+    };
+    if (!body.command || !body.observedState) {
+      res.status(400).json({ error: 'command and observedState are required.' });
+      return;
+    }
+    const auditEntry = verifyWorkspaceCommandExecution({
+      ownerId,
+      command: body.command,
+      observedState: body.observedState,
+      returnedObjectId: body.returnedObjectId,
+      executionError: body.executionError,
+    });
+    res.json({ auditEntry });
+  } catch (error) {
+    res.status(500).json({ error: error instanceof Error ? error.message : 'Workspace verification failed.' });
+  }
+});
+
+// Phase P3: List Owner-Scoped Workspace Command Audit Entries
+app.get('/api/workspace/audit', optionalClerkAuth, (req, res) => {
+  const ownerId = req.verifiedAuth?.uid || String(req.query.ownerId || 'guest');
+  const limit = Number(req.query.limit) || 50;
+  res.json({ entries: listWorkspaceAuditEntries(ownerId, limit) });
+});
+
+// Phase P3: Visual Observation & Screenshot Verification Brain (Sections 18 & 27)
+app.post('/api/workspace/visual-verify', optionalClerkAuth, async (req, res) => {
+  try {
+    const body = (req.body || {}) as VisualChartObservationInput & { useMultimodalAi?: boolean };
+    if (!body.symbol || !body.timeframe) {
+      res.status(400).json({ error: 'symbol and timeframe are required.' });
+      return;
+    }
+    const report = await verifyRenderedChartObservation(
+      {
+        symbol: body.symbol,
+        timeframe: body.timeframe,
+        strategy: body.strategy || null,
+        strategyId: body.strategyId,
+        strategyVersion: body.strategyVersion,
+        visibleRange: body.visibleRange,
+        screenshotBase64: body.screenshotBase64,
+        screenshotMimeType: body.screenshotMimeType,
+        renderedDrawings: Array.isArray(body.renderedDrawings) ? body.renderedDrawings : [],
+        renderedIndicators: Array.isArray(body.renderedIndicators) ? body.renderedIndicators : [],
+        renderedStructureEvents: Array.isArray(body.renderedStructureEvents)
+          ? body.renderedStructureEvents
+          : undefined,
+        renderedZones: Array.isArray(body.renderedZones) ? body.renderedZones : undefined,
+        renderedExecutedTrades: Array.isArray(body.renderedExecutedTrades)
+          ? body.renderedExecutedTrades
+          : undefined,
+      },
+      { useMultimodalAi: body.useMultimodalAi !== false },
+    );
+    res.json({ report });
+  } catch (error) {
+    res.status(500).json({ error: error instanceof Error ? error.message : 'Visual verification failed.' });
+  }
+});
+
+// AI Agent Deep Dive & Strategy Operationalizer Endpoints
+app.post('/api/ai/deep-dive', optionalClerkAuth, async (req, res) => {
+  try {
+    const body = (req.body || {}) as {
+      symbol?: string;
+      timeframe?: Timeframe;
+      strategy?: TradingStrategy | null;
+      bars?: OHLCVBar[];
+      accountCapital?: number;
+      riskPct?: number;
+      trailingStop?: Partial<import('./src/types/trading').TrailingStopConfig>;
+    };
+    const symbol = (body.symbol || 'FX_IDC:EURUSD').trim();
+    const timeframe: Timeframe = body.timeframe || body.strategy?.timeframe || '4h';
+    const bars =
+      Array.isArray(body.bars) && body.bars.length >= 25
+        ? body.bars
+        : (await getTwoMonthBars(symbol, timeframe)).bars;
+    const hierarchy = resolveTraderTimeframeHierarchy(body.strategy ?? null, timeframe);
+    let htfBars: OHLCVBar[] | undefined;
+    if (hierarchy.isMultiTimeframe && hierarchy.biasTimeframe !== timeframe) {
+      try {
+        const fetchedHtf = await getTwoMonthBars(symbol, hierarchy.biasTimeframe);
+        if (fetchedHtf.bars.length >= 16) htfBars = fetchedHtf.bars;
+      } catch {
+        // causal resampling inside engine
+      }
+    }
+    const meta = findSymbolMeta(symbol);
+    const ffDiveData = await getForexFactoryEventsForQuery({
+      symbol,
+      tryLiveSync: true,
+    });
+    const report = runComprehensiveDeepDive({
+      bars,
+      htfBars,
+      strategy: body.strategy ?? null,
+      symbol,
+      timeframe,
+      accountCapital: Math.max(100, Number(body.accountCapital || 10000)),
+      riskPct: Math.max(0.1, Math.min(10, Number(body.riskPct || 1.0))),
+      pricescale: meta.pricescale,
+      trailingStop: body.trailingStop,
+      newsEvents: ffDiveData.events,
+    });
+    res.json({ report });
+  } catch (error) {
+    res.status(500).json({
+      error: error instanceof Error ? error.message : 'Deep dive analysis failed.',
+    });
+  }
+});
+
+// Forex Factory Economic Calendar & Agent Skill Endpoints
+app.get('/api/news/forex-factory', optionalClerkAuth, async (req, res) => {
+  try {
+    const symbol = typeof req.query.symbol === 'string' ? req.query.symbol.trim() : undefined;
+    const startDate = typeof req.query.startDate === 'string' ? req.query.startDate.trim() : undefined;
+    const endDate = typeof req.query.endDate === 'string' ? req.query.endDate.trim() : undefined;
+    const minImpactRaw = typeof req.query.minImpact === 'string' ? req.query.minImpact.trim() : undefined;
+    const minImpact =
+      minImpactRaw === 'High' || minImpactRaw === 'Medium' || minImpactRaw === 'Low' || minImpactRaw === 'Holiday'
+        ? minImpactRaw
+        : undefined;
+    const result = await getForexFactoryEventsForQuery({
+      symbol,
+      startDate,
+      endDate,
+      minImpact,
+      tryLiveSync: true,
+    });
+    const skill = getForexFactorySkillMarkdown();
+    res.json({
+      ...result,
+      skillLoaded: skill.loaded,
+      skillExcerpt: skill.content.slice(0, 600),
+    });
+  } catch (error) {
+    res.status(500).json({
+      error: error instanceof Error ? error.message : 'Failed to load Forex Factory calendar.',
+    });
+  }
+});
+
+app.post('/api/news/forex-factory/refresh', optionalClerkAuth, async (_req, res) => {
+  try {
+    const syncRes = await syncLiveForexFactoryFeeds(true);
+    const data = await getForexFactoryEventsForQuery({ tryLiveSync: false });
+    res.json({ ...syncRes, status: data.status });
+  } catch (error) {
+    res.status(500).json({
+      error: error instanceof Error ? error.message : 'Failed to refresh Forex Factory feed.',
+    });
+  }
+});
+
+app.post('/api/news/forex-factory/import', optionalClerkAuth, (req, res) => {
+  try {
+    const body = (req.body || {}) as {
+      jsonEvents?: Array<{
+        title?: string;
+        country?: string;
+        date?: string;
+        impact?: string;
+        forecast?: string;
+        previous?: string;
+        actual?: string;
+      }>;
+      csvText?: string;
+    };
+    const imported = importForexFactoryCalendarData(body);
+    res.json({ ok: true, ...imported });
+  } catch (error) {
+    res.status(500).json({
+      error: error instanceof Error ? error.message : 'Failed to import Forex Factory data.',
+    });
+  }
+});
+
+app.post('/api/strategies/operationalize', optionalClerkAuth, (req, res) => {
+  try {
+    const body = (req.body || {}) as {
+      strategy?: TradingStrategy;
+      timeframe?: Timeframe;
+    };
+    if (!body.strategy) {
+      res.status(400).json({ error: 'strategy is required.' });
+      return;
+    }
+    const result = operationalizeStrategyForAiAgent(body.strategy, body.timeframe);
+    if (!result.ok) {
+      res.status(422).json({
+        error: result.profile.cannotOperationalizeReason || 'Strategy could not be operationalized.',
+        profile: result.profile,
+      });
+      return;
+    }
+    res.json({
+      strategy: result.resolvedStrategy,
+      profile: result.profile,
+    });
+  } catch (error) {
+    res.status(500).json({
+      error: error instanceof Error ? error.message : 'Failed to operationalize strategy.',
+    });
+  }
+});
+
+// Phase P4: Server-Side Autonomous Live-Market Paper-Trading Runtime (Sections 15, 21, 22, 23, 25)
+app.post('/api/paper-trading/sessions', optionalClerkAuth, (req, res) => {
+  try {
+    const ownerId = req.verifiedAuth?.uid || String(req.body?.ownerId || 'guest');
+    const body = (req.body || {}) as {
+      strategy?: TradingStrategy;
+      symbol?: string;
+      timeframe?: Timeframe;
+      riskConfig?: Partial<PaperTradingRiskConfig>;
+      useAiAgentMode?: boolean;
+      trailingStop?: Partial<import('./src/types/trading').TrailingStopConfig>;
+    };
+    if (!body.strategy) {
+      res.status(400).json({ error: 'strategy is required to start autonomous paper trading.' });
+      return;
+    }
+    const started = startPaperTradingSession({
+      ownerId,
+      strategy: body.strategy,
+      symbol: body.symbol || body.strategy.preferredSymbols?.[0] || 'FX_IDC:EURUSD',
+      timeframe: body.timeframe || body.strategy.timeframe || '1h',
+      riskConfig: body.riskConfig,
+      useAiAgentMode: body.useAiAgentMode ?? body.riskConfig?.useAiAgentMode ?? true,
+      trailingStop: body.trailingStop ?? body.riskConfig?.trailingStop,
+    });
+    if (!started.ok) {
+      res.status(422).json({ error: started.error });
+      return;
+    }
+    res.status(started.deduplicated ? 200 : 201).json({
+      session: started.session,
+      deduplicated: started.deduplicated,
+    });
+  } catch (error) {
+    res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to start paper trading session.' });
+  }
+});
+
+app.get('/api/paper-trading/sessions', optionalClerkAuth, (req, res) => {
+  const ownerId = req.verifiedAuth?.uid || String(req.query.ownerId || 'guest');
+  res.json({ sessions: listPaperTradingSessions(ownerId) });
+});
+
+app.post('/api/paper-trading/sessions/:id/tick', optionalClerkAuth, async (req, res) => {
+  try {
+    const ownerId = req.verifiedAuth?.uid || String(req.body?.ownerId || 'guest');
+    const sessionId = String(req.params.id || '');
+    const session = getPaperTradingSession(sessionId, ownerId);
+    if (!session) {
+      res.status(404).json({ error: 'Paper trading session not found.' });
+      return;
+    }
+    let bars: OHLCVBar[] = Array.isArray(req.body?.bars) ? req.body.bars : [];
+    let dataUnavailable = Boolean(req.body?.dataUnavailable);
+    if (bars.length === 0 && !dataUnavailable) {
+      try {
+        const fetched = await getTwoMonthBars(session.symbol, session.timeframe);
+        bars = fetched.bars;
+      } catch {
+        dataUnavailable = true;
+      }
+    }
+    const tick = evaluatePaperSessionOnBars(sessionId, ownerId, bars, {
+      nowEpochSec: typeof req.body?.nowEpochSec === 'number' ? req.body.nowEpochSec : undefined,
+      dataUnavailable,
+    });
+    if (!tick) {
+      res.status(404).json({ error: 'Paper trading session not found.' });
+      return;
+    }
+    res.json(tick);
+  } catch (error) {
+    res.status(500).json({ error: error instanceof Error ? error.message : 'Paper trading tick failed.' });
+  }
+});
+
+app.post('/api/paper-trading/sessions/:id/pause', optionalClerkAuth, (req, res) => {
+  const ownerId = req.verifiedAuth?.uid || String(req.body?.ownerId || 'guest');
+  const updated = updatePaperSessionStatus(String(req.params.id || ''), ownerId, 'pause');
+  if (!updated) {
+    res.status(404).json({ error: 'Paper trading session not found.' });
+    return;
+  }
+  res.json({ session: updated });
+});
+
+app.post('/api/paper-trading/sessions/:id/resume', optionalClerkAuth, (req, res) => {
+  const ownerId = req.verifiedAuth?.uid || String(req.body?.ownerId || 'guest');
+  const updated = updatePaperSessionStatus(String(req.params.id || ''), ownerId, 'resume');
+  if (!updated) {
+    res.status(404).json({ error: 'Paper trading session not found.' });
+    return;
+  }
+  res.json({ session: updated });
+});
+
+app.post('/api/paper-trading/sessions/:id/stop', optionalClerkAuth, (req, res) => {
+  const ownerId = req.verifiedAuth?.uid || String(req.body?.ownerId || 'guest');
+  const updated = updatePaperSessionStatus(String(req.params.id || ''), ownerId, 'stop');
+  if (!updated) {
+    res.status(404).json({ error: 'Paper trading session not found.' });
+    return;
+  }
+  res.json({ session: updated });
+});
+
+app.get('/api/paper-trading/orders', optionalClerkAuth, (req, res) => {
+  const ownerId = req.verifiedAuth?.uid || String(req.query.ownerId || 'guest');
+  const sessionId = req.query.sessionId ? String(req.query.sessionId) : undefined;
+  res.json({ orders: listPaperOrders(ownerId, sessionId) });
+});
+
+app.post('/api/paper-trading/orders/:id/close', optionalClerkAuth, (req, res) => {
+  const ownerId = req.verifiedAuth?.uid || String(req.body?.ownerId || 'guest');
+  const exitPrice = Number(req.body?.exitPrice);
+  if (!Number.isFinite(exitPrice) || exitPrice <= 0) {
+    res.status(400).json({ error: 'Valid positive exitPrice is required.' });
+    return;
+  }
+  const closed = closePaperOrderManually(String(req.params.id || ''), ownerId, exitPrice);
+  if (!closed) {
+    res.status(404).json({ error: 'Paper order not found.' });
+    return;
+  }
+  res.json({ order: closed });
+});
+
+// Phase P5: Controlled Learning, Backward Correction Routing & Error Recognition (Sections 3, 30, 31)
+app.post('/api/strategies/:id/corrections/diagnose', optionalClerkAuth, (req, res) => {
+  try {
+    const ownerId = req.verifiedAuth?.uid || String(req.body?.ownerId || 'guest');
+    const body = (req.body || {}) as {
+      strategy?: TradingStrategy;
+      discrepancyDescription?: string;
+      proposedCorrectionText?: string;
+      explicitRootCause?: CorrectionRootCause;
+      allowExperimentalFork?: boolean;
+    };
+    if (!body.strategy || !body.discrepancyDescription || !body.proposedCorrectionText) {
+      res.status(400).json({
+        error: 'strategy, discrepancyDescription, and proposedCorrectionText are required.',
+      });
+      return;
+    }
+    const proposal = diagnoseAndProposeCorrection({
+      ownerId,
+      strategy: { ...body.strategy, id: String(req.params.id || body.strategy.id) },
+      discrepancyDescription: String(body.discrepancyDescription),
+      proposedCorrectionText: String(body.proposedCorrectionText),
+      explicitRootCause: body.explicitRootCause,
+      allowExperimentalFork: Boolean(body.allowExperimentalFork),
+    });
+    res.json({ proposal });
+  } catch (error) {
+    res.status(500).json({ error: error instanceof Error ? error.message : 'Correction diagnosis failed.' });
+  }
+});
+
+app.post('/api/strategies/:id/corrections/apply', optionalClerkAuth, (req, res) => {
+  try {
+    const ownerId = req.verifiedAuth?.uid || String(req.body?.ownerId || 'guest');
+    const body = (req.body || {}) as {
+      strategy?: TradingStrategy;
+      proposal?: ControlledCorrectionProposal;
+      patch?: {
+        updatedOperationalDefinitions?: Array<{ concept: string; operational_definition: string; source_citation: string }>;
+        updatedVisualStyle?: Array<{
+          element: string;
+          label: string;
+          color_hex: string;
+          line_style: 'solid' | 'dashed' | 'dotted';
+          marker_shape: string;
+          source_citation: string;
+        }>;
+        updatedEntryRules?: string[];
+        updatedExitRules?: string[];
+        updatedCompilerSpec?: TradingStrategy['compilerSpec'];
+      };
+      verifyDownstream?: boolean;
+    };
+    if (!body.strategy || !body.proposal) {
+      res.status(400).json({ error: 'strategy and proposal are required.' });
+      return;
+    }
+    const result = applyControlledCorrection({
+      ownerId,
+      strategy: { ...body.strategy, id: String(req.params.id || body.strategy.id) },
+      proposal: body.proposal,
+      patch: body.patch || {},
+      verifyDownstream: body.verifyDownstream !== false,
+    });
+    res.status(result.applied ? 200 : 422).json(result);
+  } catch (error) {
+    res.status(500).json({ error: error instanceof Error ? error.message : 'Applying correction failed.' });
+  }
+});
+
+app.get('/api/strategies/:id/corrections', optionalClerkAuth, (req, res) => {
+  const ownerId = req.verifiedAuth?.uid || String(req.query.ownerId || 'guest');
+  const traderId = req.query.traderId ? String(req.query.traderId) : undefined;
+  const strategyId = String(req.params.id || '');
+  res.json({
+    corrections: listControlledCorrections({ ownerId, traderId, strategyId }),
+  });
+});
+
+app.post('/api/strategies/:id/corrections/rollback', optionalClerkAuth, (req, res) => {
+  const ownerId = req.verifiedAuth?.uid || String(req.body?.ownerId || 'guest');
+  const version = Number(req.body?.version);
+  if (!Number.isFinite(version) || version < 1) {
+    res.status(400).json({ error: 'Valid positive version number is required for rollback.' });
+    return;
+  }
+  const snapshot = getRollbackSnapshot(ownerId, String(req.params.id || ''), Math.round(version));
+  if (!snapshot) {
+    res.status(404).json({ error: `No preserved validated snapshot found for version v${version}.` });
+    return;
+  }
+  res.json({ restoredStrategy: snapshot });
+});
+
+app.get('/api/learning/lessons', optionalClerkAuth, (_req, res) => {
+  res.json({ lessons: listSharedTechnicalLessons() });
+});
+
+app.post('/api/errors/classify', optionalClerkAuth, (req, res) => {
+  const body = (req.body || {}) as { error?: string; attemptCount?: number; stage?: string };
+  if (!body.error) {
+    res.status(400).json({ error: 'error string is required.' });
+    return;
+  }
+  const diagnosis = classifyOperationalFailure({
+    error: String(body.error),
+    attemptCount: typeof body.attemptCount === 'number' ? body.attemptCount : 1,
+    stage: body.stage,
+  });
+  res.json({ diagnosis });
 });
 
 app.post('/api/ai/chat/stream', optionalClerkAuth, async (req, res) => {
@@ -2113,6 +3093,9 @@ app.post('/api/backtest/run', optionalClerkAuth, async (req, res) => {
       traderProfile,
       settings,
       configSourceOfTruth,
+      useAiAgentMode,
+      strictMode,
+      trailingStop,
     } = req.body as {
       strategy: TradingStrategy;
       symbol: string;
@@ -2129,6 +3112,9 @@ app.post('/api/backtest/run', optionalClerkAuth, async (req, res) => {
       traderProfile?: Partial<TraderProfile> | null;
       settings?: Partial<TradingSettings> | null;
       configSourceOfTruth?: 'user_profile' | 'manual_override' | 'chat_override' | 'default';
+      useAiAgentMode?: boolean;
+      strictMode?: boolean;
+      trailingStop?: import('./src/types/trading').TrailingStopConfig;
     };
 
     if (!strategy || !symbol) {
@@ -2175,6 +3161,8 @@ app.post('/api/backtest/run', optionalClerkAuth, async (req, res) => {
       endDate: unified.endDate,
       executionAssumptions: unified.assumptions,
       configSourceOfTruth: unified.snapshot.sourceOfTruth,
+      useAiAgentMode: strictMode === true ? false : (useAiAgentMode ?? true),
+      trailingStop,
     });
 
     res.json(result);
@@ -2536,6 +3524,10 @@ async function startServer() {
   const isCompiledServer = Boolean(process.argv[1] && process.argv[1].endsWith('server.mjs'));
   const isProd = process.env.NODE_ENV === 'production' || (process.env.NODE_ENV !== 'development' && isCompiledServer);
   const httpServer = http.createServer(app);
+  // Long-form course video ingestion & multi-agent verification streams can span several minutes
+  httpServer.requestTimeout = 0;
+  httpServer.headersTimeout = 120_000;
+  httpServer.keepAliveTimeout = 75_000;
 
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
@@ -2564,6 +3556,7 @@ async function startServer() {
   httpServer.listen(PORT, '0.0.0.0', () => {
     const hasDist = fs.existsSync(path.resolve(process.cwd(), 'dist'));
     console.log(`StratView server running on http://0.0.0.0:${PORT} (mode=${isProd ? 'prod' : 'dev'}, dist=${hasDist})`);
+    startPaperTradingScheduler(60_000);
   });
 }
 

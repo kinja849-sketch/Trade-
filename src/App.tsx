@@ -58,6 +58,7 @@ import { TradeLedgerView } from './components/TradeLedgerView';
 import {
   TradingViewChart,
   type ComputedCustomStudyClient,
+  type TradingViewChartImperativeApi,
 } from './components/TradingViewChart';
 import { WatchlistAlertsDock } from './components/WatchlistAlertsDock';
 import {
@@ -68,6 +69,10 @@ import {
 import { uploadFileInChunks } from './lib/chunkedUpload';
 import { authFetch } from './lib/authFetch';
 import { evaluateCausalReplaySignal } from './lib/liveReplayEngine';
+import {
+  applyLiveTickToBarSeries,
+  mergeRefreshedHistoryWithLiveBars,
+} from './lib/liveTickBarEngine';
 import { resolveTraderTimeframeHierarchy } from './lib/marketStructureEngine';
 import {
   DEFAULT_APPEARANCE,
@@ -106,14 +111,32 @@ import {
   saveUserTradingSettings,
   saveWatchlistToFirestore,
   saveWorkflowRunToFirestore,
+  saveWorkspaceCommandAuditToFirestore,
   subscribeUserCollections,
   syncIngestionJobSegmentToFirestore,
   syncIngestionJobToFirestore,
+  syncPaperOrderToFirestore,
+  syncPaperTradingSessionToFirestore,
   updateAlertStatusInFirestore,
   updateStrategyParamsInFirestore,
   updateStrategyPineInFirestore,
   updateTradeBracketsInFirestore,
 } from './lib/firestoreStore';
+import {
+  DEFAULT_AI_TRAILING_STOP,
+  evaluateAiAgentCausalTimeline,
+  evaluateAiAgentSignalOnBars,
+  evaluateTrailingStopStep,
+  inferStrategyTrailingStopConfig,
+  operationalizeStrategyForAiAgent,
+} from './lib/aiTradingAgent';
+import {
+  buildProactiveNewsDayAlert,
+  deriveNewsPolicyFromStrategy,
+  evaluateForexFactoryNewsAtTime,
+  generateVerifiedHistoricalMacroCalendar,
+} from './lib/forexFactoryNews';
+import { pineAtr } from './lib/canonicalStrategyIR';
 import { resolvePositionMetrics } from './lib/drawingEngine';
 import {
   evaluatePendingOrderTrigger,
@@ -150,6 +173,9 @@ import {
   type AgentStageNumber,
   type BacktestLifecycleState,
   type BacktestResult,
+  type DeepDiveAnalysisReport,
+  type ForexFactoryEvent,
+  type TrailingStopConfig,
   type BehaviorProposal,
   type ChartAppearanceConfig,
   type ChartDrawing,
@@ -662,6 +688,7 @@ export default function App() {
       ? initialWorkspacePrefs.indicators
       : DEFAULT_CHART_INDICATORS,
   );
+  const chartApiRef = useRef<TradingViewChartImperativeApi | null>(null);
   const [activeTool, setActiveTool] = useState<DrawingToolType>('cursor');
   const [magnetMode, setMagnetMode] = useState<MagnetMode>(() =>
     initialWorkspacePrefs?.magnetMode ??
@@ -722,7 +749,16 @@ export default function App() {
   const [replayEquity, setReplayEquity] = useState<number>(200);
   const [replaySummaryOpen, setReplaySummaryOpen] = useState(false);
   const [lastReplaySummary, setLastReplaySummary] = useState<ReplaySessionSummary | null>(null);
+  const [replayPresetLoading, setReplayPresetLoading] = useState(false);
+  const [replayPresetNotice, setReplayPresetNotice] = useState<string | null>(null);
+  const [backtesterInitialPreset, setBacktesterInitialPreset] = useState<
+    '2M' | '6M' | '1Y' | '2Y' | '3Y' | '5Y' | 'ALL'
+  >('1Y');
   const [aiReplayStatus, setAiReplayStatus] = useState<string | null>(null);
+  const [aiNewsAlertBanner, setAiNewsAlertBanner] = useState<{
+    severity: 'danger' | 'warning' | 'info';
+    headline: string;
+  } | null>(null);
   const [aiOrderPreview, setAiOrderPreview] = useState<{
     side: 'LONG' | 'SHORT';
     stopLoss: string;
@@ -742,9 +778,26 @@ export default function App() {
   const activePaneKeysRef = useRef<Set<string>>(new Set());
   activePaneKeysRef.current = new Set(panes.map((p) => `${p.symbol}:${p.timeframe}`));
   const [autoTradeEnabled, setAutoTradeEnabled] = useState<boolean>(false);
+  const [trailingStopConfig, setTrailingStopConfig] = useState<TrailingStopConfig>(() => ({
+    ...DEFAULT_AI_TRAILING_STOP,
+    enabled: false,
+    mode: 'off',
+  }));
+  const [showEconomicNews, setShowEconomicNews] = useState<boolean>(true);
+  const [forexFactoryBySymbol, setForexFactoryBySymbol] = useState<
+    Record<string, ForexFactoryEvent[]>
+  >({});
+  const baseHistoricalHighImpactNews = useMemo(
+    () => generateVerifiedHistoricalMacroCalendar(2024, 2026).filter((e) => e.impact === 'High'),
+    [],
+  );
+  const trailingStopConfigRef = useRef<TrailingStopConfig>(trailingStopConfig);
+  trailingStopConfigRef.current = trailingStopConfig;
+  const activePaperSessionIdRef = useRef<string | null>(null);
   const lastAutoTradeBarKeyRef = useRef<string>('');
   const autoEnterInFlightRef = useRef<boolean>(false);
   const autoCloseInFlightRef = useRef<Set<string>>(new Set());
+  const autoTrailInFlightRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     replaySpeedRef.current = replaySpeed;
@@ -806,6 +859,9 @@ export default function App() {
   const htfRetryCountRef = useRef<Map<string, number>>(new Map());
   const barsByKeyRef = useRef<Record<string, OHLCVBar[]>>({});
   barsByKeyRef.current = barsByKey;
+  const symbolsByIdRef = useRef<Map<string, TradingViewSymbolMeta>>(new Map());
+  symbolsByIdRef.current = useMemo(() => new Map(symbols.map((s) => [s.symbol, s])), [symbols]);
+  const lastSseTickAtRef = useRef<number>(0);
   const defaultUnifiedCapital = useMemo(
     () => resolveAccountCapital(traderProfile).initialCapital,
     [traderProfile],
@@ -1254,7 +1310,7 @@ export default function App() {
       setUser(u);
       setAuthReady(true);
 
-      if (!u || switchedAccount) {
+      if (switchedAccount) {
         setPersistenceWarning(null);
         setDocuments([]);
         setStrategies(INITIAL_STRATEGIES);
@@ -1504,6 +1560,138 @@ export default function App() {
     [strategies, activeStrategyId],
   );
 
+  // Sync trailing stop default strictly from the active strategy's documented exit rules
+  // (off unless document/video explicitly stipulates trailing stop or breakeven; user can still override manually)
+  useEffect(() => {
+    const inferred = inferStrategyTrailingStopConfig(activeStrategy);
+    setTrailingStopConfig(inferred);
+    trailingStopConfigRef.current = inferred;
+  }, [activeStrategy?.id]);
+
+  // Fetch & cache live + archived High-Impact Forex Factory events per visible pane symbol
+  const paneSymbolsKey = panes.map((p) => p.symbol).join(',');
+  useEffect(() => {
+    let cancelled = false;
+    const uniqueSyms = Array.from(new Set(panes.map((p) => p.symbol).filter(Boolean)));
+    for (const sym of uniqueSyms) {
+      if (forexFactoryBySymbol[sym]) continue;
+      void (async () => {
+        try {
+          const resp = await authFetch(
+            `/api/news/forex-factory?symbol=${encodeURIComponent(sym)}&minImpact=High&startDate=2024-01-01&endDate=2027-01-01`,
+          );
+          if (!resp.ok || cancelled) return;
+          const json = (await resp.json()) as { events?: ForexFactoryEvent[] };
+          if (!cancelled && Array.isArray(json.events)) {
+            setForexFactoryBySymbol((prev) => ({ ...prev, [sym]: json.events! }));
+          }
+        } catch {
+          // baseHistoricalHighImpactNews fallback remains active
+        }
+      })();
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [paneSymbolsKey, authFetch]);
+
+  const handleToggleAutoTradeSession = useCallback(() => {
+    setAutoTradeEnabled((prev) => {
+      const next = !prev;
+      if (next) {
+        if (!activeStrategy) {
+          showPositionToast('Select or upload a strategy first to enable Auto-Trade AI.');
+          return false;
+        }
+        const opCheck = operationalizeStrategyForAiAgent(activeStrategy, timeframe);
+        if (!opCheck.ok) {
+          const reason =
+            opCheck.profile.cannotOperationalizeReason ||
+            `Strategy "${activeStrategy.name}" lacks documented rules for Auto-Trade.`;
+          showPositionToast(`Auto-Trade Blocked: ${reason}`);
+          return false;
+        }
+        void authFetch('/api/paper-trading/sessions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ownerId: user?.uid || 'guest',
+            strategy: activeStrategy,
+            symbol: activeSymbol,
+            timeframe,
+            useAiAgentMode: true,
+            trailingStop: trailingStopConfigRef.current,
+            riskConfig: {
+              initialCapital: traderProfile.fictionalCapital || 10000,
+              riskPerTradePct: settings.riskPerTradePct,
+              maxTradesPerDay: settings.maxTradesPerDay,
+              enforceSessionSchedule: settings.enforceSessionSchedule,
+              activeSessions: settings.activeSessions,
+              timezone: settings.timezone,
+              useAiAgentMode: true,
+              trailingStop: trailingStopConfigRef.current,
+            },
+          }),
+        })
+          .then(async (r) => {
+            const json = (await r.json()) as {
+              session?: import('./types/trading').PaperTradingSessionTask;
+              error?: string;
+            };
+            if (!r.ok) {
+              throw new Error(json.error || 'Failed to activate server paper trading session.');
+            }
+            return json;
+          })
+          .then((json) => {
+            if (json?.session) {
+              activePaperSessionIdRef.current = json.session.id;
+              if (user?.uid) void syncPaperTradingSessionToFirestore(user.uid, json.session);
+            }
+            const trailLabel = trailingStopConfigRef.current.enabled
+              ? `Trailing: ${trailingStopConfigRef.current.mode.replace('_', ' ')}`
+              : 'Static SL/TP';
+            showPositionToast(
+              `Auto-Trade ON · ${activeStrategy.name} (${timeframe.toUpperCase()}) · ${trailLabel}`,
+            );
+            const activeNote: ChatMessage = {
+              id: `msg-autotrade-on-${Date.now()}`,
+              role: 'assistant',
+              content: `Auto-Trade AI enabled for "${activeStrategy.name}" on ${activeSymbol.split(':')[1] || activeSymbol} (${timeframe.toUpperCase()}). Enforcing ${opCheck.profile.regulations.activeRegulationDescriptions.length} video/chart regulation(s) with ${trailLabel}. The AI will automatically draw zones, place Long/Short Position tools, enter qualifying setups, and trail stop losses.`,
+              symbol: activeSymbol,
+              createdAt: new Date().toISOString(),
+            };
+            setMessages((prevMsgs) => [...prevMsgs, activeNote]);
+            if (user?.uid) void saveChatMessageToFirestore(user.uid, activeNote);
+          })
+          .catch((err) => {
+            const msg = err instanceof Error ? err.message : 'Unable to start Auto-Trade session.';
+            showPositionToast(`Auto-Trade Warning: ${msg}`);
+          });
+      } else {
+        if (activePaperSessionIdRef.current) {
+          const sid = activePaperSessionIdRef.current;
+          activePaperSessionIdRef.current = null;
+          void authFetch(`/api/paper-trading/sessions/${encodeURIComponent(sid)}/pause`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ownerId: user?.uid || 'guest' }),
+          })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((json: { session?: import('./types/trading').PaperTradingSessionTask } | null) => {
+              if (json?.session && user?.uid) {
+                void syncPaperTradingSessionToFirestore(user.uid, json.session);
+              }
+            })
+            .catch(() => {});
+        }
+        showPositionToast('Auto-Trade OFF · Autonomous execution paused.');
+      }
+      return next;
+    });
+  }, [activeStrategy, activeSymbol, timeframe, settings, traderProfile.fictionalCapital, user?.uid, showPositionToast]);
+  void syncPaperOrderToFirestore;
+
   const syncStrategyIndicatorsToChart = useCallback((strat: TradingStrategy | null) => {
     if (!strat) {
       setIndicators((prev) => prev.filter((ind) => !ind.id.startsWith('strat-ind-')));
@@ -1680,11 +1868,8 @@ export default function App() {
             if (!cancelled && histJson && histJson.s === 'ok' && Array.isArray(histJson.bars)) {
               setBarsByKey((prev) => {
                 const existing = prev[key] ?? [];
-                if (existing.length > 0 && histJson.bars.length > 0 && existing[0].time < histJson.bars[0].time) {
-                  const prefix = existing.filter((b) => b.time < histJson.bars[0].time);
-                  return { ...prev, [key]: [...prefix, ...histJson.bars] };
-                }
-                return { ...prev, [key]: histJson.bars };
+                const merged = mergeRefreshedHistoryWithLiveBars(existing, histJson.bars, pane.timeframe);
+                return { ...prev, [key]: merged };
               });
               if (histJson.dataSource) {
                 setProvenanceByKey((prev) => ({
@@ -1756,12 +1941,9 @@ export default function App() {
             const k = `${activeSymbol}:${timeframe}`;
             setBarsByKey((prev) => {
               const existing = prev[k] ?? [];
-              // Preserve any earlier backfilled history the user scrolled into!
-              if (existing.length > 0 && histJson.bars.length > 0 && existing[0].time < histJson.bars[0].time) {
-                const prefix = existing.filter((b) => b.time < histJson.bars[0].time);
-                return { ...prev, [k]: [...prefix, ...histJson.bars] };
-              }
-              return { ...prev, [k]: histJson.bars };
+              // Preserve both earlier backfilled history AND live real-time streaming ticks/rolled-over candles!
+              const merged = mergeRefreshedHistoryWithLiveBars(existing, histJson.bars, timeframe);
+              return { ...prev, [k]: merged };
             });
             if (histJson.dataSource) {
               setProvenanceByKey((prev) => ({
@@ -1776,7 +1958,7 @@ export default function App() {
               }));
             }
             const lastClose = histJson.bars[histJson.bars.length - 1]?.close;
-            if (lastClose) {
+            if (lastClose && Date.now() - lastSseTickAtRef.current > 10_000) {
               setCurrentPrices((prev) => ({ ...prev, [activeSymbol]: lastClose }));
             }
           }
@@ -1921,16 +2103,188 @@ export default function App() {
     return Array.from(all).slice(0, 35).join(',');
   }, [watchlists, panes]);
 
+  // Real-Time SSE Live Market Tick Stream (sub-second Yahoo WS & Binance WS ticks across ALL timeframes + candle rollover!)
+  useEffect(() => {
+    if (!trackedSymbolsKey || typeof EventSource === 'undefined') return;
+    let cancelled = false;
+    let es: EventSource | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let backoffMs = 1500;
+
+    const triggerThrottledHistoryRefetch = (key: string, sym: string, tf: Timeframe) => {
+      const lastAttempt = refetchingHistoryKeysRef.current.get(key) ?? 0;
+      if (Date.now() - lastAttempt < 20_000) return;
+      refetchingHistoryKeysRef.current.set(key, Date.now());
+      const resCode = TIMEFRAME_TO_UDF_RESOLUTION[tf] ?? '60';
+      fetch(`/api/datafeed/history?symbol=${encodeURIComponent(sym)}&resolution=${resCode}`)
+        .then((r) => r.json())
+        .then((histJson) => {
+          if (!cancelled && histJson?.s === 'ok' && Array.isArray(histJson.bars) && histJson.bars.length > 0) {
+            setBarsByKey((prev) => ({
+              ...prev,
+              [key]: mergeRefreshedHistoryWithLiveBars(prev[key] ?? [], histJson.bars, tf),
+            }));
+          }
+        })
+        .catch(() => {});
+    };
+
+    const connect = () => {
+      if (cancelled) return;
+      const url = `/api/market/stream?symbols=${encodeURIComponent(trackedSymbolsKey)}`;
+      const source = new EventSource(url);
+      es = source;
+
+      source.onopen = () => {
+        backoffMs = 1500;
+      };
+
+      source.onmessage = (event) => {
+        if (cancelled) return;
+        try {
+          const msg = JSON.parse(String(event.data || '{}')) as {
+            type?: string;
+            symbol?: string;
+            price?: number;
+            change?: number;
+            changePct?: number;
+            ts?: number;
+          };
+          if (msg.type !== 'tick' || !msg.symbol || typeof msg.price !== 'number' || msg.price <= 0) {
+            return;
+          }
+          const sym = msg.symbol;
+          const livePrice = msg.price;
+          const tickSec =
+            typeof msg.ts === 'number' && Number.isFinite(msg.ts) && msg.ts > 0
+              ? msg.ts
+              : Math.floor(Date.now() / 1000);
+          lastSseTickAtRef.current = Date.now();
+
+          setCurrentPrices((prev) => (prev[sym] === livePrice ? prev : { ...prev, [sym]: livePrice }));
+          setQuotesBySymbol((prev) => {
+            const existing = prev[sym];
+            const nextChg = typeof msg.change === 'number' ? msg.change : existing?.change;
+            const nextChgPct =
+              typeof msg.changePct === 'number' ? msg.changePct : existing?.changePct ?? 0;
+            if (
+              existing &&
+              existing.price === livePrice &&
+              existing.change === nextChg &&
+              existing.changePct === nextChgPct
+            ) {
+              return prev;
+            }
+            return {
+              ...prev,
+              [sym]: {
+                price: livePrice,
+                change: nextChg,
+                changePct: nextChgPct,
+              },
+            };
+          });
+
+          // Never mutate historical bar arrays while Bar Replay is active!
+          if (replayModeRef.current !== 'idle') return;
+
+          const visibleKeys = activePaneKeysRef.current;
+          const meta = symbolsByIdRef.current.get(sym);
+          const inferredPricescale =
+            meta?.pricescale ??
+            (sym.startsWith('FX_IDC:') ? (sym.includes('JPY') ? 1000 : 100000) : 100);
+          const staleKeysToRefetch: Array<{ key: string; sym: string; tf: Timeframe }> = [];
+
+          setBarsByKey((prev) => {
+            let changed = false;
+            const next = { ...prev };
+            for (const key of visibleKeys) {
+              const splitIdx = key.lastIndexOf(':');
+              if (splitIdx <= 0) continue;
+              const paneSym = key.slice(0, splitIdx);
+              if (paneSym !== sym) continue;
+              const tf = key.slice(splitIdx + 1) as Timeframe;
+              const barList = prev[key];
+              if (!barList || barList.length === 0) continue;
+
+              const applied = applyLiveTickToBarSeries(barList, {
+                price: livePrice,
+                timeSec: tickSec,
+                tf,
+                pricescale: inferredPricescale,
+                market: meta?.market,
+                symbol: sym,
+              });
+              if (applied.needsHistoryRefetch) {
+                staleKeysToRefetch.push({ key, sym, tf });
+                continue;
+              }
+              if (applied.changed) {
+                next[key] = applied.bars;
+                changed = true;
+              }
+            }
+            return changed ? next : prev;
+          });
+
+          for (const item of staleKeysToRefetch) {
+            triggerThrottledHistoryRefetch(item.key, item.sym, item.tf);
+          }
+        } catch {
+          // ignore malformed SSE frame
+        }
+      };
+
+      source.onerror = () => {
+        if (cancelled) return;
+        try {
+          source.close();
+        } catch {
+          // ignore
+        }
+        if (es === source) es = null;
+        if (!reconnectTimer) {
+          const delay = backoffMs;
+          backoffMs = Math.min(15_000, backoffMs * 2);
+          reconnectTimer = setTimeout(() => {
+            reconnectTimer = null;
+            connect();
+          }, delay);
+        }
+      };
+    };
+
+    connect();
+    return () => {
+      cancelled = true;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (es) {
+        try {
+          es.close();
+        } catch {
+          // ignore
+        }
+        es = null;
+      }
+    };
+  }, [trackedSymbolsKey]);
+
+  // Fallback REST Quote Feed (seeds watchlist & backs up SSE if running in serverless/non-streaming environments)
   useEffect(() => {
     if (!trackedSymbolsKey) return;
     let cancelled = false;
-    const pollQuotes = () => {
+    const pollQuotes = (forceInitial = false) => {
       if (document.hidden) return;
+      // Skip redundant REST polling while real-time SSE ticks are actively streaming
+      if (!forceInitial && Date.now() - lastSseTickAtRef.current < 12_000) return;
       fetch(`/api/market/quotes?symbols=${encodeURIComponent(trackedSymbolsKey)}`)
         .then((r) => r.json())
         .then((data) => {
           if (cancelled || !data?.quotes) return;
-          setQuotesBySymbol(data.quotes);
+          setQuotesBySymbol((prev) => ({ ...prev, ...data.quotes }));
           const flat: Record<string, number> = {};
           for (const [sym, q] of Object.entries(data.quotes as Record<string, { price: number }>)) {
             if (q && typeof q.price === 'number') flat[sym] = q.price;
@@ -1938,9 +2292,9 @@ export default function App() {
           setCurrentPrices((prev) => ({ ...prev, ...flat }));
           // Never mutate historical bar arrays while Bar Replay is active!
           if (replayModeRef.current !== 'idle') return;
-          // Patch ONLY visible pane series and tighten FX/Metals spike guard so stale quotes never stretch giant wicks
           const staleKeysToRefetch: Array<{ key: string; sym: string; tf: Timeframe }> = [];
           const visibleKeys = activePaneKeysRef.current;
+          const nowSec = Math.floor(Date.now() / 1000);
           setBarsByKey((prev) => {
             let changed = false;
             const next = { ...prev };
@@ -1951,26 +2305,26 @@ export default function App() {
               const tf = key.slice(splitIdx + 1) as Timeframe;
               const livePrice = flat[sym];
               if (!livePrice || !barList || barList.length === 0) continue;
-              const last = barList[barList.length - 1];
-              if (last.close <= 0 || last.close === livePrice) continue;
-              const jumpPct = Math.abs(livePrice - last.close) / last.close;
-              const maxAllowedJump = sym.startsWith('FX_IDC:') || sym.startsWith('METALS:')
-                ? 0.015
-                : sym.startsWith('CRYPTO:')
-                  ? 0.08
-                  : 0.05;
-              if (jumpPct > maxAllowedJump) {
+              const meta = symbolsByIdRef.current.get(sym);
+              const inferredPricescale =
+                meta?.pricescale ??
+                (sym.startsWith('FX_IDC:') ? (sym.includes('JPY') ? 1000 : 100000) : 100);
+              const applied = applyLiveTickToBarSeries(barList, {
+                price: livePrice,
+                timeSec: nowSec,
+                tf,
+                pricescale: inferredPricescale,
+                market: meta?.market,
+                symbol: sym,
+              });
+              if (applied.needsHistoryRefetch) {
                 staleKeysToRefetch.push({ key, sym, tf });
                 continue;
               }
-              const updatedLast: OHLCVBar = {
-                ...last,
-                close: livePrice,
-                high: Math.max(last.high, livePrice),
-                low: Math.min(last.low, livePrice),
-              };
-              next[key] = [...barList.slice(0, -1), updatedLast];
-              changed = true;
+              if (applied.changed) {
+                next[key] = applied.bars;
+                changed = true;
+              }
             }
             return changed ? next : prev;
           });
@@ -1983,7 +2337,10 @@ export default function App() {
               .then((r) => r.json())
               .then((histJson) => {
                 if (!cancelled && histJson?.s === 'ok' && Array.isArray(histJson.bars) && histJson.bars.length > 0) {
-                  setBarsByKey((prev) => ({ ...prev, [item.key]: histJson.bars }));
+                  setBarsByKey((prev) => ({
+                    ...prev,
+                    [item.key]: mergeRefreshedHistoryWithLiveBars(prev[item.key] ?? [], histJson.bars, item.tf),
+                  }));
                 }
               })
               .catch(() => {});
@@ -1991,8 +2348,8 @@ export default function App() {
         })
         .catch(() => {});
     };
-    pollQuotes();
-    const id = setInterval(pollQuotes, 10000);
+    pollQuotes(true);
+    const id = setInterval(() => pollQuotes(false), 10000);
     return () => {
       cancelled = true;
       clearInterval(id);
@@ -2087,6 +2444,26 @@ export default function App() {
         setPendingOrders((prev) => prev.filter((o) => !triggeredIds.has(o.id)));
       }
 
+      const barIdxInActive = activeBars.findIndex((b) => b.time === bar.time);
+      const visibleSlice =
+        barIdxInActive >= 0
+          ? activeBars.slice(Math.max(0, barIdxInActive - 260), barIdxInActive + 1)
+          : activeBars;
+      const atrSeriesStep = visibleSlice.length > 14 ? pineAtr(visibleSlice, 14) : [];
+      const curAtrStep = atrSeriesStep[atrSeriesStep.length - 1] ?? null;
+      const symMetaStep = symbols.find((s) => s.symbol === activeSymbol);
+      const decStep = symMetaStep?.pricescale
+        ? Math.max(0, Math.min(6, Math.round(Math.log10(Math.max(1, symMetaStep.pricescale)))))
+        : activeSymbol.startsWith('FX_IDC:')
+          ? activeSymbol.includes('JPY')
+            ? 3
+            : 5
+          : 2;
+
+      let trailedDrawingPatch: Array<{ id: string; newSl: number; barTime: number }> = [];
+      let trailToastMsg: string | null = null;
+      let hasOpenAfterUpdate = false;
+
       setReplayTrades((prev) => {
         let equityDelta = 0;
         const newlyOpened: ReplayTrade[] = triggeredOrders.map((ord) => ({
@@ -2096,6 +2473,7 @@ export default function App() {
           entryTime: bar.time,
           entryPrice: ord.entryPrice,
           stopLoss: ord.stopLoss,
+          initialStopLoss: ord.stopLoss,
           takeProfit: ord.takeProfit,
           quantity: ord.quantity,
           status: 'OPEN',
@@ -2113,7 +2491,7 @@ export default function App() {
           if (t.side === 'LONG') {
             if (t.stopLoss > 0 && bar.low <= t.stopLoss) {
               hitPrice = t.stopLoss;
-              exitReason = 'STOP_LOSS';
+              exitReason = t.trailingActive ? 'TRAILING_STOP' : 'STOP_LOSS';
             } else if (t.takeProfit > 0 && bar.high >= t.takeProfit) {
               hitPrice = t.takeProfit;
               exitReason = 'TAKE_PROFIT';
@@ -2121,7 +2499,7 @@ export default function App() {
           } else {
             if (t.stopLoss > 0 && bar.high >= t.stopLoss) {
               hitPrice = t.stopLoss;
-              exitReason = 'STOP_LOSS';
+              exitReason = t.trailingActive ? 'TRAILING_STOP' : 'STOP_LOSS';
             } else if (t.takeProfit > 0 && bar.low <= t.takeProfit) {
               hitPrice = t.takeProfit;
               exitReason = 'TAKE_PROFIT';
@@ -2141,14 +2519,70 @@ export default function App() {
               exitReason,
             };
           }
+
+          // Apply causal trailing stop update on open replay trade
+          if (trailingStopConfigRef.current.enabled && t.stopLoss > 0 && bar.time > t.entryTime) {
+            const trailRes = evaluateTrailingStopStep({
+              side: t.side,
+              entryPrice: t.entryPrice,
+              initialStopLoss: t.initialStopLoss ?? t.stopLoss,
+              currentStopLoss: t.stopLoss,
+              bar,
+              recentBars: visibleSlice.slice(-20),
+              atr: curAtrStep,
+              config: trailingStopConfigRef.current,
+              decimals: decStep,
+            });
+            if (trailRes.updated && trailRes.update) {
+              if (t.linkedDrawingId) {
+                trailedDrawingPatch.push({
+                  id: t.linkedDrawingId,
+                  newSl: trailRes.newStopLoss,
+                  barTime: bar.time,
+                });
+              }
+              trailToastMsg = `Trailing SL updated to ${trailRes.newStopLoss} (${trailRes.update.reason})`;
+              hasOpenAfterUpdate = true;
+              return {
+                ...t,
+                initialStopLoss: t.initialStopLoss ?? t.stopLoss,
+                stopLoss: trailRes.newStopLoss,
+                trailingActive: true,
+                trailingUpdates: [...(t.trailingUpdates ?? []), trailRes.update],
+              };
+            }
+          }
+
+          hasOpenAfterUpdate = true;
           return t;
         });
 
+        if (newlyOpened.length > 0) hasOpenAfterUpdate = true;
         if (equityDelta !== 0) {
           setReplayEquity((eq) => Number((eq + equityDelta).toFixed(2)));
         }
         return newlyOpened.length > 0 ? [...next, ...newlyOpened] : next;
       });
+
+      if (trailedDrawingPatch.length > 0) {
+        const patches = trailedDrawingPatch;
+        setDrawings((prev) =>
+          prev.map((d) => {
+            const match = patches.find((p) => p.id === d.id);
+            if (!match) return d;
+            return {
+              ...d,
+              stopPrice: match.newSl,
+              p2: d.p2 ? { ...d.p2, time: match.barTime } : d.p2,
+              p3: d.p3 ? { ...d.p3, price: match.newSl } : { time: match.barTime, price: match.newSl },
+              points: [{ time: match.barTime, price: match.newSl }],
+            };
+          }),
+        );
+      }
+      if (trailToastMsg) {
+        showPositionToast(trailToastMsg);
+      }
 
       if (triggeredOrders.length > 0) {
         const first = triggeredOrders[0];
@@ -2156,8 +2590,68 @@ export default function App() {
           `Replay ${first.side === 'LONG' ? 'BUY' : 'SELL'} ${first.orderType} triggered @ ${first.entryPrice}`,
         );
       }
+
+      // If Auto-Trade AI is ON during manual Replay stepping, auto-take qualifying setups with drawings!
+      if (autoTradeEnabled && !aiReplayStatus && !hasOpenAfterUpdate && activeStrategy && visibleSlice.length >= 25) {
+        const riskPct = Math.max(0.25, Math.min(5, settings.riskPerTradePct || 1));
+        const evalRes = evaluateAiAgentSignalOnBars({
+          visibleBars: visibleSlice,
+          strategy: activeStrategy,
+          symbol: activeSymbol,
+          timeframe,
+          accountCapital: replayEquity,
+          riskPct,
+          decimals: decStep,
+        });
+        if (evalRes.signal) {
+          const sig = evalRes.signal;
+          const drawId = `ai-rp-auto-${Date.now()}`;
+          const createdDrawings: ChartDrawing[] = sig.recommendedDrawings.map((d, dIdx) => ({
+            ...d,
+            id: d.tool === 'long_pos' || d.tool === 'short_pos' ? drawId : `${drawId}-ctx-${dIdx}`,
+          }));
+          setDrawings((prev) => [...prev, ...createdDrawings]);
+          const riskDollars = replayEquity * (riskPct / 100);
+          const stopDist = Math.max(1e-6, Math.abs(sig.entryPrice - sig.stopLoss));
+          const qty = Number((riskDollars / stopDist).toFixed(symMetaStep?.market === 'forex' ? 0 : 4));
+          setReplayTrades((prev) => [
+            ...prev,
+            {
+              id: `rt-ai-${Date.now()}`,
+              symbol: activeSymbol,
+              side: sig.side,
+              entryTime: bar.time,
+              entryPrice: sig.entryPrice,
+              stopLoss: sig.stopLoss,
+              initialStopLoss: sig.stopLoss,
+              takeProfit: sig.takeProfit,
+              quantity: qty,
+              status: 'OPEN',
+              pnl: 0,
+              linkedDrawingId: drawId,
+              rationale: sig.comprehension.summary,
+              comprehension: sig.comprehension,
+              newsContext: sig.newsContext,
+            },
+          ]);
+          showPositionToast(
+            `AI Replay Auto-Trade ${sig.side} @ ${sig.entryPrice} (${sig.newsContext?.status ?? 'CLEAR'})`,
+          );
+        }
+      }
     },
-    [activeSymbol, showPositionToast],
+    [
+      activeBars,
+      activeStrategy,
+      activeSymbol,
+      aiReplayStatus,
+      autoTradeEnabled,
+      replayEquity,
+      settings.riskPerTradePct,
+      showPositionToast,
+      symbols,
+      timeframe,
+    ],
   );
 
   // Build accurate post-session replay summary report
@@ -2328,10 +2822,75 @@ export default function App() {
     setReplayEquity(replayStartingCapital);
   };
 
-  const handleJumpReplayPreset = (barsFromEnd: number) => {
+  const handleJumpReplayPreset = async (daysBack: number) => {
     if (activeBars.length < 5) return;
-    const targetIdx = Math.max(Math.min(10, activeBars.length - 2), activeBars.length - barsFromEnd);
-    const chosenTime = activeBars[targetIdx].time;
+    setReplayPresetNotice(null);
+    let workingBars = activeBars;
+    const latestTime = workingBars[workingBars.length - 1].time;
+    const targetSec = latestTime - daysBack * 86400;
+
+    // If requested lookback (e.g. 1Y / 2Y / 3Y) predates currently loaded bars, fetch deeper history automatically
+    if (workingBars[0].time > targetSec + 5 * 86400) {
+      setReplayPresetLoading(true);
+      try {
+        const resStr = TIMEFRAME_TO_UDF_RESOLUTION[timeframe] || '60';
+        const startIso = new Date((targetSec - 14 * 86400) * 1000).toISOString().slice(0, 10);
+        const resp = await fetch(
+          `/api/datafeed/history?symbol=${encodeURIComponent(activeSymbol)}&resolution=${encodeURIComponent(resStr)}&startDate=${encodeURIComponent(startIso)}`,
+        );
+        const json = await resp.json();
+        if (json.s === 'ok' && Array.isArray(json.bars) && json.bars.length > 0) {
+          const fetched = json.bars as OHLCVBar[];
+          const mergedMap = new Map<number, OHLCVBar>();
+          for (const b of fetched) mergedMap.set(b.time, b);
+          for (const b of workingBars) mergedMap.set(b.time, b);
+          workingBars = Array.from(mergedMap.values()).sort((a, b) => a.time - b.time);
+          const key = `${activeSymbol}:${timeframe}`;
+          setBarsByKey((prev) => ({ ...prev, [key]: workingBars }));
+          if (json.dataSource) {
+            setProvenanceByKey((prev) => ({
+              ...prev,
+              [key]: {
+                ...(prev[key] ?? {
+                  dataSource: json.dataSource,
+                  provider: json.provider || 'Yahoo Finance',
+                  fetchedAt: Date.now(),
+                }),
+                earliestTime: workingBars[0]?.time,
+                latestTime: workingBars[workingBars.length - 1]?.time,
+                hasMoreHistory: Boolean(json.hasMoreHistory),
+              },
+            }));
+          }
+        }
+      } catch {
+        // Proceed with currently available bars
+      } finally {
+        setReplayPresetLoading(false);
+      }
+    }
+
+    // Find bar closest to targetSec while leaving a small warmup window at the left edge
+    const minStartIdx = Math.min(10, Math.max(1, workingBars.length - 2));
+    const maxStartIdx = workingBars.length - 2;
+    let bestIdx = minStartIdx;
+    let bestDist = Infinity;
+    for (let i = minStartIdx; i <= maxStartIdx; i++) {
+      const dist = Math.abs(workingBars[i].time - targetSec);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIdx = i;
+      }
+    }
+
+    if (workingBars[0].time > targetSec + 14 * 86400) {
+      const earliestIso = new Date(workingBars[0].time * 1000).toISOString().slice(0, 10);
+      setReplayPresetNotice(
+        `${timeframe.toUpperCase()} provider history starts ${earliestIso}; started replay at earliest real bar (switch to 1D for 20+ years).`,
+      );
+    }
+
+    const chosenTime = workingBars[bestIdx].time;
     setReplayTime(chosenTime);
     setReplayStartTime(chosenTime);
     setReplayTimeframesUsed([timeframe]);
@@ -2450,8 +3009,10 @@ export default function App() {
   const stopLiveAiReplay = useCallback(() => {
     aiReplayTokenRef.current += 1;
     setAiReplayStatus(null);
+    setAiNewsAlertBanner(null);
     setAiOrderPreview(null);
     setAiFocusedControl(null);
+    setActiveTool('cursor');
     setReplayPlaying(false);
   }, []);
 
@@ -2462,6 +3023,7 @@ export default function App() {
       startDate?: string;
       endDate?: string;
       plannedTrades?: import('./types/trading').BacktestTrade[];
+      trailingStop?: TrailingStopConfig;
     }) => {
       const token = aiReplayTokenRef.current + 1;
       aiReplayTokenRef.current = token;
@@ -2491,47 +3053,66 @@ export default function App() {
 
       const targetSym = opts.symbol || activeSymbol;
       const targetTf = opts.timeframe || timeframe;
+      const effectiveTrailing = opts.trailingStop ?? trailingStopConfigRef.current;
+      if (opts.trailingStop) {
+        setTrailingStopConfig(opts.trailingStop);
+        trailingStopConfigRef.current = opts.trailingStop;
+      }
+
+      // Helpers that write directly to the flat `drawings` state tagged with `targetSym`
+      const appendReplayDrawings = (items: ChartDrawing[]) => {
+        if (items.length === 0) return;
+        const tagged = items.map((d) => ({ ...d, symbol: targetSym }));
+        setDrawings((prev) => [...prev, ...tagged]);
+      };
+      const patchReplayDrawing = (
+        drawId: string,
+        updater: (d: ChartDrawing) => ChartDrawing,
+      ) => {
+        setDrawings((prev) => prev.map((d) => (d.id === drawId ? updater(d) : d)));
+      };
+
+      setAiNewsAlertBanner(null);
+      try {
 
       setActiveTab('workspace');
       setChartMode('strategy');
       setOverlayBacktestOnChart(false);
-      // Prevent the symbol-switch effect from cancelling this AI replay
+      // Prevent the symbol-switch effect from cancelling this AI replay & sync focused pane immediately
       prevReplaySymbolRef.current = targetSym;
+      setPanes((prev) =>
+        prev.map((p, idx) =>
+          idx === activePaneIdx ? { ...p, symbol: targetSym, timeframe: targetTf } : p,
+        ),
+      );
       if (targetSym !== activeSymbol) setActiveSymbol(targetSym);
       if (targetTf !== timeframe) setTimeframe(targetTf);
 
       // Step 1: Visibly highlight and press the real top-bar Replay button
       setAiFocusedControl('replay_btn');
-      setAiReplayStatus(`AI selecting Replay on ${targetSym} (${targetTf.toUpperCase()})`);
-      await pause(550);
+      setAiReplayStatus(
+        `AI initializing Replay on ${targetSym.split(':')[1] || targetSym} (${targetTf.toUpperCase()}${opts.startDate ? ` from ${opts.startDate}` : ''})`,
+      );
+      await pause(350);
       if (!alive()) return;
 
-      // Load full real historical bars for this symbol/timeframe and store into barsByKey
+      // Load full real historical bars for this symbol/timeframe (back to startDate if specified)
       const cacheKey = `${targetSym}:${targetTf}`;
       let replayBars: OHLCVBar[] = barsByKey[cacheKey] ?? [];
-      if (replayBars.length < 40) {
+      const reqStartSec = opts.startDate ? Math.floor(Date.parse(`${opts.startDate}T00:00:00Z`) / 1000) : null;
+      const needsFetchForDate =
+        replayBars.length < 40 ||
+        (reqStartSec !== null && Number.isFinite(reqStartSec) && replayBars[0].time > reqStartSec + 7 * 86400);
+
+      if (needsFetchForDate) {
         try {
-          const resParam =
-            targetTf === '1m'
-              ? '1'
-              : targetTf === '5m'
-                ? '5'
-                : targetTf === '15m'
-                  ? '15'
-                  : targetTf === '30m'
-                    ? '30'
-                    : targetTf === '1h'
-                      ? '60'
-                      : targetTf === '4h'
-                        ? '240'
-                        : targetTf === '1d'
-                          ? '1D'
-                          : targetTf === '1w'
-                            ? '1W'
-                            : targetTf;
-          const res = await fetch(
-            `/api/datafeed/history?symbol=${encodeURIComponent(targetSym)}&resolution=${encodeURIComponent(resParam)}`,
-          );
+          const resParam = TIMEFRAME_TO_UDF_RESOLUTION[targetTf] || '60';
+          const fetchStartIso =
+            reqStartSec && Number.isFinite(reqStartSec)
+              ? new Date((reqStartSec - 45 * 86400) * 1000).toISOString().slice(0, 10)
+              : undefined;
+          const url = `/api/datafeed/history?symbol=${encodeURIComponent(targetSym)}&resolution=${encodeURIComponent(resParam)}${fetchStartIso ? `&startDate=${encodeURIComponent(fetchStartIso)}` : ''}`;
+          const res = await fetch(url);
           const json = (await res.json()) as {
             s?: string;
             bars?: OHLCVBar[];
@@ -2542,10 +3123,11 @@ export default function App() {
             c?: number[];
             v?: number[];
           };
+          let fetched: OHLCVBar[] = [];
           if (Array.isArray(json.bars) && json.bars.length > 0) {
-            replayBars = json.bars;
+            fetched = json.bars;
           } else if (json.s === 'ok' && json.t && json.o && json.h && json.l && json.c) {
-            replayBars = json.t.map((t, i) => ({
+            fetched = json.t.map((t, i) => ({
               time: t,
               open: json.o![i],
               high: json.h![i],
@@ -2554,7 +3136,11 @@ export default function App() {
               volume: json.v?.[i] ?? 0,
             }));
           }
-          if (replayBars.length >= 40) {
+          if (fetched.length >= 40) {
+            const mergedMap = new Map<number, OHLCVBar>();
+            for (const b of fetched) mergedMap.set(b.time, b);
+            for (const b of replayBars) mergedMap.set(b.time, b);
+            replayBars = Array.from(mergedMap.values()).sort((a, b) => a.time - b.time);
             setBarsByKey((prev) => ({ ...prev, [cacheKey]: replayBars }));
           }
         } catch {
@@ -2569,14 +3155,76 @@ export default function App() {
         return;
       }
 
-      // Allow symbol/timeframe switch effect to settle before starting Replay state
-      await pause(250);
+      // Operationalize strategy cleanly so real video/document strategies run with full rules & avoid regulations
+      const opResult = activeStrategy ? operationalizeStrategyForAiAgent(activeStrategy, targetTf) : null;
+      const effectiveStrat = opResult?.ok ? opResult.resolvedStrategy : activeStrategy;
+      if (opResult && !opResult.ok) {
+        const blockMsg =
+          opResult.profile.cannotOperationalizeReason ||
+          'Active strategy lacks documented rules to replay.';
+        setAiFocusedControl(null);
+        setAiReplayStatus(`Paused: ${blockMsg}`);
+        showPositionToast(blockMsg);
+        await pause(3200);
+        if (alive()) setAiReplayStatus(null);
+        return;
+      }
+
+      // Fetch real HTF bars for strict causal MTF bias & regulation alignment
+      const hierarchy = resolveTraderTimeframeHierarchy(effectiveStrat, targetTf);
+      let htfBars: OHLCVBar[] | undefined;
+      if (hierarchy.isMultiTimeframe && hierarchy.biasTimeframe !== targetTf) {
+        const htfKey = `${targetSym}:${hierarchy.biasTimeframe}`;
+        if ((barsByKey[htfKey]?.length ?? 0) >= 16) {
+          htfBars = barsByKey[htfKey];
+        } else {
+          try {
+            const hResParam = TIMEFRAME_TO_UDF_RESOLUTION[hierarchy.biasTimeframe] || '1D';
+            const hResp = await fetch(
+              `/api/datafeed/history?symbol=${encodeURIComponent(targetSym)}&resolution=${encodeURIComponent(hResParam)}`,
+            );
+            const hJson = (await hResp.json()) as { bars?: OHLCVBar[] };
+            if (Array.isArray(hJson.bars) && hJson.bars.length >= 16) {
+              htfBars = hJson.bars;
+              setBarsByKey((prev) => ({ ...prev, [htfKey]: hJson.bars! }));
+            }
+          } catch {
+            // causal resampling fallback handled internally
+          }
+        }
+      }
+
+      // Load Forex Factory Economic Calendar (live + historical archive) for this exact traded asset!
+      let ffNewsEvents: ForexFactoryEvent[] = generateVerifiedHistoricalMacroCalendar(2024, 2026);
+      try {
+        const earliestIso = new Date(replayBars[0].time * 1000).toISOString().slice(0, 10);
+        const latestIso = new Date(replayBars[replayBars.length - 1].time * 1000).toISOString().slice(0, 10);
+        const ffResp = await authFetch(
+          `/api/news/forex-factory?symbol=${encodeURIComponent(targetSym)}&startDate=${encodeURIComponent(earliestIso)}&endDate=${encodeURIComponent(latestIso)}`,
+        );
+        if (ffResp.ok) {
+          const ffJson = (await ffResp.json()) as { events?: ForexFactoryEvent[] };
+          if (Array.isArray(ffJson.events) && ffJson.events.length > 0) {
+            ffNewsEvents = ffJson.events;
+          }
+        }
+      } catch {
+        // fallback verified historical schedule already loaded
+      }
       if (!alive()) return;
 
-      const cap = Math.max(100, traderProfile.fictionalCapital || 10000);
+      // Allow symbol/timeframe switch effect to settle before starting Replay state
+      await pause(180);
+      if (!alive()) return;
+
+      const cap = Math.max(100, traderProfile.fictionalCapital || replayStartingCapital || 10000);
       setReplayStartingCapital(cap);
       setReplayEquity(cap);
       setReplayTrades([]);
+      // Clear only previous AI-generated replay drawings on targetSym so every new replay starts spotless (preserves all user manual drawings)
+      setDrawings((prev) =>
+        prev.filter((d) => !(d.symbol === targetSym && d.id.startsWith('ai-pos-'))),
+      );
       setReplayTimeframesUsed([targetTf]);
       setReplayPlaying(false);
 
@@ -2597,6 +3245,16 @@ export default function App() {
         return best;
       };
 
+      const meta = symbols.find((s) => s.symbol === targetSym);
+      const decimals = meta?.pricescale
+        ? Math.max(0, Math.min(6, Math.round(Math.log10(Math.max(1, meta.pricescale)))))
+        : targetSym.startsWith('FX_IDC:')
+          ? targetSym.includes('JPY')
+            ? 3
+            : 5
+          : 2;
+      const riskPct = Math.max(0.25, Math.min(5, settings.riskPerTradePct || 1));
+
       const plannedList = (opts.plannedTrades || []).filter(
         (t) => t.entryTime >= replayBars[0].time && t.entryTime <= replayBars[replayBars.length - 1].time,
       );
@@ -2616,7 +3274,7 @@ export default function App() {
             endIdx = Math.max(startIdx + 12, findNearestBarIdx(endSec, startIdx + 10, replayBars.length - 1));
           }
         } else {
-          endIdx = Math.min(replayBars.length - 1, startIdx + 260);
+          endIdx = Math.min(replayBars.length - 1, startIdx + 900);
         }
       } else if (plannedList.length > 0 && plannedEntryIdxs.length > 0) {
         const firstEntryIdx = plannedEntryIdxs[0];
@@ -2625,63 +3283,111 @@ export default function App() {
         const lastExitIdx = findNearestBarIdx(lastTrade.exitTime || lastTrade.entryTime, firstEntryIdx, replayBars.length - 1);
         startIdx = Math.max(30, firstEntryIdx - 16);
         endIdx = Math.min(replayBars.length - 1, Math.max(lastExitIdx + 14, startIdx + 140));
-      } else if (activeStrategy) {
-        const scanFrom = Math.max(32, replayBars.length - 450);
-        const matchedIdxs: number[] = [];
-        for (let scanIdx = scanFrom; scanIdx < replayBars.length - 4; scanIdx++) {
-          const { signal } = evaluateCausalReplaySignal(
-            replayBars.slice(Math.max(0, scanIdx - 260), scanIdx + 1),
-            activeStrategy,
-          );
-          if (signal) matchedIdxs.push(scanIdx);
+      }
+
+      // Precompute strictly causal AI Comprehension + Forex Factory News timeline on a bounded warmup+replay slice
+      // so computation finishes in <20ms with ZERO main-thread freeze while preserving 100% causal parity!
+      const timelineOffset = Math.max(0, startIdx - 240);
+      const scopedReplayBars = replayBars.slice(timelineOffset, endIdx + 1);
+      const scopedEndTime = replayBars[endIdx]?.time ?? Infinity;
+      const scopedHtfBars = htfBars
+        ? htfBars.filter((b) => b.time <= scopedEndTime).slice(-260)
+        : undefined;
+
+      const causalTimeline = effectiveStrat
+        ? evaluateAiAgentCausalTimeline({
+            bars: scopedReplayBars,
+            htfBars: scopedHtfBars,
+            strategy: effectiveStrat,
+            symbol: targetSym,
+            timeframe: targetTf,
+            accountCapital: cap,
+            riskPct,
+            decimals,
+            newsEvents: ffNewsEvents,
+            enforceNewsGuard: true,
+          })
+        : null;
+      const timelineSignalsMap = new Map<
+        number,
+        import('./lib/aiTradingAgent').CausalAiAgentSignalEntry
+      >();
+      const timelineSignalsList: import('./lib/aiTradingAgent').CausalAiAgentSignalEntry[] = [];
+      if (causalTimeline && !('blocked' in causalTimeline)) {
+        for (const sig of causalTimeline.signals) {
+          const globalBarIdx = sig.barIndex + timelineOffset;
+          const mappedSig = { ...sig, barIndex: globalBarIdx };
+          timelineSignalsMap.set(globalBarIdx, mappedSig);
+          timelineSignalsList.push(mappedSig);
         }
-        if (matchedIdxs.length > 0) {
-          startIdx = Math.max(30, matchedIdxs[0] - 14);
-          endIdx = Math.min(
-            replayBars.length - 1,
-            Math.max(matchedIdxs[Math.min(matchedIdxs.length - 1, 8)] + 18, startIdx + 160),
-          );
-        }
+      }
+      const newsPolicyForStrat = deriveNewsPolicyFromStrategy(effectiveStrat);
+
+      if (!opts.startDate && plannedList.length === 0 && timelineSignalsList.length > 0) {
+        // Position start ~14 bars before the first real documented-rule setup in the replay slice
+        const recentSig =
+          timelineSignalsList.find((s) => s.barIndex >= Math.max(32, replayBars.length - 220)) ??
+          timelineSignalsList[timelineSignalsList.length - 1];
+        startIdx = Math.max(30, recentSig.barIndex - 14);
+        endIdx = Math.min(replayBars.length - 1, Math.max(recentSig.barIndex + 80, startIdx + 140));
       }
 
       const startTime = replayBars[startIdx].time;
       const startDateStr = new Date(startTime * 1000).toISOString().slice(0, 10);
+      const trailBadge = effectiveTrailing.enabled
+        ? `Trail: ${effectiveTrailing.mode.replace('_', ' ')}`
+        : 'Static SL/TP';
+
       setAiReplayStatus(
-        plannedList.length > 0
-          ? `AI choosing replay start ${startDateStr} (${plannedList.length} detected setup${plannedList.length === 1 ? '' : 's'})`
-          : `AI choosing replay start ${startDateStr} (${endIdx - startIdx + 1} candles)`,
+        `AI starting replay from ${startDateStr} (${targetTf.toUpperCase()}, ${endIdx - startIdx + 1} candles · ${trailBadge} · Forex Factory Active)`,
       );
-      await pause(700);
+
+      // Post transparent replay kickoff message in AI Chat
+      const kickoffMsg: ChatMessage = {
+        id: `msg-replay-start-${Date.now()}`,
+        role: 'assistant',
+        content: [
+          `Starting Visible AI Bar Replay on ${targetSym.split(':')[1] || targetSym} (${targetTf.toUpperCase()}) from ${startDateStr} using "${effectiveStrat?.name || 'Price Action'}" (${trailBadge}).`,
+          `Forex Factory Major News Skill active (${ffNewsEvents.length} calendar events loaded for asset macro comprehension & Red-Folder blackout protection).`,
+          opResult?.profile.regulations.activeRegulationDescriptions.length
+            ? `Active document/video & news regulations enforced: ${opResult.profile.regulations.activeRegulationDescriptions.join(' ')}`
+            : '',
+          opResult?.profile.calibrationsApplied.length
+            ? `Transparent structural calibrations: ${opResult.profile.calibrationsApplied.join(' ')}`
+            : '',
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
+        symbol: targetSym,
+        createdAt: new Date().toISOString(),
+      };
+      setMessages((prev) => [...prev, kickoffMsg]);
+      if (user?.uid) saveChatMessageToFirestore(user.uid, kickoffMsg).catch(() => {});
+
+      await pause(550);
       if (!alive()) return;
 
-      // Step 3: Engage live Bar Replay at the chosen start candle & open Order Ticket
+      // Step 3: Engage live Bar Replay at the chosen start candle
       setReplayStartTime(startTime);
       setReplayTime(startTime);
       setReplayMode('playing');
       setReplayPlaying(true);
       replayPlayingRef.current = true;
-      setRightDrawer('order');
+      setRightDrawer('ai_chat');
       setAiFocusedControl('step_btn');
-      await pause(400);
+      await pause(300);
       if (!alive()) return;
 
-      const meta = symbols.find((s) => s.symbol === targetSym);
-      const decimals = meta?.pricescale
-        ? Math.max(0, Math.min(6, Math.round(Math.log10(Math.max(1, meta.pricescale)))))
-        : targetSym.startsWith('FX_IDC:')
-          ? targetSym.includes('JPY')
-            ? 3
-            : 5
-          : 2;
-      const riskPct = Math.max(0.25, Math.min(5, settings.riskPerTradePct || 1));
-
+      const atrFull = pineAtr(replayBars, 14);
       let runningEquity = cap;
       const recorded: ReplayTrade[] = [];
       let openTrade: ReplayTrade | null = null;
       let activeDrawingId: string | null = null;
-      let reportedBlocked = false;
+      const skippedByRegsTotal =
+        causalTimeline && !('blocked' in causalTimeline) ? causalTimeline.rejectedByRegulationsCount : 0;
+      const announcedNewsAlerts = new Set<string>();
 
-      // Step 4: Strictly causal candle-by-candle execution (NO lookahead to future bars!)
+      // Step 4: Strictly causal candle-by-candle AI execution (100% visible bars + position tools + Forex Factory alerts!)
       let idx = startIdx;
       while (idx <= endIdx) {
         if (!alive()) return;
@@ -2689,16 +3395,39 @@ export default function App() {
         setReplayTime(bar.time);
         setAiFocusedControl('step_btn');
 
-        // Manage open trade strictly against the current candle's real High / Low
+        // Proactive Forex Factory High-Impact News Day Alert (CPI, NFP, FOMC, ECB, BOE, BOJ, etc.)
+        const dayNewsAlert = buildProactiveNewsDayAlert({
+          symbol: targetSym,
+          barTimeSec: bar.time,
+          events: ffNewsEvents,
+          policy: newsPolicyForStrat,
+        });
+        if (dayNewsAlert) {
+          setAiNewsAlertBanner({
+            severity: dayNewsAlert.severity,
+            headline: dayNewsAlert.headline,
+          });
+          if (!announcedNewsAlerts.has(dayNewsAlert.eventId)) {
+            announcedNewsAlerts.add(dayNewsAlert.eventId);
+            const newsAlertMsg: ChatMessage = {
+              id: `msg-ff-alert-${Date.now()}-${announcedNewsAlerts.size}`,
+              role: 'assistant',
+              content: dayNewsAlert.chatMessage,
+              symbol: targetSym,
+              createdAt: new Date().toISOString(),
+            };
+            setMessages((prev) => [...prev, newsAlertMsg]);
+            if (user?.uid) saveChatMessageToFirestore(user.uid, newsAlertMsg).catch(() => {});
+          }
+        } else {
+          setAiNewsAlertBanner(null);
+        }
+
+        // Manage open trade strictly against current candle High/Low + causal Trailing Stop
         if (openTrade) {
           if (activeDrawingId) {
-            const drawId = activeDrawingId;
-            setDrawings((prev) =>
-              prev.map((d) =>
-                d.id === drawId && d.p2
-                  ? { ...d, p2: { ...d.p2, time: bar.time } }
-                  : d,
-              ),
+            patchReplayDrawing(activeDrawingId, (d) =>
+              d.p2 ? { ...d, p2: { ...d.p2, time: Math.max(d.p2.time, bar.time) } } : d,
             );
           }
 
@@ -2713,74 +3442,111 @@ export default function App() {
 
           if (hitSl || hitTp) {
             const exitPrice = hitSl ? openTrade.stopLoss : openTrade.takeProfit;
+            const exitKind: ReplayTrade['exitReason'] = hitSl
+              ? openTrade.trailingActive
+                ? 'TRAILING_STOP'
+                : 'STOP_LOSS'
+              : 'TAKE_PROFIT';
             const diff =
               openTrade.side === 'LONG'
                 ? exitPrice - openTrade.entryPrice
                 : openTrade.entryPrice - exitPrice;
             const pnl = Number((diff * openTrade.quantity).toFixed(2));
             runningEquity = Number((runningEquity + pnl).toFixed(2));
+            if (activeDrawingId) {
+              patchReplayDrawing(activeDrawingId, (d) =>
+                d.p2 ? { ...d, p2: { ...d.p2, time: bar.time } } : d,
+              );
+            }
             recorded[recorded.length - 1] = {
               ...openTrade,
               status: 'CLOSED',
               exitTime: bar.time,
               exitPrice: Number(exitPrice.toFixed(decimals)),
               pnl,
-              exitReason: hitSl ? 'STOP_LOSS' : 'TAKE_PROFIT',
+              exitReason: exitKind,
             };
             openTrade = null;
             activeDrawingId = null;
             setReplayTrades([...recorded]);
             setReplayEquity(runningEquity);
             setAiOrderPreview(null);
+            const exitLabel =
+              exitKind === 'TRAILING_STOP'
+                ? 'Trailing stop'
+                : exitKind === 'STOP_LOSS'
+                  ? 'Stop loss'
+                  : 'Take profit';
             setAiReplayStatus(
-              `${hitSl ? 'Stop loss' : 'Take profit'} hit (${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)}) · Equity $${runningEquity.toFixed(2)}`,
+              `${exitLabel} hit (${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)}) · Equity $${runningEquity.toFixed(2)}`,
             );
-            await waitWithPaceAndPause(1.1);
+            await waitWithPaceAndPause(1.0);
           } else {
+            // Apply strictly causal trailing stop step and visually move SL on the Position drawing!
+            const liveTrailCfg = trailingStopConfigRef.current;
+            if (liveTrailCfg.enabled && bar.time > openTrade.entryTime) {
+              const trailRes = evaluateTrailingStopStep({
+                side: openTrade.side,
+                entryPrice: openTrade.entryPrice,
+                initialStopLoss: openTrade.initialStopLoss ?? openTrade.stopLoss,
+                currentStopLoss: openTrade.stopLoss,
+                bar,
+                recentBars: replayBars.slice(Math.max(0, idx - 20), idx + 1),
+                atr: atrFull[idx] ?? null,
+                config: liveTrailCfg,
+                decimals,
+              });
+              if (trailRes.updated && trailRes.update) {
+                openTrade = {
+                  ...openTrade,
+                  initialStopLoss: openTrade.initialStopLoss ?? openTrade.stopLoss,
+                  stopLoss: trailRes.newStopLoss,
+                  trailingActive: true,
+                  trailingUpdates: [...(openTrade.trailingUpdates ?? []), trailRes.update],
+                };
+                recorded[recorded.length - 1] = openTrade;
+                setReplayTrades([...recorded]);
+                if (activeDrawingId) {
+                  const nextSl = trailRes.newStopLoss;
+                  patchReplayDrawing(activeDrawingId, (d) => ({
+                    ...d,
+                    stopPrice: nextSl,
+                    p3: { time: bar.time, price: nextSl },
+                    points: [{ time: bar.time, price: nextSl }],
+                  }));
+                }
+                setAiReplayStatus(
+                  `AI trailed ${openTrade.side} SL → ${trailRes.newStopLoss.toFixed(decimals)} (${trailRes.update.currentR}R)`,
+                );
+              }
+            }
+
             const unreal =
               (openTrade.side === 'LONG'
                 ? bar.close - openTrade.entryPrice
                 : openTrade.entryPrice - bar.close) * openTrade.quantity;
             setAiReplayStatus(
-              `Holding ${openTrade.side} (${unreal >= 0 ? '+' : ''}$${unreal.toFixed(2)}) · Candle ${idx - startIdx + 1}/${endIdx - startIdx + 1}`,
+              `Holding ${openTrade.side}${openTrade.trailingActive ? ' [Trailing]' : ''} (${unreal >= 0 ? '+' : ''}$${unreal.toFixed(2)}) · Candle ${idx - startIdx + 1}/${endIdx - startIdx + 1}`,
             );
-            await waitWithPaceAndPause(0.85);
+            await waitWithPaceAndPause(0.75);
           }
           idx += 1;
           continue;
         }
 
-        // No open trade: evaluate strictly causal signal using ONLY candles seen up to idx (260-bar lookback window)
-        const evalWindowStart = Math.max(0, idx - 260);
-        const { signal, blockedReason } = evaluateCausalReplaySignal(
-          replayBars.slice(evalWindowStart, idx + 1),
-          activeStrategy,
-        );
-        if (blockedReason && !reportedBlocked) {
-          reportedBlocked = true;
-          setAiFocusedControl(null);
-          setReplayPlaying(false);
-          replayPlayingRef.current = false;
-          setAiReplayStatus(`Paused: ${blockedReason}`);
-          await pause(3200);
-          if (!alive()) return;
-          setAiReplayStatus(null);
-          return;
-        }
+        // No open trade: check strictly causal precomputed AI signal at bar `idx`
+        const signal = timelineSignalsMap.get(idx) ?? null;
 
         if (signal && recorded.length < 15) {
           const slStr = signal.stopLoss.toFixed(decimals);
           const tpStr = signal.takeProfit.toFixed(decimals);
-          const entryNum = Number(signal.entryPrice.toFixed(decimals));
-          const slNum = Number(slStr);
-          const tpNum = Number(tpStr);
+          const entryNum = signal.entryPrice;
+          const slNum = signal.stopLoss;
+          const tpNum = signal.takeProfit;
           const sideLabel = signal.side === 'LONG' ? 'BUY / LONG' : 'SELL / SHORT';
           const posTool = signal.side === 'LONG' ? 'long_pos' : 'short_pos';
 
           setAiFocusedControl(null);
-          setRightDrawer('order');
-
-          // Visibly activate the Long Position or Short Position drawing tool
           setActiveTool(posTool);
           setAiOrderPreview({
             side: signal.side,
@@ -2791,32 +3557,23 @@ export default function App() {
             actionLabel: `${sideLabel} (${signal.reason})`,
           });
           setAiReplayStatus(
-            `AI signal: ${sideLabel} — ${signal.reason} (${signal.riskReward}R)`,
+            `AI verified setup: ${sideLabel} — ${signal.reason} (1:${signal.riskReward}R) · FF News: ${signal.newsContext?.status ?? 'CLEAR'}`,
           );
-          await waitWithPaceAndPause(1);
+          await waitWithPaceAndPause(0.85);
           if (!alive()) return;
 
-          // Place real persistent Long/Short Position drawing with exact SL & TP prices
+          // Plot ALL analytical tools (Supply/Demand rect, Swept Liquidity line) AND Long/Short Position tool on targetSym!
           const drawId = `ai-pos-${Date.now()}-${recorded.length}`;
-          const posDrawing: ChartDrawing = {
-            id: drawId,
-            symbol: targetSym,
-            tool: posTool,
-            p1: { time: bar.time, price: entryNum },
-            p2: { time: bar.time, price: tpNum },
-            p3: { time: bar.time, price: slNum },
-            points: [{ time: bar.time, price: slNum }],
-            targetPrice: tpNum,
-            stopPrice: slNum,
-            accountSize: runningEquity,
-            riskPct,
-            color: signal.side === 'LONG' ? '#089981' : '#F23645',
-            note: signal.reason,
-          };
+          const drawingsToAdd: ChartDrawing[] = signal.recommendedDrawings.map(
+            (d: Omit<ChartDrawing, 'id'>, dIdx: number) => ({
+              ...d,
+              symbol: targetSym,
+              id: d.tool === 'long_pos' || d.tool === 'short_pos' ? drawId : `${drawId}-ctx-${dIdx}`,
+            }),
+          );
           activeDrawingId = drawId;
-          setDrawings((prev) => [...prev, posDrawing]);
+          appendReplayDrawings(drawingsToAdd);
 
-          // Visibly click Place Replay Order button
           setAiOrderPreview({
             side: signal.side,
             stopLoss: slStr,
@@ -2825,22 +3582,23 @@ export default function App() {
             focusedControl: 'submit_order_btn',
             actionLabel: `Placing ${sideLabel} @ ${entryNum.toFixed(decimals)}`,
           });
-          await waitWithPaceAndPause(0.8);
+          await waitWithPaceAndPause(0.65);
           if (!alive()) return;
 
-          // Explain WHY this trade is about to be taken right in the AI Chat panel BEFORE placing it
-          const matchedRuleList = signal.matchedRules?.length ? signal.matchedRules.join(', ') : signal.reason;
+          // Explain WHY this trade was chosen in AI Chat with rule-by-rule citations + Forex Factory macro news!
+          const matchedRuleList = signal.matchedRules?.length ? signal.matchedRules.join(' -> ') : signal.reason;
           const citeSuffix =
             signal.sourceCitations && signal.sourceCitations.length > 0
               ? ` (source: ${signal.sourceCitations.join(', ')})`
               : '';
-          const avoidNote = activeStrategy?.compilerSpec?.avoid_conditions?.length
-            ? ` No avoid/invalidation condition triggered across ${activeStrategy.compilerSpec.avoid_conditions.length} documented rule(s).`
+          const newsSummary = signal.newsContext ? ` Forex Factory News: ${signal.newsContext.reasoning}` : '';
+          const trailNote = trailingStopConfigRef.current.enabled
+            ? ` Trailing stop active (${trailingStopConfigRef.current.mode.replace('_', ' ')} at ${trailingStopConfigRef.current.triggerRr}R).`
             : '';
           const preTradeMsg: ChatMessage = {
             id: `msg-replay-${Date.now()}-${recorded.length}`,
             role: 'assistant',
-            content: `Taking ${sideLabel} on ${targetSym} (${targetTf.toUpperCase()}) at ${entryNum.toFixed(decimals)}. Why: ${matchedRuleList}${citeSuffix}. Stop Loss at ${slStr}, Take Profit at ${tpStr}, Risk:Reward 1:${signal.riskReward}.${avoidNote}`,
+            content: `Taking ${sideLabel} on ${targetSym.split(':')[1] || targetSym} (${targetTf.toUpperCase()}) at ${entryNum.toFixed(decimals)} (${new Date(bar.time * 1000).toISOString().slice(0, 16).replace('T', ' ')} UTC). Strategy Rule Logic: ${matchedRuleList}${citeSuffix}. Stop Loss ${slStr}, Take Profit ${tpStr}, R:R 1:${signal.riskReward}.${newsSummary}${trailNote}`,
             symbol: targetSym,
             createdAt: new Date().toISOString(),
           };
@@ -2848,7 +3606,7 @@ export default function App() {
           if (user?.uid) saveChatMessageToFirestore(user.uid, preTradeMsg).catch(() => {});
 
           const riskDollars = runningEquity * (riskPct / 100);
-          const stopDist = Math.max(1e-6, Math.abs(signal.entryPrice - signal.stopLoss));
+          const stopDist = Math.max(1e-6, Math.abs(entryNum - slNum));
           const qty = Number((riskDollars / stopDist).toFixed(meta?.market === 'forex' ? 0 : 4));
           openTrade = {
             id: `ai-rt-${Date.now()}-${recorded.length}`,
@@ -2857,11 +3615,15 @@ export default function App() {
             entryTime: bar.time,
             entryPrice: entryNum,
             stopLoss: slNum,
+            initialStopLoss: slNum,
             takeProfit: tpNum,
             quantity: qty,
             status: 'OPEN',
             pnl: 0,
             linkedDrawingId: activeDrawingId ?? undefined,
+            rationale: signal.comprehension.summary,
+            comprehension: signal.comprehension,
+            newsContext: signal.newsContext,
           };
           recorded.push(openTrade);
           setReplayTrades([...recorded]);
@@ -2874,14 +3636,24 @@ export default function App() {
             focusedControl: null,
             actionLabel: `Active ${sideLabel} @ ${entryNum.toFixed(decimals)}`,
           });
-          await waitWithPaceAndPause(1.1);
+          await waitWithPaceAndPause(0.9);
           idx += 1;
         } else {
-          // Strict steady 1-bar pace at the trader's selected replaySpeed — NEVER suddenly speed up or skip candles
+          const barNews = evaluateForexFactoryNewsAtTime({
+            symbol: targetSym,
+            barTimeSec: bar.time,
+            events: ffNewsEvents,
+            policy: newsPolicyForStrat,
+          });
+          const newsBadge = !barNews.allowEntry
+            ? ` · RED NEWS: ${barNews.activeBlackoutEvents[0]?.country} ${barNews.activeBlackoutEvents[0]?.title}`
+            : barNews.upcomingMajorEvents[0]
+              ? ` · Next FF: ${barNews.upcomingMajorEvents[0].country} ${barNews.upcomingMajorEvents[0].title}`
+              : ' · FF News Clear';
           setAiReplayStatus(
-            `Watching candle ${idx - startIdx + 1}/${endIdx - startIdx + 1} (${new Date(bar.time * 1000).toISOString().slice(0, 10)}) · ${replaySpeedRef.current}x`,
+            `Scanning candle ${idx - startIdx + 1}/${endIdx - startIdx + 1} (${new Date(bar.time * 1000).toISOString().slice(0, 10)}) · ${replaySpeedRef.current}x${skippedByRegsTotal > 0 ? ` · ${skippedByRegsTotal} filtered` : ''}${newsBadge}`,
           );
-          await waitWithPaceAndPause(1.0);
+          await waitWithPaceAndPause(0.75);
           idx += 1;
         }
       }
@@ -2892,13 +3664,8 @@ export default function App() {
       const finalBar = replayBars[endIdx];
       if (openTrade && finalBar) {
         if (activeDrawingId) {
-          const drawId = activeDrawingId;
-          setDrawings((prev) =>
-            prev.map((d) =>
-              d.id === drawId && d.p2
-                ? { ...d, p2: { ...d.p2, time: finalBar.time } }
-                : d,
-            ),
+          patchReplayDrawing(activeDrawingId, (d) =>
+            d.p2 ? { ...d, p2: { ...d.p2, time: finalBar.time } } : d,
           );
         }
         const diff =
@@ -2925,21 +3692,191 @@ export default function App() {
       setAiFocusedControl(null);
       setAiOrderPreview(null);
       setAiReplayStatus(null);
+      setAiNewsAlertBanner(null);
       buildAndOpenReplaySummary(recorded, runningEquity, finalBar?.time ?? startTime);
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : 'AI replay encountered an unexpected error.';
+        console.error('[AI Replay]', err);
+        setActiveTool('cursor');
+        setReplayPlaying(false);
+        replayPlayingRef.current = false;
+        setAiFocusedControl(null);
+        setAiOrderPreview(null);
+        setAiReplayStatus(null);
+        setAiNewsAlertBanner(null);
+        showPositionToast(`AI Replay stopped: ${errMsg}`);
+      }
     },
     [
       activeBars,
+      activePaneIdx,
       activeStrategy,
       activeSymbol,
       barsByKey,
       buildAndOpenReplaySummary,
+      replayStartingCapital,
       settings.riskPerTradePct,
+      showPositionToast,
       symbols,
       timeframe,
       traderProfile.fictionalCapital,
       user?.uid,
     ],
   );
+
+  // Start Replay directly from chosen Date + Timeframe + Trailing config (either AI Replay Backtest or Manual Start)
+  const handleStartReplayFromDateAndTf = useCallback(
+    async (opts: {
+      startDate: string;
+      timeframe: Timeframe;
+      runWithAi: boolean;
+      trailingStop: TrailingStopConfig;
+    }) => {
+      setTrailingStopConfig(opts.trailingStop);
+      trailingStopConfigRef.current = opts.trailingStop;
+      setReplayPresetNotice(null);
+
+      if (opts.runWithAi) {
+        await startLiveAiReplay({
+          symbol: activeSymbol,
+          timeframe: opts.timeframe,
+          startDate: opts.startDate,
+          trailingStop: opts.trailingStop,
+        });
+        return;
+      }
+
+      // Manual Replay start at exact Date & Timeframe
+      if (opts.timeframe !== timeframe) setTimeframe(opts.timeframe);
+      const cacheKey = `${activeSymbol}:${opts.timeframe}`;
+      let workingBars = barsByKey[cacheKey] ?? activeBars;
+      const targetSec = Math.floor(Date.parse(`${opts.startDate}T00:00:00Z`) / 1000);
+      if (
+        Number.isFinite(targetSec) &&
+        (workingBars.length < 30 || workingBars[0].time > targetSec + 5 * 86400)
+      ) {
+        setReplayPresetLoading(true);
+        try {
+          const resStr = TIMEFRAME_TO_UDF_RESOLUTION[opts.timeframe] || '60';
+          const fetchStartIso = new Date((targetSec - 30 * 86400) * 1000).toISOString().slice(0, 10);
+          const resp = await fetch(
+            `/api/datafeed/history?symbol=${encodeURIComponent(activeSymbol)}&resolution=${encodeURIComponent(resStr)}&startDate=${encodeURIComponent(fetchStartIso)}`,
+          );
+          const json = (await resp.json()) as { s?: string; bars?: OHLCVBar[] };
+          if (json.s === 'ok' && Array.isArray(json.bars) && json.bars.length > 0) {
+            const merged = new Map<number, OHLCVBar>();
+            for (const b of json.bars) merged.set(b.time, b);
+            for (const b of workingBars) merged.set(b.time, b);
+            workingBars = Array.from(merged.values()).sort((a, b) => a.time - b.time);
+            setBarsByKey((prev) => ({ ...prev, [cacheKey]: workingBars }));
+          }
+        } catch {
+          // proceed with available bars
+        } finally {
+          setReplayPresetLoading(false);
+        }
+      }
+      if (workingBars.length < 5) return;
+      let bestIdx = Math.min(10, workingBars.length - 2);
+      let bestDist = Infinity;
+      for (let i = Math.min(10, workingBars.length - 2); i <= workingBars.length - 2; i++) {
+        const d = Math.abs(workingBars[i].time - targetSec);
+        if (d < bestDist) {
+          bestDist = d;
+          bestIdx = i;
+        }
+      }
+      if (workingBars[0].time > targetSec + 14 * 86400) {
+        const earliestIso = new Date(workingBars[0].time * 1000).toISOString().slice(0, 10);
+        setReplayPresetNotice(
+          `${opts.timeframe.toUpperCase()} history starts ${earliestIso}; positioned replay at earliest available real bar.`,
+        );
+      }
+      const chosenTime = workingBars[bestIdx].time;
+      setReplayTime(chosenTime);
+      setReplayStartTime(chosenTime);
+      setReplayTimeframesUsed([opts.timeframe]);
+      setReplayMode('playing');
+      setReplayPlaying(false);
+      setReplayTrades([]);
+      setReplayEquity(replayStartingCapital);
+    },
+    [activeBars, activeSymbol, barsByKey, replayStartingCapital, startLiveAiReplay, timeframe],
+  );
+
+  // Comprehensive Multi-Timeframe & Strategy-Rule Deep Dive (works in BOTH Live and Replay modes!)
+  const handleRunDeepDive = useCallback(async () => {
+    setRightDrawer('ai_chat');
+    const isReplayActive = replayMode === 'playing' && replayIndex > 20;
+    const barsForDive = isReplayActive ? activeBars.slice(0, replayIndex + 1) : activeBars;
+    showPositionToast(
+      `Running AI Deep Dive on ${activeSymbol.split(':')[1] || activeSymbol} (${timeframe.toUpperCase()})…`,
+    );
+    try {
+      const res = await authFetch('/api/ai/deep-dive', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          symbol: activeSymbol,
+          timeframe,
+          strategy: activeStrategy,
+          bars: barsForDive.slice(-300),
+          accountCapital: traderProfile.fictionalCapital || 10000,
+          riskPct: settings.riskPerTradePct || 1.0,
+          trailingStop: trailingStopConfigRef.current,
+        }),
+      });
+      const json = (await res.json()) as { report?: DeepDiveAnalysisReport; error?: string };
+      if (!res.ok || !json.report) {
+        throw new Error(json.error || 'Deep dive analysis failed.');
+      }
+      const report = json.report;
+      if (report.recommendedDrawings.length > 0) {
+        const stamp = Date.now();
+        const plotted: ChartDrawing[] = report.recommendedDrawings.map((d, i) => ({
+          ...d,
+          id: `ai-dive-${stamp}-${i}`,
+        }));
+        setDrawings((prev) => [...prev, ...plotted]);
+      }
+      const diveMsg: ChatMessage = {
+        id: `msg-deep-dive-${Date.now()}`,
+        role: 'assistant',
+        content: report.plainTextSummary,
+        symbol: activeSymbol,
+        createdAt: new Date().toISOString(),
+        agentTrace: [
+          {
+            agent: 'analytical_market',
+            agentLabel: 'AI Deep Dive Analyst',
+            status: 'completed',
+            finding: `HTF ${report.htfTimeframe.toUpperCase()}=${report.htfBias.toUpperCase()}, ${timeframe.toUpperCase()}=${report.executionBias.toUpperCase()}, Confluence ${report.confluenceScore}/100, ${report.activeZones.length} active zone(s), ${report.liquidityPools.length} liquidity pool(s).`,
+            confidence: 'high',
+            deterministicVerified: true,
+          },
+        ],
+      };
+      setMessages((prev) => [...prev, diveMsg]);
+      if (user?.uid) void saveChatMessageToFirestore(user.uid, diveMsg);
+      showPositionToast(
+        `Deep Dive complete · Confluence ${report.confluenceScore}/100${report.proposedSetup ? ` · ${report.proposedSetup.side} setup ready` : ''}`,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Deep dive failed.';
+      showPositionToast(`Deep Dive Error: ${msg}`);
+    }
+  }, [
+    activeBars,
+    activeStrategy,
+    activeSymbol,
+    replayIndex,
+    replayMode,
+    settings.riskPerTradePct,
+    showPositionToast,
+    timeframe,
+    traderProfile.fictionalCapital,
+    user?.uid,
+  ]);
 
   // Drawings Full Snapshot Undo / Redo / Edit Handlers (tracks create, move, resize, style, delete, clear)
   const commitDrawingsMutation = useCallback((updater: (prev: ChartDrawing[]) => ChartDrawing[]) => {
@@ -3222,6 +4159,7 @@ export default function App() {
         ownerId: user?.uid || 'guest',
         symbol: activeSymbol,
         traders,
+        strategies,
         settings,
         idempotencyKey: kbIdempotencyKey,
       };
@@ -3311,19 +4249,36 @@ export default function App() {
         let lastSyncedAt = 0;
         let lastSyncedCompletedCount = -1;
         let hasSyncedJobDoc = false;
+        let streamJobId: string | null =
+          typeof requestBody.jobId === 'string' && requestBody.jobId ? requestBody.jobId : null;
+        let lastProgressStep = 'Analyzing source…';
+        let streamReadError: Error | null = null;
 
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buf += decoder.decode(value, { stream: true });
-          const lines = buf.split('\n');
-          buf = lines.pop() ?? '';
-          for (const line of lines) {
-            if (!line.trim()) continue;
-            const evt = JSON.parse(line);
-            if (evt.type === 'progress' && evt.step) {
-              onProgress?.(evt.step);
-            } else if (evt.type === 'job_checkpoint' && evt.job && user?.uid) {
+        const processNdjsonLine = async (rawLine: string) => {
+          const trimmed = rawLine.trim();
+          if (!trimmed) return;
+          let evt: any;
+          try {
+            evt = JSON.parse(trimmed);
+          } catch {
+            // Ignore malformed partial frame if connection truncated mid-line
+            return;
+          }
+          if (evt.type === 'heartbeat') {
+            if (evt.jobId && !streamJobId) streamJobId = String(evt.jobId);
+            if (evt.step) lastProgressStep = String(evt.step);
+            return;
+          }
+          if (evt.type === 'job_started' && evt.jobId) {
+            streamJobId = String(evt.jobId);
+            return;
+          }
+          if (evt.type === 'progress' && evt.step) {
+            lastProgressStep = String(evt.step);
+            onProgress?.(evt.step);
+          } else if (evt.type === 'job_checkpoint' && evt.job) {
+            if (evt.job.id) streamJobId = String(evt.job.id);
+            if (user?.uid) {
               const jobUid = user.uid;
               const jobPayload = evt.job;
               const isTerminal = ['completed', 'partial', 'cancelled', 'failed'].includes(String(jobPayload.status));
@@ -3348,44 +4303,139 @@ export default function App() {
                     .catch(() => undefined),
                 );
               }
-            } else if (evt.type === 'segment_checkpoint' && evt.jobId && evt.segment && user?.uid) {
-              const jobUid = user.uid;
-              const segJobId = String(evt.jobId);
-              const segData = evt.segment;
-              cloudSyncChain = cloudSyncChain.then(() =>
-                syncIngestionJobSegmentToFirestore(jobUid, segJobId, segData)
-                  .then(() => undefined)
-                  .catch(() => undefined),
+            }
+          } else if (evt.type === 'segment_checkpoint' && evt.jobId && evt.segment && user?.uid) {
+            const jobUid = user.uid;
+            const segJobId = String(evt.jobId);
+            streamJobId = segJobId;
+            const segData = evt.segment;
+            cloudSyncChain = cloudSyncChain.then(() =>
+              syncIngestionJobSegmentToFirestore(jobUid, segJobId, segData)
+                .then(() => undefined)
+                .catch(() => undefined),
+            );
+          } else if (evt.type === 'evidence_cache' && evt.cache && user?.uid) {
+            const cacheUid = user.uid;
+            const cachePayload = {
+              ...evt.cache,
+              payload:
+                inlineTextHash && evt.cache.payload && typeof evt.cache.payload === 'object'
+                  ? { ...evt.cache.payload, _sourceTextHash: inlineTextHash }
+                  : evt.cache.payload,
+            };
+            cloudSyncChain = cloudSyncChain.then(() =>
+              saveEvidenceArtifactAndCacheToFirestore(cacheUid, cachePayload)
+                .then(() => undefined)
+                .catch(() => undefined),
+            );
+          } else if (evt.type === 'error') {
+            await cloudSyncChain;
+            throw new Error(evt.error || 'Knowledge extraction failed.');
+          } else if (evt.type === 'result') {
+            data = evt.data;
+          }
+        };
+
+        try {
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buf += decoder.decode(value, { stream: true });
+            const lines = buf.split('\n');
+            buf = lines.pop() ?? '';
+            for (const line of lines) {
+              await processNdjsonLine(line);
+            }
+          }
+          // Flush any trailing bytes & final NDJSON line that arrived without a trailing newline
+          buf += decoder.decode();
+          if (buf.trim()) {
+            for (const trailingLine of buf.split('\n')) {
+              await processNdjsonLine(trailingLine);
+            }
+          }
+        } catch (readErr) {
+          // If the server explicitly sent an error event, rethrow immediately
+          if (readErr instanceof Error && !/network|fetch|stream|abort|terminated|closed|unexpected/i.test(readErr.message)) {
+            throw readErr;
+          }
+          streamReadError = readErr instanceof Error ? readErr : new Error(String(readErr));
+        }
+
+        // Seamless recovery: if the HTTP stream dropped mid-analysis while the server job is still running,
+        // poll /api/knowledge/analyze/stream-status/:jobId until completion or terminal failure.
+        if (!data && streamJobId) {
+          onProgress?.('Connection interrupted — reconnecting to running analysis job…');
+          const pollDeadline = Date.now() + 10 * 60_000;
+          let consecutiveMisses = 0;
+          while (!data && Date.now() < pollDeadline) {
+            await new Promise((r) => setTimeout(r, 2500));
+            try {
+              let pollHeaders: Record<string, string> = { ...idTokenHeader };
+              if (user) {
+                try {
+                  const freshTok = await user.getIdToken();
+                  if (freshTok) pollHeaders = { Authorization: `Bearer ${freshTok}` };
+                } catch {
+                  // keep previous header
+                }
+              }
+              const statusRes = await fetch(
+                `/api/knowledge/analyze/stream-status/${encodeURIComponent(streamJobId)}`,
+                { headers: pollHeaders },
               );
-            } else if (evt.type === 'evidence_cache' && evt.cache && user?.uid) {
-              const cacheUid = user.uid;
-              const cachePayload = {
-                ...evt.cache,
-                payload:
-                  inlineTextHash && evt.cache.payload && typeof evt.cache.payload === 'object'
-                    ? { ...evt.cache.payload, _sourceTextHash: inlineTextHash }
-                    : evt.cache.payload,
+              if (statusRes.status === 404) {
+                consecutiveMisses += 1;
+                if (consecutiveMisses >= 2) break;
+                continue;
+              }
+              if (!statusRes.ok) {
+                consecutiveMisses += 1;
+                if (consecutiveMisses >= 4) break;
+                continue;
+              }
+              consecutiveMisses = 0;
+              const statusJson = (await statusRes.json()) as {
+                status?: 'running' | 'completed' | 'failed';
+                step?: string;
+                data?: any;
+                error?: string;
               };
-              cloudSyncChain = cloudSyncChain.then(() =>
-                saveEvidenceArtifactAndCacheToFirestore(cacheUid, cachePayload)
-                  .then(() => undefined)
-                  .catch(() => undefined),
-              );
-            } else if (evt.type === 'error') {
-              await cloudSyncChain;
-              throw new Error(evt.error || 'Knowledge extraction failed.');
-            } else if (evt.type === 'result') {
-              data = evt.data;
+              if (statusJson.step && statusJson.step !== lastProgressStep) {
+                lastProgressStep = statusJson.step;
+                onProgress?.(statusJson.step);
+              }
+              if (statusJson.status === 'completed' && statusJson.data) {
+                data = statusJson.data;
+                break;
+              }
+              if (statusJson.status === 'failed') {
+                throw new Error(statusJson.error || `Knowledge extraction failed during: ${lastProgressStep}`);
+              }
+            } catch (pollErr) {
+              if (pollErr instanceof Error && !/network|fetch|failed to fetch/i.test(pollErr.message)) {
+                throw pollErr;
+              }
+              consecutiveMisses += 1;
+              if (consecutiveMisses >= 5) break;
             }
           }
         }
+
         await cloudSyncChain;
         if (user?.uid) {
           loadIngestionJobsFromFirestore(user.uid, 30)
             .then((jobs) => setCloudIngestionJobs(jobs))
             .catch(() => {});
         }
-        if (!data) throw new Error('No strategy result returned.');
+        if (!data) {
+          const detail = streamReadError?.message
+            ? ` (${streamReadError.message})`
+            : '';
+          throw new Error(
+            `Strategy analysis stream ended before returning a result while "${lastProgressStep}"${detail}. Please retry — any completed video checkpoints are preserved.`,
+          );
+        }
       } else {
         const res = await fetch('/api/knowledge/analyze', {
           method: 'POST',
@@ -3599,6 +4649,10 @@ export default function App() {
     if (Array.isArray(gaps) && gaps.length > 0) {
       parts.push(`Missing or unspecified details flagged: ${gaps.slice(0, 4).join('; ')}.`);
     }
+    const fp = extracted?.fingerprintReport;
+    if (fp && fp.relationship && fp.relationship !== 'NEW_TRADER' && fp.relationship !== 'NEW_STRATEGY') {
+      parts.push(`Strategy fingerprint check (${fp.relationship}): ${fp.explanation}`);
+    }
     parts.push('Say "run backtest" to test these exact rules live across Bar Replay and step through each setup candle by candle.');
     return parts.join('\n\n');
   };
@@ -3795,6 +4849,7 @@ export default function App() {
       activeStrategy,
       strategies,
       traders,
+      knowledgeDocs: documents,
       settings,
       tradesTodayCount,
       openTradesCount,
@@ -3865,13 +4920,17 @@ export default function App() {
     if (data.marketAnalysis) setMarketAnalysis(data.marketAnalysis);
     if (data.sessionStatus) setSessionStatus(data.sessionStatus);
 
-    // Execute autonomous AI chart control actions directly on the workspace
+    // Execute autonomous AI chart control actions & verified Phase P3 workspace commands directly on the workspace
     if (data.chartAction) {
       const ca = data.chartAction as import('./types/trading').ChartControlAction;
+      let nextSym = activeSymbol;
+      let nextTf = timeframe;
       if (ca.symbol && ca.symbol !== activeSymbol) {
+        nextSym = ca.symbol;
         setActiveSymbol(ca.symbol);
       }
       if (ca.timeframe && ca.timeframe !== timeframe) {
+        nextTf = ca.timeframe;
         setTimeframe(ca.timeframe);
       }
       if (typeof ca.showSessionMarkers === 'boolean') {
@@ -3882,6 +4941,199 @@ export default function App() {
       }
       if (typeof ca.enableAutoTrade === 'boolean') {
         setAutoTradeEnabled(ca.enableAutoTrade);
+      }
+      if (ca.trailingStop) {
+        setTrailingStopConfig(ca.trailingStop);
+        trailingStopConfigRef.current = ca.trailingStop;
+      }
+      if (ca.deepDiveReport && ca.deepDiveReport.recommendedDrawings.length > 0) {
+        const stamp = Date.now();
+        const diveDrawings: ChartDrawing[] = ca.deepDiveReport.recommendedDrawings.map((d, i) => ({
+          ...d,
+          symbol: nextSym,
+          id: `ai-chat-dive-${stamp}-${i}`,
+        }));
+        setDrawings((prev) => [...prev, ...diveDrawings]);
+      }
+
+      if (Array.isArray(ca.workspaceCommands) && ca.workspaceCommands.length > 0) {
+        const nextDrawings = drawings.filter((d) => d.symbol === nextSym);
+        const nextIndicators = [...indicators];
+        for (const cmd of ca.workspaceCommands) {
+          let returnedObjectId: string | undefined;
+          if (cmd.tool === 'apply_indicator' && typeof cmd.args.indicatorType === 'string') {
+            const indType = cmd.args.indicatorType as import('./types/trading').ChartIndicatorType;
+            const existing = nextIndicators.find((i) => i.type === indType);
+            if (existing) {
+              returnedObjectId = existing.id;
+            } else {
+              const newId = `ai-ind-${indType}-${Date.now().toString(36)}`;
+              const paramsObj =
+                cmd.args.params && typeof cmd.args.params === 'object'
+                  ? (cmd.args.params as Record<string, number>)
+                  : {};
+              const newInd: ChartIndicatorInstance = {
+                id: newId,
+                type: indType,
+                label: String(cmd.args.label || indType.toUpperCase()),
+                visible: true,
+                params: paramsObj,
+                color: '#2962FF',
+              };
+              nextIndicators.push(newInd);
+              setIndicators((prev) => (prev.some((i) => i.type === indType) ? prev : [...prev, newInd]));
+              returnedObjectId = newId;
+            }
+          } else if (cmd.tool === 'remove_indicator') {
+            const tId = String(cmd.args.indicatorId || '');
+            const tType = String(cmd.args.indicatorType || '');
+            setIndicators((prev) =>
+              prev.filter((i) => (tId ? i.id !== tId : i.type !== tType)),
+            );
+            for (let k = nextIndicators.length - 1; k >= 0; k--) {
+              if (tId ? nextIndicators[k].id === tId : nextIndicators[k].type === tType) {
+                nextIndicators.splice(k, 1);
+              }
+            }
+          } else if (cmd.tool === 'create_drawing' && Array.isArray(cmd.args.points)) {
+            const drawId = `ai-draw-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+            const newDrawing: ChartDrawing = {
+              id: drawId,
+              tool: (String(cmd.args.tool || 'horizontal_line') as import('./types/trading').DrawingToolType),
+              points: cmd.args.points as Array<{ time: number; price: number }>,
+              color: typeof cmd.args.color === 'string' ? cmd.args.color : '#2962FF',
+              lineWidth: 2,
+              lineStyle: 'solid',
+              text: typeof cmd.args.text === 'string' ? cmd.args.text : undefined,
+              symbol: nextSym,
+              timeframe: nextTf,
+              createdAt: new Date().toISOString(),
+            };
+            handleAddDrawing(newDrawing);
+            nextDrawings.push(newDrawing);
+            returnedObjectId = drawId;
+          } else if (cmd.tool === 'modify_drawing' && typeof cmd.args.drawingId === 'string') {
+            const existing = nextDrawings.find((d) => d.id === cmd.args.drawingId);
+            if (existing) {
+              const updated: ChartDrawing = {
+                ...existing,
+                ...(typeof cmd.args.text === 'string' ? { text: cmd.args.text } : {}),
+                ...(typeof cmd.args.color === 'string' ? { color: cmd.args.color } : {}),
+                ...(Array.isArray(cmd.args.points)
+                  ? { points: cmd.args.points as Array<{ time: number; price: number }> }
+                  : {}),
+              };
+              handleUpdateDrawing(updated);
+              returnedObjectId = updated.id;
+            }
+          } else if (cmd.tool === 'delete_drawing' && typeof cmd.args.drawingId === 'string') {
+            handleDeleteDrawing(cmd.args.drawingId);
+            const idxDel = nextDrawings.findIndex((d) => d.id === cmd.args.drawingId);
+            if (idxDel >= 0) nextDrawings.splice(idxDel, 1);
+          } else if (cmd.tool === 'navigate_range' && typeof cmd.args.focusTimestamp === 'number') {
+            setFocusTimestamp(cmd.args.focusTimestamp);
+          }
+
+          // Post-action verification & immutable audit persistence (Section 26)
+          const observedSnapshot: import('./types/trading').WorkspaceChartStateSnapshot = {
+            symbol: nextSym,
+            timeframe: nextTf,
+            barCount: (barsByKey[`${nextSym}:${nextTf}`] ?? barsByKey[`${activeSymbol}:${timeframe}`] ?? []).length,
+            visibleRange: chartApiRef.current?.getVisibleTimeRange() || undefined,
+            activeIndicatorIds: nextIndicators.map((i) => i.id),
+            activeIndicatorTypes: nextIndicators.map((i) => i.type),
+            drawings: nextDrawings.map((d) => ({
+              id: d.id,
+              tool: d.tool,
+              points: d.points,
+              text: d.text,
+              color: d.color,
+            })),
+            activeStrategyId: activeStrategy?.id,
+            activeStrategyVersion: activeStrategy?.strategyVersion,
+            capturedAt: new Date().toISOString(),
+          };
+          void authFetch('/api/workspace/verify', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              ownerId: user?.uid || 'guest',
+              command: cmd,
+              observedState: observedSnapshot,
+              returnedObjectId,
+            }),
+          })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((resJson: { auditEntry?: import('./types/trading').WorkspaceCommandAuditEntry } | null) => {
+              if (resJson?.auditEntry && user?.uid) {
+                void saveWorkspaceCommandAuditToFirestore(user.uid, resJson.auditEntry);
+              }
+            })
+            .catch(() => {});
+        }
+      }
+
+      // Section 27: Visual Observation & Screenshot Verification Brain
+      if (ca.requestVisualVerification && chartApiRef.current) {
+        const api = chartApiRef.current;
+        void (async () => {
+          const shot = await api.captureCompositeScreenshot();
+          const structSnap = api.getRenderedStructureSnapshot();
+          const visRes = await authFetch('/api/workspace/visual-verify', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              symbol: nextSym,
+              timeframe: nextTf,
+              strategy: activeStrategy,
+              strategyId: activeStrategy?.id,
+              strategyVersion: activeStrategy?.strategyVersion,
+              visibleRange: api.getVisibleTimeRange() || undefined,
+              screenshotBase64: shot?.base64,
+              screenshotMimeType: shot?.mimeType || 'image/png',
+              renderedDrawings: drawings
+                .filter((d) => d.symbol === nextSym)
+                .map((d) => ({
+                id: d.id,
+                tool: d.tool,
+                points: d.points,
+                label: d.text,
+                color: d.color,
+              })),
+              renderedIndicators: indicators.map((i) => ({
+                id: i.id,
+                type: i.type,
+                label: i.label,
+                visible: i.visible,
+              })),
+              renderedStructureEvents: structSnap.events,
+              renderedZones: structSnap.zones,
+              renderedExecutedTrades: trades
+                .filter((t) => t.symbol === nextSym)
+                .map((t) => ({
+                  id: t.id,
+                  side: t.side,
+                  entryTime: Date.parse(t.executedAt) / 1000 || 0,
+                  entryPrice: t.entryPrice,
+                  status: t.status,
+                })),
+            }),
+          });
+          if (!visRes.ok) return;
+          const visJson = (await visRes.json()) as {
+            report?: import('./types/trading').VisualVerificationReport;
+          };
+          if (!visJson.report) return;
+          const visMsg: ChatMessage = {
+            id: `msg-vis-${Date.now()}`,
+            role: 'assistant',
+            content: visJson.report.summary,
+            symbol: nextSym,
+            createdAt: new Date().toISOString(),
+          };
+          setMessages((prev) => [...prev, visMsg]);
+          if (user?.uid) void saveChatMessageToFirestore(user.uid, visMsg);
+        })().catch(() => {});
       }
     }
 
@@ -4448,6 +5700,8 @@ export default function App() {
           maxTradesPerDay: settings.maxTradesPerDay,
           traderProfile,
           settings,
+          useAiAgentMode: true,
+          trailingStop: trailingStopConfigRef.current,
         }),
       });
       const data = (await res.json()) as BacktestResult & { error?: string };
@@ -4494,11 +5748,15 @@ export default function App() {
     }
 
     const eligibility = validateBacktestEligibility(activeStrategy, timeframe);
-    if (!eligibility.eligible) {
+    const opCheck = !eligibility.eligible
+      ? operationalizeStrategyForAiAgent(activeStrategy, timeframe)
+      : null;
+    if (!eligibility.eligible && (!opCheck || !opCheck.ok)) {
       setBacktestLifecycle('blocked');
       setBacktestError(null);
       setBacktestStatusMessage(
-        eligibility.reasons[0] ||
+        opCheck?.profile.cannotOperationalizeReason ||
+          eligibility.reasons[0] ||
           `Strategy "${activeStrategy.name}" is blocked from autonomous execution until missing rules are resolved.`,
       );
       if (latestBacktest && latestBacktest.strategyId !== activeStrategy.id) {
@@ -4577,6 +5835,8 @@ export default function App() {
         configSourceOfTruth: unifiedCfg.snapshot.sourceOfTruth,
         traderProfile,
         settings,
+        useAiAgentMode: true,
+        trailingStop: trailingStopConfigRef.current,
       }),
     })
       .then(async (res) => {
@@ -4981,7 +6241,7 @@ export default function App() {
     showPositionToast,
   ]);
 
-  // Autonomous SL/TP closing monitor for OPEN live paper trades
+  // Autonomous SL/TP closing & Causal Trailing Stop monitor for OPEN live paper trades
   useEffect(() => {
     if (replayMode !== 'idle') return;
     const openList = trades.filter((t) => t.status === 'OPEN');
@@ -5002,17 +6262,105 @@ export default function App() {
       const hitTp =
         trade.takeProfit > 0 &&
         (trade.side === 'LONG' ? barHigh >= trade.takeProfit : barLow <= trade.takeProfit);
-      if (!hitSl && !hitTp) continue;
+
+      if (!hitSl && !hitTp) {
+        // Live causal Trailing Stop check
+        if (
+          trailingStopConfig.enabled &&
+          trade.stopLoss > 0 &&
+          lastBar &&
+          !autoTrailInFlightRef.current.has(trade.id)
+        ) {
+          const symMetaLive = symbols.find((s) => s.symbol === trade.symbol);
+          const decLive = symMetaLive?.pricescale
+            ? Math.max(0, Math.min(6, Math.round(Math.log10(Math.max(1, symMetaLive.pricescale)))))
+            : trade.symbol.startsWith('FX_IDC:')
+              ? trade.symbol.includes('JPY')
+                ? 3
+                : 5
+              : 2;
+          const liveAtrArr = symBars.length > 14 ? pineAtr(symBars.slice(-40), 14) : [];
+          const liveAtr = liveAtrArr[liveAtrArr.length - 1] ?? null;
+          const synthBar: OHLCVBar = {
+            ...lastBar,
+            high: barHigh,
+            low: barLow,
+            close: livePrice,
+          };
+          const trailRes = evaluateTrailingStopStep({
+            side: trade.side,
+            entryPrice: trade.entryPrice,
+            initialStopLoss: trade.initialStopLoss ?? trade.stopLoss,
+            currentStopLoss: trade.stopLoss,
+            bar: synthBar,
+            recentBars: symBars.slice(-20),
+            atr: liveAtr,
+            config: trailingStopConfig,
+            decimals: decLive,
+          });
+          if (trailRes.updated && trailRes.update) {
+            autoTrailInFlightRef.current.add(trade.id);
+            const nextSl = trailRes.newStopLoss;
+            const updateObj = trailRes.update;
+            setTrades((prev) =>
+              prev.map((item) =>
+                item.id === trade.id
+                  ? {
+                      ...item,
+                      initialStopLoss: item.initialStopLoss ?? item.stopLoss,
+                      stopLoss: nextSl,
+                      trailingActive: true,
+                      trailingUpdates: [...(item.trailingUpdates ?? []), updateObj],
+                    }
+                  : item,
+              ),
+            );
+            if (trade.linkedDrawingId) {
+              const drawId = trade.linkedDrawingId;
+              setDrawings((prev) =>
+                prev.map((d) =>
+                  d.id === drawId
+                    ? {
+                        ...d,
+                        stopPrice: nextSl,
+                        p3: { time: lastBar.time, price: nextSl },
+                        points: [{ time: lastBar.time, price: nextSl }],
+                      }
+                    : d,
+                ),
+              );
+            }
+            const symShort = trade.symbol.split(':')[1] || trade.symbol;
+            showPositionToast(`Auto-Trail ${symShort} SL → ${nextSl.toFixed(decLive)} (${updateObj.currentR}R)`);
+            const commitTrail = async () => {
+              try {
+                if (user?.uid) {
+                  await updateTradeBracketsInFirestore(trade.id, { stopLoss: nextSl });
+                }
+              } finally {
+                autoTrailInFlightRef.current.delete(trade.id);
+              }
+            };
+            void commitTrail();
+          }
+        }
+        continue;
+      }
 
       const exitPrice = hitSl ? trade.stopLoss : trade.takeProfit;
       autoCloseInFlightRef.current.add(trade.id);
       void handleCloseTrade(trade, exitPrice)
         .then(() => {
           const symShort = trade.symbol.split(':')[1] || trade.symbol;
+          const exitLabel = hitSl
+            ? trade.trailingActive
+              ? 'Trailing Stop'
+              : 'Stop Loss'
+            : 'Take Profit';
           const note: ChatMessage = {
             id: `msg-auto-close-${Date.now()}`,
             role: 'assistant',
-            content: `Auto-closed ${trade.side} ${symShort} at ${exitPrice} (${hitSl ? 'Stop Loss' : 'Take Profit'} triggered automatically).`,
+            content: `Auto-closed ${trade.side} ${symShort} at ${exitPrice} (${exitLabel} triggered automatically).`,
             symbol: trade.symbol,
             createdAt: new Date().toISOString(),
           };
@@ -5029,7 +6377,7 @@ export default function App() {
           autoCloseInFlightRef.current.delete(trade.id);
         });
     }
-  }, [trades, currentPrices, barsByKey, timeframe, replayMode, handleCloseTrade, user?.uid]);
+  }, [trades, currentPrices, barsByKey, timeframe, replayMode, handleCloseTrade, user?.uid, trailingStopConfig, symbols, showPositionToast]);
 
   // Autonomous continuous live strategy execution when Auto-Trade AI is ON
   useEffect(() => {
@@ -5048,12 +6396,6 @@ export default function App() {
     const barKey = `${activeSymbol}:${timeframe}:${lastBar.time}:${activeStrategy.id}`;
     if (lastAutoTradeBarKeyRef.current === barKey) return;
 
-    const { signal } = evaluateCausalReplaySignal(activeBars.slice(-260), activeStrategy);
-    if (!signal) return;
-
-    lastAutoTradeBarKeyRef.current = barKey;
-    autoEnterInFlightRef.current = true;
-
     const decimals = symMeta?.pricescale
       ? Math.max(0, Math.min(6, Math.round(Math.log10(Math.max(1, symMeta.pricescale)))))
       : activeSymbol.startsWith('FX_IDC:')
@@ -5061,11 +6403,34 @@ export default function App() {
           ? 3
           : 5
         : 2;
-    const entryPrice = Number(signal.entryPrice.toFixed(decimals));
-    const stopLoss = Number(signal.stopLoss.toFixed(decimals));
-    const takeProfit = Number(signal.takeProfit.toFixed(decimals));
     const riskPct = Math.max(0.25, Math.min(5, settings.riskPerTradePct || 1));
-    const riskDollars = Math.max(10, traderProfile.fictionalCapital || 200) * (riskPct / 100);
+    const accountCap = Math.max(10, traderProfile.fictionalCapital || 200);
+    const hierarchy = resolveTraderTimeframeHierarchy(activeStrategy, timeframe);
+    const htfBarsLive =
+      hierarchy.isMultiTimeframe && hierarchy.biasTimeframe !== timeframe
+        ? barsByKey[`${activeSymbol}:${hierarchy.biasTimeframe}`]
+        : undefined;
+
+    const aiEval = evaluateAiAgentSignalOnBars({
+      visibleBars: activeBars.slice(-260),
+      htfBars: htfBarsLive,
+      strategy: activeStrategy,
+      symbol: activeSymbol,
+      timeframe,
+      accountCapital: accountCap,
+      riskPct,
+      decimals,
+    });
+    const signal = aiEval.signal;
+    if (!signal) return;
+
+    lastAutoTradeBarKeyRef.current = barKey;
+    autoEnterInFlightRef.current = true;
+
+    const entryPrice = signal.entryPrice;
+    const stopLoss = signal.stopLoss;
+    const takeProfit = signal.takeProfit;
+    const riskDollars = accountCap * (riskPct / 100);
     const stopDist = Math.max(1e-6, Math.abs(entryPrice - stopLoss));
     const quantity = Number((riskDollars / stopDist).toFixed(market === 'forex' ? 0 : 4));
 
@@ -5077,6 +6442,7 @@ export default function App() {
       exitPrice: 0,
       quantity,
       stopLoss,
+      initialStopLoss: stopLoss,
       takeProfit,
       status: 'OPEN',
       pnl: 0,
@@ -5085,34 +6451,20 @@ export default function App() {
       strategyId: activeStrategy.id,
       strategyName: activeStrategy.name,
       rationale: {
-        whyConsidered: `Autonomous ${activeStrategy.name} signal detected on ${activeSymbol} (${timeframe.toUpperCase()}).`,
-        marketConditions: `Automated rule evaluation across ${Math.min(260, activeBars.length)} bars.`,
+        whyConsidered: `Autonomous ${activeStrategy.name} signal detected on ${activeSymbol} (${timeframe.toUpperCase()}). ${signal.passedRegulations.join(' ')}`.slice(0, 1100),
+        marketConditions: `Automated rule & regulation evaluation across ${Math.min(260, activeBars.length)} bars.`,
         prevailingTrend: `${marketAnalysis?.trend ?? 'Intraday'} · ${signal.riskReward}R target.`,
         entryReasoning: signal.reason,
       },
       tradeDate: sessionStatus?.tradeDateLocal ?? new Date().toISOString().slice(0, 10),
     };
 
-    const posTool = signal.side === 'LONG' ? 'long_pos' : 'short_pos';
     const autoDrawId = `ai-auto-pos-${Date.now()}`;
-    setDrawings((prev) => [
-      ...prev,
-      {
-        id: autoDrawId,
-        symbol: activeSymbol,
-        tool: posTool,
-        p1: { time: lastBar.time, price: entryPrice },
-        p2: { time: lastBar.time, price: takeProfit },
-        p3: { time: lastBar.time, price: stopLoss },
-        points: [{ time: lastBar.time, price: stopLoss }],
-        targetPrice: takeProfit,
-        stopPrice: stopLoss,
-        accountSize: traderProfile.fictionalCapital || 200,
-        riskPct,
-        color: signal.side === 'LONG' ? '#089981' : '#F23645',
-        note: signal.reason,
-      },
-    ]);
+    const autoDrawings: ChartDrawing[] = signal.recommendedDrawings.map((d, dIdx) => ({
+      ...d,
+      id: d.tool === 'long_pos' || d.tool === 'short_pos' ? autoDrawId : `${autoDrawId}-ctx-${dIdx}`,
+    }));
+    setDrawings((prev) => [...prev, ...autoDrawings]);
     tradePayload.entryTime = lastBar.time;
     tradePayload.linkedDrawingId = autoDrawId;
 
@@ -6334,7 +7686,8 @@ export default function App() {
                     const displayedBars = (() => {
                       if (isReplayPane) {
                         const sliced = fullPaneBars.filter((b) => b.time <= replayTime);
-                        return sliced.length > 0 ? sliced : fullPaneBars.slice(0, 1);
+                        if (sliced.length === 0) return fullPaneBars.slice(0, 1);
+                        return sliced.length > 450 ? sliced.slice(-450) : sliced;
                       }
                       return fullPaneBars;
                     })();
@@ -6354,6 +7707,13 @@ export default function App() {
                           </div>
                         ) : (
                           <TradingViewChart
+                            onRegisterChartApi={
+                              isFocused
+                                ? (api) => {
+                                    chartApiRef.current = api;
+                                  }
+                                : undefined
+                            }
                             symbol={pane.symbol}
                             symbolDescription={paneMeta?.description || pane.symbol}
                             exchange={paneMeta?.exchange}
@@ -6366,13 +7726,22 @@ export default function App() {
                                 pane.timeframe,
                               );
                               const biasTf = paneHierarchy.biasTimeframe;
+                              let rawHtf: OHLCVBar[] = [];
                               if (biasTf && biasTf !== pane.timeframe) {
                                 const resolved = barsByKey[`${pane.symbol}:${biasTf}`];
-                                if (resolved && resolved.length > 0) return resolved;
+                                if (resolved && resolved.length > 0) rawHtf = resolved;
                               }
-                              return !['1d', '1w', '1M', '3M', '6M', '12M'].includes(pane.timeframe)
-                                ? barsByKey[`${pane.symbol}:1d`] ?? []
-                                : [];
+                              if (
+                                rawHtf.length === 0 &&
+                                !['1d', '1w', '1M', '3M', '6M', '12M'].includes(pane.timeframe)
+                              ) {
+                                rawHtf = barsByKey[`${pane.symbol}:1d`] ?? [];
+                              }
+                              if (isReplayPane && rawHtf.length > 0) {
+                                const causal = rawHtf.filter((b) => b.time <= replayTime);
+                                return causal.length > 220 ? causal.slice(-220) : causal;
+                              }
+                              return rawHtf;
                             })()}
                             marketStatus={
                               paneMeta ? sessionStatus?.marketHours?.[paneMeta.market] : undefined
@@ -6493,6 +7862,11 @@ export default function App() {
                             onSelectReplayStartTime={
                               isFocused ? handleSelectReplayStartTime : undefined
                             }
+                            forexFactoryEvents={
+                              forexFactoryBySymbol[pane.symbol] ?? baseHistoricalHighImpactNews
+                            }
+                            showEconomicNews={showEconomicNews}
+                            onToggleEconomicNews={() => setShowEconomicNews((v) => !v)}
                             timezone={settings.timezone}
                             activeSessions={settings.activeSessions}
                             appearance={appearance}
@@ -6633,11 +8007,21 @@ export default function App() {
                   replayEquity={replayEquity}
                   startingCapital={replayStartingCapital}
                   timeframeLabel={timeframe}
+                  activeTimeframe={timeframe}
+                  activeStrategyName={activeStrategy?.name ?? null}
+                  trailingStop={trailingStopConfig}
+                  autoTradeEnabled={autoTradeEnabled}
+                  loadingPreset={replayPresetLoading}
+                  presetNotice={replayPresetNotice}
                   onChangeStartingCapital={(amt) => {
                     setReplayStartingCapital(amt);
                     setReplayEquity(amt);
                   }}
+                  onChangeTrailingStop={setTrailingStopConfig}
+                  onToggleAutoTrade={handleToggleAutoTradeSession}
                   onJumpPreset={handleJumpReplayPreset}
+                  onStartFromDateAndTimeframe={handleStartReplayFromDateAndTf}
+                  onRunDeepDive={handleRunDeepDive}
                   onScrubIndex={(idx) => {
                     setReplayPlaying(false);
                     const targetBar = activeBars[Math.max(0, Math.min(activeBars.length - 1, idx))];
@@ -6649,6 +8033,7 @@ export default function App() {
                   onCloseOpenReplayTrade={handleCloseOpenReplayTrade}
                   onResetReplay={() => {
                     stopLiveAiReplay();
+                    setReplayPresetNotice(null);
                     setReplayMode('selecting');
                     setReplayTime(null);
                     setReplayTrades([]);
@@ -6657,11 +8042,13 @@ export default function App() {
                   }}
                   onFinishReplay={() => {
                     stopLiveAiReplay();
+                    setReplayPresetNotice(null);
                     setPendingOrders((prev) => prev.filter((o) => o.mode !== 'replay'));
                     handleFinishReplay();
                   }}
                   onExitReplay={() => {
                     stopLiveAiReplay();
+                    setReplayPresetNotice(null);
                     setPendingOrders((prev) => prev.filter((o) => o.mode !== 'replay'));
                     setReplayMode('idle');
                     setReplayTime(null);
@@ -6670,6 +8057,7 @@ export default function App() {
                     setRightDrawer('order');
                   }}
                   aiStatusText={aiReplayStatus}
+                  newsAlertBanner={aiNewsAlertBanner}
                   aiFocusedControl={
                     aiFocusedControl === 'period_selector' || aiFocusedControl === 'step_btn'
                       ? aiFocusedControl
@@ -6700,7 +8088,10 @@ export default function App() {
                     }}
                     onCompilePineStrategy={handleCompilePineStrategy}
                     onUpdateStrategyPineMeta={handleUpdateStrategyPineMeta}
-                    onOpenFullBacktester={() => setActiveTab('backtester')}
+                    onOpenFullBacktester={(preset) => {
+                      if (preset) setBacktesterInitialPreset(preset);
+                      setActiveTab('backtester');
+                    }}
                     onCloseTrade={handleCloseTrade}
                     onCancelPendingOrder={handleCancelPendingOrder}
                     externalPineDraft={externalPineDraft}
@@ -6832,8 +8223,9 @@ export default function App() {
                       }}
                       onResumeWorkflow={handleResumeWorkflowRun}
                       onCancelWorkflow={handleCancelWorkflowRun}
+                      onRunDeepDive={handleRunDeepDive}
                       autoTradeEnabled={autoTradeEnabled}
-                      onToggleAutoTrade={() => setAutoTradeEnabled((v) => !v)}
+                      onToggleAutoTrade={handleToggleAutoTradeSession}
                       onClose={() => setRightDrawer('none')}
                     />
                   )}
@@ -7282,6 +8674,8 @@ export default function App() {
               symbols={allowedSymbols}
               selectedStrategyId={activeStrategyId}
               selectedSymbol={activeSymbol}
+              selectedTimeframe={timeframe}
+              initialRangePreset={backtesterInitialPreset}
               settings={settings}
               defaultInitialCapital={defaultUnifiedCapital}
               defaultRiskPerTradePct={defaultRiskPerTradePct}
@@ -7304,6 +8698,16 @@ export default function App() {
                 setOverlayBacktestOnChart(true);
                 setChartMode('strategy');
                 setActiveTab('workspace');
+              }}
+              onWatchBacktestReplay={(opts) => {
+                if (opts.strategyId) setActiveStrategyId(opts.strategyId);
+                void startLiveAiReplay({
+                  symbol: opts.symbol,
+                  timeframe: opts.timeframe,
+                  startDate: opts.startDate,
+                  endDate: opts.endDate,
+                  plannedTrades: opts.plannedTrades,
+                });
               }}
               onInspectTradeOnChart={(sym, tf, timestamp, result) => {
                 setLatestBacktest(result);

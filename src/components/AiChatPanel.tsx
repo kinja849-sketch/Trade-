@@ -1,4 +1,4 @@
-import { CheckCircle2, ChevronDown, ChevronRight, Loader2, Mic, Paperclip, Send, Square, TrendingUp, Volume2, VolumeX, X } from 'lucide-react';
+import { CheckCircle2, ChevronDown, ChevronRight, Loader2, Mic, Paperclip, Send, Sparkles, Square, TrendingUp, Volume2, VolumeX, X } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { authFetch } from '../lib/authFetch';
 import type {
@@ -30,6 +30,7 @@ interface AiChatPanelProps {
   onWatchLiveReplay?: () => void;
   onResumeWorkflow?: (runId: string, fromStage?: AgentStageNumber) => Promise<void>;
   onCancelWorkflow?: (runId: string) => Promise<void>;
+  onRunDeepDive?: () => void | Promise<void>;
   autoTradeEnabled?: boolean;
   onToggleAutoTrade?: () => void;
   onClose?: () => void;
@@ -79,6 +80,7 @@ export function AiChatPanel({
   onViewBacktestOnChart,
   onWatchLiveReplay,
   onResumeWorkflow,
+  onRunDeepDive,
   autoTradeEnabled = false,
   onToggleAutoTrade,
   onClose,
@@ -417,34 +419,49 @@ export function AiChatPanel({
     activeStrategy
       ? `Run a backtest of "${activeStrategy.name}" on ${shortSymbol}`
       : `Run a backtest on ${shortSymbol} and check win rate`,
-    `Where are key support & resistance levels on ${shortSymbol}?`,
+    `Perform a deep dive on ${shortSymbol} using my strategy rules`,
     `Evaluate a ${marketAnalysis?.trend === 'Downtrend' ? 'short' : 'long'} setup with my risk rules`,
   ];
 
   return (
     <div className="h-full w-full min-w-0 overflow-hidden flex flex-col bg-white dark:bg-[#1E222D] border-l border-[#E0E3EB] dark:border-[#2A2E39]">
       {/* Minimal 1-Row Header */}
-      <div className="h-11 px-4 border-b border-[#E0E3EB] dark:border-[#2A2E39] flex items-center justify-between shrink-0">
-        <span className="text-[13px] font-semibold text-[#131722] dark:text-white tracking-tight">
-          AI Assistant
+      <div className="h-11 px-3 border-b border-[#E0E3EB] dark:border-[#2A2E39] flex items-center justify-between gap-1.5 shrink-0">
+        <span className="text-[12.5px] font-semibold text-[#131722] dark:text-white tracking-tight whitespace-nowrap shrink-0">
+          AI Copilot
         </span>
-        <div className="flex items-center gap-2.5">
+        <div className="flex items-center gap-1 shrink-0">
+          {onRunDeepDive && (
+            <button
+              type="button"
+              disabled={sending || Boolean(uploadingLabel)}
+              onClick={() => void onRunDeepDive()}
+              title="Run comprehensive multi-timeframe & strategy-rule Deep Dive"
+              className="px-1.5 py-0.5 rounded text-[10.5px] font-medium text-[#2962FF] bg-[#2962FF]/10 hover:bg-[#2962FF] hover:text-white border border-[#2962FF]/30 inline-flex items-center gap-1 whitespace-nowrap transition-colors disabled:opacity-50"
+            >
+              <Sparkles className="w-3 h-3 shrink-0" />
+              Deep Dive
+            </button>
+          )}
           {onToggleAutoTrade && (
             <button
               type="button"
               onClick={onToggleAutoTrade}
               title={
                 autoTradeEnabled
-                  ? 'Autonomous AI execution active — executes active strategy setups automatically'
+                  ? 'Autonomous AI execution active — executes active strategy setups automatically with trailing stop'
                   : 'Enable autonomous AI execution for active strategy setups'
               }
-              className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors ${
+              className={`px-1.5 py-0.5 rounded text-[10.5px] font-medium inline-flex items-center gap-1 whitespace-nowrap transition-colors ${
                 autoTradeEnabled
                   ? 'bg-[#089981]/15 text-[#089981] border border-[#089981]/40'
                   : 'text-[#787B86] hover:text-[#131722] dark:hover:text-white border border-transparent hover:border-[#E0E3EB] dark:hover:border-[#2A2E39]'
               }`}
             >
-              {autoTradeEnabled ? 'Auto-Trade: ON' : 'Auto-Trade: OFF'}
+              {autoTradeEnabled && (
+                <span className="w-1.5 h-1.5 rounded-full bg-[#089981] animate-pulse" />
+              )}
+              {autoTradeEnabled ? 'Auto: ON' : 'Auto: OFF'}
             </button>
           )}
           <button

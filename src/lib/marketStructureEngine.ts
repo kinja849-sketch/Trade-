@@ -173,6 +173,8 @@ export interface HierarchicalAnalysisOptions {
   internalPivotLen?: number;
   impulseAtrMult?: number;
   zoneMaxAgeBars?: number;
+  maxActiveZones?: number;
+  maxHistoricalZones?: number;
   includeFvg?: boolean;
   includeOrderBlocks?: boolean;
   includeSupplyDemand?: boolean;
@@ -736,6 +738,11 @@ function lookupBiasAtTime(
 function zonesOverlapMeaningfully(a: QualifiedZone, b: QualifiedZone): boolean {
   if (a.direction !== b.direction || a.timeframe !== b.timeframe) return false;
   if (a.isActive !== b.isActive) return false;
+  // Two historical zones whose lifetimes do not overlap in time are distinct setups, never duplicates!
+  if (!a.isActive && !b.isActive) {
+    if (a.endTime && b.formedTime > a.endTime) return false;
+    if (b.endTime && a.formedTime > b.endTime) return false;
+  }
   const overlapTop = Math.min(a.topPrice, b.topPrice);
   const overlapBot = Math.max(a.bottomPrice, b.bottomPrice);
   if (overlapTop <= overlapBot) return false;
@@ -751,6 +758,8 @@ function qualifySupplyDemandZones(
   params: {
     impulseAtrMult: number;
     maxAgeBars: number;
+    maxActiveZones?: number;
+    maxHistoricalZones?: number;
     htfBiasAtTime: (ts: number) => MarketBias;
     events: HierarchicalStructureEvent[];
     includeSupplyDemand: boolean;
@@ -779,23 +788,35 @@ function qualifySupplyDemandZones(
     for (let i = 15; i < n - 1; i++) {
       const base = bars[i - 1];
       const impulse = bars[i];
+      const nextBar = bars[i + 1];
       const atrVal = atr[i] ?? Math.max(1e-8, impulse.high - impulse.low);
       const impulseBody = Math.abs(impulse.close - impulse.open);
-      const impulseAtrRatio = atrVal > 0 ? impulseBody / atrVal : 0;
-
-      if (impulseAtrRatio < params.impulseAtrMult) continue;
+      const singleBarRatio = atrVal > 0 ? impulseBody / atrVal : 0;
 
       const isBullImpulse = impulse.close > impulse.open && impulse.close > base.high;
       const isBearImpulse = impulse.close < impulse.open && impulse.close < base.low;
       if (!isBullImpulse && !isBearImpulse) continue;
 
-      const nextBar = bars[i + 1];
+      // Support both 1-candle institutional displacement AND 2-candle Rally-Base-Drop / Drop-Base-Rally departures
+      const isOpposingBase =
+        (isBullImpulse && base.close <= base.open) || (isBearImpulse && base.close >= base.open);
+      const nextSameDir =
+        (isBullImpulse && nextBar.close > nextBar.open && nextBar.close > impulse.close) ||
+        (isBearImpulse && nextBar.close < nextBar.open && nextBar.close < impulse.close);
+      const twoBarMove = isBullImpulse
+        ? nextBar.close - impulse.open
+        : impulse.open - nextBar.close;
+      const twoBarRatio = atrVal > 0 && isOpposingBase && nextSameDir ? twoBarMove / atrVal : 0;
+
+      const impulseAtrRatio = Math.max(singleBarRatio, twoBarRatio * 0.78);
+      if (singleBarRatio < params.impulseAtrMult && twoBarRatio < 1.65) continue;
+
       const hasImbalance = isBullImpulse
         ? nextBar.low > base.high
         : nextBar.high < base.low;
 
-      // Require structural quality: either imbalance OR strong displacement >= 1.5x ATR
-      if (!hasImbalance && impulseAtrRatio < Math.max(1.45, params.impulseAtrMult)) continue;
+      // Require structural quality: either imbalance OR strong single/2-bar displacement
+      if (!hasImbalance && singleBarRatio < Math.max(1.45, params.impulseAtrMult) && twoBarRatio < 1.85) continue;
 
       const direction: StructureDirection = isBullImpulse ? 'bull' : 'bear';
       const topPrice = isBullImpulse
@@ -1050,12 +1071,14 @@ function qualifySupplyDemandZones(
     deduped.push(z);
   }
 
-  // Keep clean visual caps while preserving historical inspectability
-  const active = deduped.filter((z) => z.isActive).slice(0, 6);
+  // Keep clean visual caps for charts while allowing full-history caps for backtest/replay
+  const activeCap = params.maxActiveZones ?? 6;
+  const historicalCap = params.maxHistoricalZones ?? 10;
+  const active = deduped.filter((z) => z.isActive).slice(0, activeCap);
   const historical = deduped
     .filter((z) => !z.isActive)
     .sort((a, b) => b.formedTime - a.formedTime)
-    .slice(0, 10);
+    .slice(0, historicalCap);
 
   return [...active, ...historical].sort((a, b) => a.formedTime - b.formedTime);
 }
@@ -1264,9 +1287,13 @@ export function analyzeHierarchicalMarketStructure(
   });
 
   // 5. Qualify Supply / Demand, Order Block, and FVG zones with full lifecycle tracking
+  const maxActiveZones = options.maxActiveZones ?? 6;
+  const maxHistoricalZones = options.maxHistoricalZones ?? 10;
   const execZones = qualifySupplyDemandZones(executionBars, executionTimeframe, 'internal', {
     impulseAtrMult,
     maxAgeBars,
+    maxActiveZones,
+    maxHistoricalZones,
     htfBiasAtTime: getHtfBiasAtTime,
     events: [...execExternal.events, ...execInternal.events],
     includeSupplyDemand,
@@ -1279,13 +1306,15 @@ export function analyzeHierarchicalMarketStructure(
     ? qualifySupplyDemandZones(biasBars, biasTf, 'external', {
         impulseAtrMult: Math.max(1.1, impulseAtrMult - 0.1),
         maxAgeBars: 60,
+        maxActiveZones,
+        maxHistoricalZones: Math.max(10, Math.round(maxHistoricalZones / 2)),
         htfBiasAtTime: () => 'neutral',
         events: biasStructure.events,
         includeSupplyDemand: true,
         includeOrderBlocks: includeOrderBlocks,
         includeFvg: false,
         sourceCitation,
-      }).slice(0, 6)
+      }).slice(0, Math.max(6, maxActiveZones))
     : [];
 
   const allZones = [...htfZones, ...execZones];

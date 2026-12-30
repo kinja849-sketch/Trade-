@@ -8,6 +8,9 @@ function ensureInternalServerPort(): Promise<number> {
   if (!serverPromise) {
     serverPromise = new Promise<number>((resolve, reject) => {
       const server = http.createServer(app);
+      server.requestTimeout = 0;
+      server.headersTimeout = 120_000;
+      server.keepAliveTimeout = 75_000;
       server.on('error', (err) => {
         serverPromise = null;
         reject(err);

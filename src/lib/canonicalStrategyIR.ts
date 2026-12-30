@@ -621,6 +621,7 @@ export function resolveExecutionAssumptions(
         : undefined,
     enforceSessionSchedule: Boolean(overrides?.enforceSessionSchedule),
     activeSessions: overrides?.activeSessions?.length ? [...overrides.activeSessions] : undefined,
+    ...(overrides?.trailingStop ? { trailingStop: { ...overrides.trailingStop } } : {}),
   };
 }
 
@@ -2770,6 +2771,8 @@ export function simulateOrdersFromSignals(
     entryTime: number;
     entryPrice: number;
     stopLoss: number;
+    initialStopLoss: number;
+    trailingTriggered: boolean;
     takeProfit: number;
     quantity: number;
     riskDollar: number;
@@ -2777,6 +2780,10 @@ export function simulateOrdersFromSignals(
     session: TradingSessionId | 'off_hours';
     signalRule: string;
   }
+
+  const trailingCfg = assumptions.trailingStop;
+  const trailingEnabled = Boolean(trailingCfg?.enabled && trailingCfg.mode !== 'off');
+  const atrForTrail = trailingEnabled ? pineAtr(bars, 14) : null;
 
   let openPos: OpenPos | null = null;
   let pendingEntry: {
@@ -2832,6 +2839,8 @@ export function simulateOrdersFromSignals(
       entryTime: barTime,
       entryPrice,
       stopLoss,
+      initialStopLoss: stopLoss,
+      trailingTriggered: false,
       takeProfit,
       quantity,
       riskDollar,
@@ -2880,6 +2889,8 @@ export function simulateOrdersFromSignals(
       entryPrice: openPos.entryPrice,
       exitPrice,
       stopLoss: openPos.stopLoss,
+      initialStopLoss: openPos.initialStopLoss,
+      trailingStopTriggered: openPos.trailingTriggered || undefined,
       takeProfit: openPos.takeProfit,
       quantity: openPos.quantity,
       pnl: netPnl,
@@ -2921,6 +2932,9 @@ export function simulateOrdersFromSignals(
     // 2. Check intrabar SL/TP exit with explicit ambiguity policy
     const activePos = openPos as OpenPos | null;
     if (activePos) {
+      const slExitKind: BacktestTrade['exitReason'] = activePos.trailingTriggered
+        ? 'TRAILING_STOP'
+        : 'STOP_LOSS';
       const hitSl =
         activePos.side === 'LONG' ? bar.low <= activePos.stopLoss : bar.high >= activePos.stopLoss;
       const hitTp =
@@ -2933,15 +2947,74 @@ export function simulateOrdersFromSignals(
           const distSl = Math.abs(bar.open - activePos.stopLoss);
           const distTp = Math.abs(bar.open - activePos.takeProfit);
           if (distTp < distSl) closePosition(bar.time, activePos.takeProfit, 'TAKE_PROFIT');
-          else closePosition(bar.time, activePos.stopLoss, 'STOP_LOSS');
+          else closePosition(bar.time, activePos.stopLoss, slExitKind);
         } else {
           // Conservative default: stop_first
-          closePosition(bar.time, activePos.stopLoss, 'STOP_LOSS');
+          closePosition(bar.time, activePos.stopLoss, slExitKind);
         }
       } else if (hitSl) {
-        closePosition(bar.time, activePos.stopLoss, 'STOP_LOSS');
+        closePosition(bar.time, activePos.stopLoss, slExitKind);
       } else if (hitTp) {
         closePosition(bar.time, activePos.takeProfit, 'TAKE_PROFIT');
+      } else if (trailingEnabled && trailingCfg && bar.time > activePos.entryTime) {
+        // Strictly causal post-bar trailing stop tightening (takes effect for subsequent bars)
+        const initRisk = Math.abs(activePos.entryPrice - activePos.initialStopLoss);
+        if (initRisk > 1e-12) {
+          const favExtreme = activePos.side === 'LONG' ? bar.high : bar.low;
+          const favMove =
+            activePos.side === 'LONG'
+              ? favExtreme - activePos.entryPrice
+              : activePos.entryPrice - favExtreme;
+          const curR = favMove / initRisk;
+          const triggerRr = Math.max(0.4, trailingCfg.triggerRr || 1.0);
+          const lockRr = Math.max(0, trailingCfg.lockRr ?? 0.08);
+          if (curR >= triggerRr) {
+            let cand =
+              activePos.side === 'LONG'
+                ? activePos.entryPrice + initRisk * lockRr
+                : activePos.entryPrice - initRisk * lockRr;
+            const atrVal = atrForTrail?.[i] ?? null;
+            if (trailingCfg.mode === 'structure_swing') {
+              const lb = Math.max(2, Math.min(20, Math.round(trailingCfg.swingLookback ?? 5)));
+              const winStart = Math.max(0, i - lb + 1);
+              const pad = atrVal && atrVal > 0 ? atrVal * 0.15 : initRisk * 0.1;
+              if (activePos.side === 'LONG') {
+                let swLow = Infinity;
+                for (let j = winStart; j <= i; j++) if (bars[j].low < swLow) swLow = bars[j].low;
+                if (swLow - pad > cand && swLow - pad < bar.close) cand = swLow - pad;
+              } else {
+                let swHigh = -Infinity;
+                for (let j = winStart; j <= i; j++) if (bars[j].high > swHigh) swHigh = bars[j].high;
+                if (swHigh + pad < cand && swHigh + pad > bar.close) cand = swHigh + pad;
+              }
+            } else if (trailingCfg.mode === 'atr_trail' && atrVal && atrVal > 0) {
+              const mult = Math.max(0.4, Math.min(4, trailingCfg.trailAtrMult ?? 1.25));
+              if (activePos.side === 'LONG') {
+                const atrSl = bar.high - atrVal * mult;
+                if (atrSl > cand && atrSl < bar.close) cand = atrSl;
+              } else {
+                const atrSl = bar.low + atrVal * mult;
+                if (atrSl < cand && atrSl > bar.close) cand = atrSl;
+              }
+            }
+            const safePad = Math.max(assumptions.mintick * 2, initRisk * 0.05);
+            if (activePos.side === 'LONG') {
+              cand = Math.min(cand, bar.close - safePad);
+              const rounded = roundNum(cand, decimals);
+              if (rounded > activePos.stopLoss + assumptions.mintick * 0.5) {
+                activePos.stopLoss = rounded;
+                activePos.trailingTriggered = true;
+              }
+            } else {
+              cand = Math.max(cand, bar.close + safePad);
+              const rounded = roundNum(cand, decimals);
+              if (rounded < activePos.stopLoss - assumptions.mintick * 0.5) {
+                activePos.stopLoss = rounded;
+                activePos.trailingTriggered = true;
+              }
+            }
+          }
+        }
       }
     }
 

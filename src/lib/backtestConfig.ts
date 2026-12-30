@@ -604,8 +604,11 @@ export function interpretNaturalLanguageBacktestRequest(
     periodLabel = endDate ? `${startDate} to ${endDate}` : `since ${startDate}`;
   } else {
     const relMatch = lower.match(
-      /\b(?:for\s+the\s+|over\s+the\s+|in\s+the\s+|for\s+|over\s+)?(?:past|last)\s+(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|eighteen|twenty|thirty|sixty|ninety|\d+)\s+(day|days|week|weeks|month|months|year|years)\b/i,
+      /\b(?:(?:for\s+the\s+|over\s+the\s+|in\s+the\s+|for\s+|over\s+|with\s+|using\s+|of\s+)?(?:past|last)\s+|(?:for|over|with|using|across|spanning)\s+)(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|eighteen|twenty|thirty|sixty|ninety|\d+)\s+(day|days|week|weeks|month|months|year|years)\b/i,
     );
+    const bareMultiYearMatch = !relMatch
+      ? lower.match(/\b(one|two|three|four|five|\d+)\s+(year|years)\b/i)
+      : null;
     const singleUnitMatch = !relMatch
       ? lower.match(
           /\b(?:for\s+the\s+|over\s+the\s+|in\s+the\s+|for\s+|over\s+)?(?:past|last)\s+(year|month|week)\b/i,
@@ -629,6 +632,13 @@ export function interpretNaturalLanguageBacktestRequest(
       startDate = toIsoDate(start);
       endDate = toIsoDate(now);
       periodLabel = `past ${count} ${unit}`;
+    } else if (bareMultiYearMatch) {
+      const count = parseCountToken(bareMultiYearMatch[1]) ?? 1;
+      const start = new Date(now.getTime());
+      start.setUTCFullYear(start.getUTCFullYear() - count);
+      startDate = toIsoDate(start);
+      endDate = toIsoDate(now);
+      periodLabel = `past ${count} ${count === 1 ? 'year' : 'years'}`;
     } else if (singleUnitMatch) {
       const unit = singleUnitMatch[1].toLowerCase();
       const start = new Date(now.getTime());

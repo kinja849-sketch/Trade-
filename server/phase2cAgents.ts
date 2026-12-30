@@ -443,7 +443,10 @@ export function classifyRequestIntent(params: {
   }
 
   const wantsRevision =
-    /\b(revise|modify|update|change|fix|refine|adjust|correct)\b[\s\S]{0,40}\b(strategy|spec|rule|entry|exit|stop loss|take profit|pine|audit|stage)\b/i.test(
+    /\b(revise|modify|update|change|fix|refine|adjust|correct)\b[\s\S]{0,40}\b(strategy|spec|rule|entry|exit|stop loss|take profit|pine|audit|stage|market structure|liquidity|zone|bos|choch|definition)\b/i.test(
+      lower,
+    ) ||
+    /\b(not\s+how\s+(?:the\s+|this\s+)?trader|incorrect(?:ly)?\s+(?:marks?|draws?|identifies?|defines?|represents?)|(?:the\s+|this\s+)?trader\s+(?:actually|never|always|does\s+not|doesn't)\s+(?:use|define|mark|require|enter|exit|identify))\b/i.test(
       lower,
     );
   if (wantsRevision && params.hasActiveStrategy) {
@@ -452,7 +455,7 @@ export function classifyRequestIntent(params: {
         ? '05'
         : /\b(audit|parity|repaint)\b/i.test(lower)
           ? '06'
-          : /\b(glossary|term|definition|methodology)\b/i.test(lower)
+          : /\b(glossary|term|definition|methodology|market structure|bos|choch|liquidity|zone)\b/i.test(lower)
             ? '02'
             : '03';
     return {

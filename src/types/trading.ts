@@ -221,6 +221,30 @@ export interface PendingOrder {
   note?: string;
 }
 
+export type TrailingStopMode = 'off' | 'breakeven_rr' | 'structure_swing' | 'atr_trail';
+
+export interface TrailingStopConfig {
+  enabled: boolean;
+  mode: TrailingStopMode;
+  /** R-multiple reached before activating breakeven / trailing stop (e.g. 1.0 = move to BE at 1R) */
+  triggerRr: number;
+  /** Minimum R profit locked once triggered (e.g. 0.05 = slightly past breakeven) */
+  lockRr?: number;
+  /** ATR multiplier when mode === 'atr_trail' (default 1.2) */
+  trailAtrMult?: number;
+  /** Causal swing lookback bars when mode === 'structure_swing' (default 6) */
+  swingLookback?: number;
+}
+
+export interface TrailingStopUpdate {
+  time: number;
+  previousSl: number;
+  newSl: number;
+  triggerPrice: number;
+  currentR: number;
+  reason: string;
+}
+
 export interface ReplayTrade {
   id: string;
   symbol: string;
@@ -230,13 +254,19 @@ export interface ReplayTrade {
   exitTime?: number;
   exitPrice?: number;
   stopLoss: number;
+  initialStopLoss?: number;
   takeProfit: number;
   quantity: number;
   status: 'OPEN' | 'CLOSED';
   pnl: number;
-  exitReason?: 'MANUAL' | 'STOP_LOSS' | 'TAKE_PROFIT' | 'SESSION_END';
+  exitReason?: 'MANUAL' | 'STOP_LOSS' | 'TAKE_PROFIT' | 'TRAILING_STOP' | 'SESSION_END';
   orderType?: OrderType;
   linkedDrawingId?: string;
+  trailingActive?: boolean;
+  trailingUpdates?: TrailingStopUpdate[];
+  rationale?: string;
+  comprehension?: TradeComprehensionLedger;
+  newsContext?: ForexFactoryTradeNewsContext;
 }
 
 export interface IpLocationInfo {
@@ -943,6 +973,7 @@ export interface ExecutionAssumptions {
   maxTradesPerDay?: number;
   enforceSessionSchedule?: boolean;
   activeSessions?: TradingSessionId[];
+  trailingStop?: TrailingStopConfig;
 }
 
 export type CanonicalSupportLevel = 'EXACT_PARITY' | 'UNSUPPORTED_BLOCKED';
@@ -1812,6 +1843,9 @@ export interface TradeRecord {
   exitTime?: number;
   orderType?: OrderType;
   linkedDrawingId?: string;
+  initialStopLoss?: number;
+  trailingActive?: boolean;
+  trailingUpdates?: TrailingStopUpdate[];
 }
 
 export interface OHLCVBar {
@@ -1917,8 +1951,10 @@ export interface BacktestTrade {
   pnlPct: number;
   rMultiple: number;
   session: TradingSessionId | 'off_hours';
-  exitReason: 'TAKE_PROFIT' | 'STOP_LOSS' | 'SIGNAL_EXIT' | 'END_OF_WINDOW';
+  exitReason: 'TAKE_PROFIT' | 'STOP_LOSS' | 'TRAILING_STOP' | 'SIGNAL_EXIT' | 'END_OF_WINDOW';
   signalRule: string;
+  initialStopLoss?: number;
+  trailingStopTriggered?: boolean;
   riskAmount?: number;
   plannedRr?: number;
   htfBiasAtEntry?: 'bullish' | 'bearish' | 'neutral';
@@ -1929,6 +1965,8 @@ export interface BacktestTrade {
   sourceCitation?: string;
   isOpen?: boolean;
   explanation?: string;
+  comprehension?: TradeComprehensionLedger;
+  newsContext?: ForexFactoryTradeNewsContext;
 }
 
 export interface BacktestEquityPoint {
@@ -2390,6 +2428,10 @@ export interface ChartControlAction {
   highlightMode?: 'structure' | 'backtest' | 'sessions';
   startLiveReplay?: boolean;
   enableAutoTrade?: boolean;
+  trailingStop?: TrailingStopConfig;
+  workspaceCommands?: WorkspaceToolCommand[];
+  requestVisualVerification?: boolean;
+  deepDiveReport?: DeepDiveAnalysisReport;
 }
 
 export interface ChatMessage {
@@ -2447,4 +2489,775 @@ export interface IndicatorOverlayData {
   bbUpper?: Array<{ time: number; value: number }>;
   bbLower?: Array<{ time: number; value: number }>;
   rsi: Array<{ time: number; value: number }>;
+}
+
+// ============================================================================
+// Phase P2: Intent & Cognitive Routing (Section 4), Persistent Cognitive Memory
+// (Section 9), and Strategy Fingerprinting & Methodology Recognition (Section 10)
+// ============================================================================
+
+export type CognitiveTaskKind =
+  | 'CONVERSATIONAL_QA'
+  | 'METHODOLOGY_QA'
+  | 'INTRODUCE_NEW_TRADER'
+  | 'EXTEND_TRADER_KNOWLEDGE'
+  | 'CREATE_STRATEGY'
+  | 'METHODOLOGICAL_CORRECTION'
+  | 'GENERATE_INDICATOR'
+  | 'MARKET_ANALYSIS'
+  | 'WORKSPACE_CONTROL'
+  | 'BACKTEST_EXECUTION'
+  | 'LIVE_PAPER_TRADING';
+
+export type CognitiveChannelId =
+  | 'source_intelligence'
+  | 'methodology'
+  | 'persistent_memory'
+  | 'strategy_fingerprinting'
+  | 'analytical_market'
+  | 'visual_intelligence'
+  | 'strategy_engineering'
+  | 'execution_risk'
+  | 'independent_verification'
+  | 'performance_intelligence'
+  | 'controlled_learning'
+  | 'workspace_control';
+
+export interface CognitiveRoutingPlan {
+  taskKind: CognitiveTaskKind;
+  intentTier: WorkflowIntentTier;
+  requiredChannels: CognitiveChannelId[];
+  targetStartStage: AgentStageNumber;
+  targetTraderId?: string;
+  targetTraderName?: string;
+  targetStrategyId?: string;
+  targetStrategyName?: string;
+  targetSymbol?: string;
+  targetTimeframe?: Timeframe;
+  requestedTerm?: string;
+  correctionTargetConcept?: string;
+  missingInformation: string[];
+  clarificationPrompt?: string;
+  reason: string;
+  confidence: 'high' | 'medium' | 'low';
+}
+
+export interface StrategyOperationalFingerprint {
+  operationalHash: string;
+  visualHash: string;
+  fullHash: string;
+  marketStructureSignature: string[];
+  biasSignature: string[];
+  entrySequenceSignature: string[];
+  confirmationSignature: string[];
+  invalidationSignature: string[];
+  exitSignature: string[];
+  timeframeSignature: string;
+  sessionSignature: string[];
+  modelVariantName?: string;
+}
+
+export type FingerprintRelationship =
+  | 'NEW_TRADER'
+  | 'NEW_STRATEGY'
+  | 'EXACT_DUPLICATE'
+  | 'VISUAL_ONLY_CHANGE'
+  | 'METHODOLOGY_EXTENSION'
+  | 'METHODOLOGICAL_REVISION'
+  | 'SEPARATE_MODEL'
+  | 'CONTRADICTION';
+
+export interface FingerprintConflictItem {
+  domain:
+    | 'market_structure'
+    | 'directional_bias'
+    | 'entry_sequence'
+    | 'confirmation'
+    | 'invalidation'
+    | 'exit'
+    | 'risk_reward'
+    | 'timeframe'
+    | 'definition';
+  existingSummary: string;
+  incomingSummary: string;
+  existingSource?: string;
+  incomingSource?: string;
+  severity: 'high' | 'medium';
+}
+
+export interface StrategyFingerprintMatchReport {
+  relationship: FingerprintRelationship;
+  matchedTraderId?: string;
+  matchedTraderName?: string;
+  matchedStrategyId?: string;
+  matchedStrategyName?: string;
+  operationalOverlapPct: number;
+  visualChanged: boolean;
+  shouldPreventDuplicateCreation: boolean;
+  requiresContradictionResolution: boolean;
+  conflicts: FingerprintConflictItem[];
+  preservedInterpretations: Array<{
+    sourceLabel: string;
+    strategyName: string;
+    summary: string;
+  }>;
+  incomingFingerprint: StrategyOperationalFingerprint;
+  explanation: string;
+}
+
+export interface CognitiveMemoryContradiction {
+  concept: string;
+  approvedDefinition: string;
+  approvedCitation: string;
+  conflictingPassage: string;
+  conflictingSource: string;
+  resolutionRequired: true;
+}
+
+export interface CognitiveMemoryPassage {
+  sourceId: string;
+  sourceTitle: string;
+  snippet: string;
+  score: number;
+  authority: 'supporting_evidence_only';
+}
+
+export interface CognitiveMemoryContext {
+  traderId: string;
+  traderName: string;
+  strategyId?: string;
+  strategyName?: string;
+  strategyVersion?: number;
+  isolatedScopeVerified: true;
+  semanticMemory: {
+    glossaryTerms: TraderGlossaryTerm[];
+    operationalDefinitions: Array<{
+      concept: string;
+      operational_definition: string;
+      source_citation: string;
+      status: string;
+    }>;
+  };
+  proceduralMemory: {
+    executionMode: string;
+    timeframe: Timeframe | null;
+    htfTimeframe?: string;
+    entrySteps: string[];
+    exitSteps: string[];
+    avoidConditions: string[];
+    preEntryChecklist: string[];
+    executionRestricted: boolean;
+  };
+  episodicMemory: {
+    goldenExamples: GoldenExample[];
+    recentCorrections: Array<{
+      fromVersion: number;
+      toVersion: number;
+      category: StrategyCorrectionCategory;
+      note: string;
+      createdAt: string;
+    }>;
+    recentValidations: Array<{
+      strategyVersion: number;
+      overallStatus: string;
+      symbol: string;
+      timeframe: string;
+      signalsTriggered: number;
+      createdAt: string;
+    }>;
+    latestBacktestOutcome?: {
+      symbol: string;
+      timeframe: Timeframe;
+      totalTrades: number;
+      winRate: number;
+      profitFactor: number;
+      totalReturnPct: number;
+      verdict: string;
+    };
+  };
+  workingMemory: {
+    taskObjective: string;
+    activeSymbol: string;
+    activeTimeframe: Timeframe;
+    marketSummary?: string;
+    unresolvedGaps: string[];
+  };
+  retrievedPassages: CognitiveMemoryPassage[];
+  contradictions: CognitiveMemoryContradiction[];
+  summary: string;
+}
+
+// ============================================================================
+// Phase P3: Autonomous Workspace Control Brain (Section 26) &
+// Visual Observation / Screenshot Verification Brain (Sections 3, 18, 27)
+// ============================================================================
+
+export type WorkspaceToolName =
+  | 'change_symbol'
+  | 'change_timeframe'
+  | 'apply_indicator'
+  | 'remove_indicator'
+  | 'create_drawing'
+  | 'modify_drawing'
+  | 'delete_drawing'
+  | 'navigate_range'
+  | 'inspect_chart_state'
+  | 'run_backtest'
+  | 'capture_screenshot';
+
+export interface WorkspaceToolCommand {
+  commandId: string;
+  tool: WorkspaceToolName;
+  args: Record<string, unknown>;
+  requestedByAgent: AgentRoleId;
+  strategyId?: string;
+  strategyVersion?: number;
+  rationale: string;
+  createdAt: string;
+}
+
+export interface WorkspaceToolVerification {
+  verified: boolean;
+  checkedAt: string;
+  observedState: Record<string, unknown>;
+  discrepancy?: string;
+}
+
+export type WorkspaceCommandAuditStatus =
+  | 'EXECUTED_VERIFIED'
+  | 'EXECUTED_UNVERIFIED'
+  | 'REJECTED'
+  | 'FAILED';
+
+export interface WorkspaceCommandAuditEntry {
+  id: string;
+  ownerId: string;
+  commandId: string;
+  tool: WorkspaceToolName;
+  args: Record<string, unknown>;
+  status: WorkspaceCommandAuditStatus;
+  returnedObjectId?: string;
+  verification: WorkspaceToolVerification;
+  error?: string;
+  strategyId?: string;
+  strategyVersion?: number;
+  createdAt: string;
+}
+
+export interface WorkspaceChartStateSnapshot {
+  symbol: string;
+  timeframe: Timeframe;
+  barCount: number;
+  visibleRange?: { fromTime: number; toTime: number };
+  activeIndicatorIds: string[];
+  activeIndicatorTypes: string[];
+  drawings: Array<{
+    id: string;
+    tool: DrawingToolType;
+    points: DrawingAnchor[];
+    text?: string;
+    color?: string;
+  }>;
+  activeStrategyId?: string;
+  activeStrategyVersion?: number;
+  capturedAt: string;
+}
+
+export interface VisualChartObservationInput {
+  symbol: string;
+  timeframe: Timeframe;
+  strategy?: TradingStrategy | null;
+  strategyId?: string;
+  strategyVersion?: number;
+  visibleRange?: { fromTime: number; toTime: number };
+  screenshotBase64?: string;
+  screenshotMimeType?: 'image/png' | 'image/jpeg';
+  renderedDrawings: Array<{
+    id: string;
+    tool: string;
+    points: DrawingAnchor[];
+    label?: string;
+    color?: string;
+  }>;
+  renderedIndicators: Array<{
+    id: string;
+    type: string;
+    label?: string;
+    visible: boolean;
+  }>;
+  renderedStructureEvents?: Array<{
+    id: string;
+    kind: string;
+    direction: string;
+    levelPrice: number;
+    swingTime: number;
+    breakBarTime: number;
+    timeframe: string;
+  }>;
+  renderedZones?: Array<{
+    id: string;
+    kind: string;
+    topPrice: number;
+    bottomPrice: number;
+    formedTime: number;
+    state: string;
+    isActive: boolean;
+  }>;
+  renderedExecutedTrades?: Array<{
+    id: string;
+    side: 'LONG' | 'SHORT';
+    entryTime: number;
+    entryPrice: number;
+    status: string;
+  }>;
+}
+
+export type VisualDiscrepancyRootCause =
+  | 'methodological_interpretation'
+  | 'analytical_calculation'
+  | 'visual_specification'
+  | 'rendering_behavior'
+  | 'workspace_state';
+
+export interface VisualVerificationDiscrepancy {
+  id: string;
+  severity: 'critical' | 'warning';
+  rootCause: VisualDiscrepancyRootCause;
+  element: string;
+  detail: string;
+  targetAgent: SpecialistAgentId;
+  recommendedFix: string;
+}
+
+export interface VisualVerificationReport {
+  verificationId: string;
+  status: 'VERIFIED' | 'DISCREPANCIES_FOUND' | 'UNVERIFIED_NO_SCREENSHOT';
+  screenshotInspected: boolean;
+  multimodalComparisonUsed: boolean;
+  deterministicChecksPassed: boolean;
+  symbol: string;
+  timeframe: Timeframe;
+  strategyId?: string;
+  strategyVersion?: number;
+  visibleRange?: { fromTime: number; toTime: number };
+  coordinateIntegrityPassed: boolean;
+  duplicateLabelCount: number;
+  overlappingZoneCount: number;
+  analyticalVsExecutionDistinguished: boolean;
+  discrepancies: VisualVerificationDiscrepancy[];
+  aiVisualNotes: string[];
+  summary: string;
+  verifiedAt: string;
+}
+
+// ============================================================================
+// Phase P4: Server-Side Autonomous Live-Market Paper-Trading Brain
+// (Sections 15, 21, 22, 23, and 25)
+// ============================================================================
+
+export type PaperSessionStatus =
+  | 'ACTIVE'
+  | 'PAUSED'
+  | 'SUSPENDED_STALE_DATA'
+  | 'SUSPENDED_RISK_LIMIT'
+  | 'STOPPED';
+
+export type PaperOrderLifecycleState =
+  | 'SUBMITTED'
+  | 'PENDING'
+  | 'FILLED'
+  | 'OPEN_POSITION'
+  | 'PARTIALLY_CLOSED'
+  | 'CLOSED'
+  | 'CANCELLED'
+  | 'REJECTED';
+
+export interface PaperTradingRiskConfig {
+  initialCapital: number;
+  riskPerTradePct: number;
+  maxDailyLossPct: number;
+  maxDrawdownPct: number;
+  maxConcurrentPositions: number;
+  maxTradesPerDay: number;
+  enforceSessionSchedule: boolean;
+  activeSessions: TradingSessionId[];
+  timezone: string;
+  maxDataStalenessSec: number;
+  allowPyramiding: boolean;
+  trailingStop?: TrailingStopConfig;
+  useAiAgentMode?: boolean;
+}
+
+export interface PaperOrderRecord {
+  id: string;
+  sessionId: string;
+  ownerId: string;
+  idempotencyKey: string;
+  symbol: string;
+  timeframe: Timeframe;
+  strategyId: string;
+  strategyVersion: number;
+  specFingerprint: string;
+  side: 'LONG' | 'SHORT';
+  orderType: OrderType;
+  state: PaperOrderLifecycleState;
+  signalBarTime: number;
+  entryPrice: number;
+  fillPrice?: number;
+  exitPrice?: number;
+  stopLoss: number;
+  initialStopLoss?: number;
+  takeProfit: number;
+  quantity: number;
+  realizedPnl: number;
+  unrealizedPnl: number;
+  commissionPaid: number;
+  matchedRules: string[];
+  sourceCitations: string[];
+  reason: string;
+  trailingActive?: boolean;
+  trailingUpdates?: TrailingStopUpdate[];
+  exitReason?: 'stop_loss' | 'trailing_stop' | 'take_profit' | 'manual_close' | 'invalidation' | 'session_stopped';
+  createdAt: string;
+  filledAt?: string;
+  closedAt?: string;
+  updatedAt: string;
+}
+
+export interface PaperTradingSessionTask {
+  id: string;
+  ownerId: string;
+  traderId?: string;
+  strategyId: string;
+  strategyName: string;
+  strategyVersion: number;
+  specFingerprint: string;
+  symbol: string;
+  timeframe: Timeframe;
+  status: PaperSessionStatus;
+  statusReason: string;
+  riskConfig: PaperTradingRiskConfig;
+  currentEquity: number;
+  peakEquity: number;
+  dailyRealizedPnl: number;
+  tradesToday: number;
+  currentTradeDate: string;
+  lastEvaluatedBarTime: number;
+  lastMarketDataAt?: string;
+  lastTickAt?: string;
+  openPositionIds: string[];
+  totalOrdersCount: number;
+  closedTradesCount: number;
+  winCount: number;
+  developingSetupNote?: string;
+  activeDirectionalBias: 'bullish' | 'bearish' | 'neutral';
+  strategySnapshot: TradingStrategy;
+  createdAt: string;
+  updatedAt: string;
+}
+
+// ============================================================================
+// Phase P5: Controlled Learning, Backward Correction Routing & Error
+// Recognition Brain (Sections 3, 30, and 31)
+// ============================================================================
+
+export type CorrectionRootCause =
+  | 'source_interpretation'
+  | 'mathematical_implementation'
+  | 'visual_presentation'
+  | 'execution_behavior';
+
+export type DependentArtifactKind =
+  | 'canonical_ir'
+  | 'pine_script'
+  | 'visual_indicator'
+  | 'historical_events'
+  | 'execution_tests';
+
+export type CorrectionScope = 'trader_isolated' | 'shared_technical_lesson';
+
+export interface ControlledCorrectionProposal {
+  proposalId: string;
+  ownerId: string;
+  traderId: string;
+  strategyId: string;
+  fromVersion: number;
+  scope: CorrectionScope;
+  rootCause: CorrectionRootCause;
+  responsibleAgent: SpecialistAgentId;
+  reentryStage: AgentStageNumber;
+  affectedRuleIds: string[];
+  affectedConcepts: string[];
+  sourceCitations: string[];
+  previousInterpretation: string;
+  proposedInterpretation: string;
+  invalidatedArtifacts: DependentArtifactKind[];
+  preservedArtifacts: DependentArtifactKind[];
+  requiresExperimentalFork: boolean;
+  blockedReason?: string;
+  createdAt: string;
+}
+
+export interface ControlledCorrectionRecord {
+  id: string;
+  proposalId: string;
+  ownerId: string;
+  traderId: string;
+  strategyId: string;
+  fromVersion: number;
+  toVersion: number;
+  scope: CorrectionScope;
+  rootCause: CorrectionRootCause;
+  responsibleAgent: SpecialistAgentId;
+  reentryStage: AgentStageNumber;
+  affectedRuleIds: string[];
+  sourceCitations: string[];
+  previousInterpretation: string;
+  correctedInterpretation: string;
+  invalidatedArtifacts: DependentArtifactKind[];
+  preservedArtifacts: DependentArtifactKind[];
+  verificationStatus: 'VERIFIED' | 'VERIFICATION_FAILED' | 'BLOCKED_PROFIT_DRIFT';
+  verificationSummary: string;
+  rollbackAvailable: boolean;
+  previousSpecFingerprint?: string;
+  newSpecFingerprint?: string;
+  createdAt: string;
+}
+
+export interface SharedTechnicalLesson {
+  id: string;
+  category: 'causality' | 'visual_rendering' | 'ingestion' | 'execution_parity' | 'validation';
+  lesson: string;
+  preventiveRule: string;
+  createdAt: string;
+}
+
+export type OperationalFailureCategory =
+  | 'source_access'
+  | 'incomplete_evidence'
+  | 'malformed_output'
+  | 'unsupported_condition'
+  | 'code_generation'
+  | 'compilation_audit'
+  | 'chart_mapping'
+  | 'execution_inconsistency'
+  | 'missing_market_data'
+  | 'interrupted_processing';
+
+export type RecoveryActionKind =
+  | 'controlled_retry'
+  | 'retrieve_evidence'
+  | 'targeted_reconstruction'
+  | 'code_correction'
+  | 'execution_reconfiguration'
+  | 'user_clarification'
+  | 'preserve_unresolved';
+
+export interface OperationalFailureDiagnosis {
+  category: OperationalFailureCategory;
+  originatingChannel: CognitiveChannelId;
+  isPermanent: boolean;
+  retryRecommended: boolean;
+  maxRetriesAllowed: number;
+  recoveryAction: RecoveryActionKind;
+  explanation: string;
+}
+
+// ============================================================================
+// Forex Factory Economic Calendar & Asset-Specific Major News Intelligence
+// ============================================================================
+
+export type ForexFactoryImpact = 'High' | 'Medium' | 'Low' | 'Holiday';
+
+export type ForexFactoryEventSource =
+  | 'forexfactory_live_feed'
+  | 'forexfactory_user_import'
+  | 'historical_macro_schedule';
+
+export interface ForexFactoryEvent {
+  id: string;
+  title: string;
+  country: string; // Currency code e.g. 'USD', 'EUR', 'GBP', 'JPY', 'AUD', 'CAD', 'CHF', 'NZD'
+  dateIso: string; // Full ISO UTC timestamp
+  timestampSec: number; // Unix seconds UTC
+  impact: ForexFactoryImpact;
+  forecast?: string;
+  previous?: string;
+  actual?: string;
+  source: ForexFactoryEventSource;
+  category?: 'central_bank' | 'inflation' | 'employment' | 'growth' | 'retail' | 'pmi' | 'speech' | 'other';
+  directionalPolarity?: 'higher_is_bullish' | 'higher_is_bearish' | 'neutral';
+}
+
+export interface ForexFactoryNewsPolicy {
+  enforceHighImpactBlackout: boolean;
+  blackoutBeforeMin: number;
+  blackoutAfterMin: number;
+  allowNewsBreakoutStrategy: boolean;
+  includeMediumImpact: boolean;
+}
+
+export interface ForexFactoryTradeNewsContext {
+  symbol: string;
+  relevantCurrencies: string[];
+  status:
+    | 'CLEAR'
+    | 'HIGH_IMPACT_BLACKOUT'
+    | 'POST_NEWS_VOLATILITY'
+    | 'MACRO_TAILWIND'
+    | 'MACRO_HEADWIND'
+    | 'MEDIUM_CAUTION';
+  allowEntry: boolean;
+  macroBias: 'bullish' | 'bearish' | 'neutral';
+  activeBlackoutEvents: ForexFactoryEvent[];
+  upcomingMajorEvents: ForexFactoryEvent[];
+  recentMajorEvents: ForexFactoryEvent[];
+  reasoning: string;
+  skillRuleApplied: string;
+  dataCoverageNote: string;
+}
+
+export interface ForexFactoryArchiveStatus {
+  totalEvents: number;
+  liveFeedEvents: number;
+  importedEvents: number;
+  historicalScheduleEvents: number;
+  earliestDateIso: string | null;
+  latestDateIso: string | null;
+  lastLiveSyncAt: string | null;
+  lastLiveSyncError?: string;
+  skillLoaded: boolean;
+  skillPath: string;
+}
+
+export interface TradeRuleCheckEvidence {
+  id: string;
+  category:
+    | 'entry_rule'
+    | 'sequence_step'
+    | 'avoid_regulation'
+    | 'exit_rule'
+    | 'session_rule'
+    | 'forex_factory_news';
+  rule: string;
+  citation?: string;
+  status: 'PASS' | 'FAIL' | 'WARN';
+  evidence: string;
+}
+
+export interface TradeComprehensionLedger {
+  strategyName: string;
+  sourceLabel: string;
+  summary: string;
+  htfBias: 'bullish' | 'bearish' | 'neutral';
+  setupBias: 'bullish' | 'bearish' | 'neutral';
+  zoneLabel?: string;
+  matchedRules: string[];
+  ruleChecks: TradeRuleCheckEvidence[];
+  newsContext?: ForexFactoryTradeNewsContext;
+}
+
+// ============================================================================
+// AI Trading Agent: Rule Operationalization, Regulations, Trailing & Deep Dive
+// ============================================================================
+
+export interface AiAgentRegulationFlags {
+  forbidCounterTrend: boolean;
+  forbidMultiTouchZones: boolean;
+  maxZoneTouches: number;
+  forbidUnSweptEqualLevels: boolean;
+  forbidConsolidation: boolean;
+  requireImbalanceOrDisplacement: boolean;
+  enforceForexFactoryNewsGuard?: boolean;
+  allowNewsBreakoutTrading?: boolean;
+  newsBlackoutBeforeMin?: number;
+  newsBlackoutAfterMin?: number;
+  requiredSessions?: TradingSessionId[];
+  activeRegulationDescriptions: string[];
+}
+
+export interface AiAgentOperationalProfile {
+  wasAutoOperationalized: boolean;
+  operationalMode: 'strict_canonical' | 'ai_operationalized_from_source';
+  strategyId: string;
+  strategyName: string;
+  methodology: string;
+  calibrationsApplied: string[];
+  regulations: AiAgentRegulationFlags;
+  defaultTrailingStop: TrailingStopConfig;
+  cannotOperationalizeReason?: string;
+}
+
+export interface RuleComplianceCheckItem {
+  id: string;
+  category:
+    | 'entry_rule'
+    | 'exit_rule'
+    | 'avoid_regulation'
+    | 'checklist'
+    | 'structure'
+    | 'forex_factory_news';
+  rule: string;
+  status: 'PASS' | 'FAIL' | 'WATCH';
+  detail: string;
+  sourceCitation?: string;
+}
+
+export interface DeepDiveAnalysisReport {
+  symbol: string;
+  timeframe: Timeframe;
+  analyzedAt: string;
+  strategyName: string;
+  currentPrice: number;
+  htfTimeframe: Timeframe;
+  htfBias: 'bullish' | 'bearish' | 'neutral';
+  setupBias: 'bullish' | 'bearish' | 'neutral';
+  executionBias: 'bullish' | 'bearish' | 'neutral';
+  alignmentStatus: string;
+  confluenceScore: number; // 0-100
+  activeZones: Array<{
+    id: string;
+    kind: string;
+    direction: 'bull' | 'bear';
+    topPrice: number;
+    bottomPrice: number;
+    touchCount: number;
+    state: string;
+    htfAligned: boolean;
+    label: string;
+  }>;
+  liquidityPools: Array<{
+    id: string;
+    kind: 'eqh' | 'eql';
+    price: number;
+    swept: boolean;
+    label: string;
+  }>;
+  recentEvents: Array<{
+    kind: string;
+    direction: 'bull' | 'bear';
+    levelPrice: number;
+    timeframe: Timeframe;
+    explanation: string;
+  }>;
+  complianceChecks: RuleComplianceCheckItem[];
+  violatedRegulations: string[];
+  operationalCalibrations: string[];
+  newsContext?: ForexFactoryTradeNewsContext;
+  proposedSetup: {
+    side: 'LONG' | 'SHORT';
+    entryPrice: number;
+    stopLoss: number;
+    takeProfit: number;
+    riskReward: number;
+    quantity: number;
+    trailingPlan: string;
+    rationale: string;
+    matchedRules: string[];
+    sourceCitations: string[];
+    comprehension?: TradeComprehensionLedger;
+  } | null;
+  waitCondition?: string;
+  recommendedDrawings: Array<Omit<ChartDrawing, 'id'>>;
+  plainTextSummary: string;
 }

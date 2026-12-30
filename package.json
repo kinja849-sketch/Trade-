@@ -9,6 +9,7 @@
   "scripts": {
     "dev": "node --use-system-ca --import tsx server.ts",
     "start": "node scripts/start-prod.mjs",
+    "restart": "node scripts/restart-server.mjs",
     "build": "vite build && npm run build:server",
     "build:client": "vite build",
     "build:server": "esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/server.mjs",

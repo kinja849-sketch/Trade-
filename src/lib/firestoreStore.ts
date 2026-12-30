@@ -3034,3 +3034,117 @@ export function subscribeUserCollections(
     for (const u of unsubs) u();
   };
 }
+
+/**
+ * Phase P3: Persist append-only AI workspace command audit entries to Supabase
+ * `workspace_command_audit` (enforced immutable via DB trigger).
+ */
+export async function saveWorkspaceCommandAuditToFirestore(
+  uid: string,
+  entry: import('../types/trading').WorkspaceCommandAuditEntry,
+): Promise<void> {
+  if (!uid || !entry?.id) return;
+  const docId = sanitizeFirestoreId(entry.id, makeDocId('waud'));
+  try {
+    await setDoc(doc(db, 'workspaceCommandAudit', docId), {
+      ownerId: uid,
+      commandId: clampString(entry.commandId, 80),
+      tool: clampString(entry.tool, 40),
+      argsJson: clampString(JSON.stringify(entry.args ?? {}), 12_000),
+      status: entry.status,
+      returnedObjectId: entry.returnedObjectId ? clampString(entry.returnedObjectId, 120) : '',
+      verified: Boolean(entry.verification?.verified),
+      discrepancy: entry.verification?.discrepancy ? clampString(entry.verification.discrepancy, 800) : '',
+      error: entry.error ? clampString(entry.error, 800) : '',
+      strategyId: entry.strategyId ? clampString(entry.strategyId, 120) : '',
+      strategyVersion: typeof entry.strategyVersion === 'number' ? entry.strategyVersion : 0,
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    if (!isFirestoreOfflineError(error)) {
+      console.warn('[WorkspaceAudit] Failed to persist audit entry:', error);
+    }
+  }
+}
+
+/**
+ * Phase P4: Sync server-side autonomous paper trading session & idempotent orders
+ * into RLS-protected Supabase tables (`paper_trading_tasks` and `paper_orders`).
+ */
+export async function syncPaperTradingSessionToFirestore(
+  uid: string,
+  session: import('../types/trading').PaperTradingSessionTask,
+): Promise<void> {
+  if (!uid || !session?.id) return;
+  const docId = sanitizeFirestoreId(session.id, makeDocId('pts'));
+  try {
+    await setDoc(doc(db, 'paperTradingTasks', docId), {
+      ownerId: uid,
+      traderId: session.traderId || '',
+      strategyId: clampString(session.strategyId, 120),
+      strategyName: clampString(session.strategyName, 160),
+      strategyVersion: session.strategyVersion,
+      specFingerprint: clampString(session.specFingerprint, 128),
+      symbol: clampString(session.symbol, 40),
+      timeframe: session.timeframe,
+      status: session.status,
+      statusReason: clampString(session.statusReason, 600),
+      currentEquity: session.currentEquity,
+      peakEquity: session.peakEquity,
+      dailyRealizedPnl: session.dailyRealizedPnl,
+      tradesToday: session.tradesToday,
+      closedTradesCount: session.closedTradesCount,
+      winCount: session.winCount,
+      openPositionIds: session.openPositionIds.slice(0, 20),
+      activeDirectionalBias: session.activeDirectionalBias,
+      riskConfigJson: clampString(JSON.stringify(session.riskConfig), 4000),
+      updatedAt: serverTimestamp(),
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    if (!isFirestoreOfflineError(error)) {
+      console.warn('[PaperTrading] Failed to sync session:', error);
+    }
+  }
+}
+
+export async function syncPaperOrderToFirestore(
+  uid: string,
+  order: import('../types/trading').PaperOrderRecord,
+): Promise<void> {
+  if (!uid || !order?.id) return;
+  const docId = sanitizeFirestoreId(order.id, makeDocId('pord'));
+  try {
+    await setDoc(doc(db, 'paperOrders', docId), {
+      ownerId: uid,
+      sessionId: clampString(order.sessionId, 120),
+      idempotencyKey: clampString(order.idempotencyKey, 120),
+      symbol: clampString(order.symbol, 40),
+      timeframe: order.timeframe,
+      strategyId: clampString(order.strategyId, 120),
+      strategyVersion: order.strategyVersion,
+      specFingerprint: clampString(order.specFingerprint, 128),
+      side: order.side,
+      orderType: order.orderType,
+      state: order.state,
+      signalBarTime: order.signalBarTime,
+      entryPrice: order.entryPrice,
+      fillPrice: order.fillPrice ?? order.entryPrice,
+      exitPrice: order.exitPrice ?? 0,
+      stopLoss: order.stopLoss,
+      takeProfit: order.takeProfit,
+      quantity: order.quantity,
+      realizedPnl: order.realizedPnl,
+      unrealizedPnl: order.unrealizedPnl,
+      commissionPaid: order.commissionPaid,
+      reason: clampString(order.reason, 600),
+      exitReason: order.exitReason || '',
+      updatedAt: serverTimestamp(),
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    if (!isFirestoreOfflineError(error)) {
+      console.warn('[PaperTrading] Failed to sync order:', error);
+    }
+  }
+}

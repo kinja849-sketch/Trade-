@@ -52,6 +52,7 @@ import { DrawingSvgLayer, type EditHandleMode } from './DrawingSvgLayer';
 import { DrawingContextMenu, DrawingFloatingToolbar } from './DrawingFloatingToolbar';
 import { DrawingSettingsModal } from './DrawingSettingsModal';
 import { PositionOverlayLayer } from './PositionOverlayLayer';
+import { ForexFactoryChartNewsLayer } from './ForexFactoryChartNewsLayer';
 import {
   buildActivePositionItem,
   inferOrderTypeFromPrice,
@@ -98,6 +99,7 @@ import {
   type ChartStyle,
   type ComputedCustomStudy,
   type DrawingToolType,
+  type ForexFactoryEvent,
   type IndicatorOverlayData,
   type MagnetMode,
   type MarketDataProvenance,
@@ -368,6 +370,37 @@ function calcClientSupertrend(
 
 export type ComputedCustomStudyClient = ComputedCustomStudy;
 
+export interface TradingViewChartImperativeApi {
+  captureCompositeScreenshot: () => Promise<{
+    dataUrl: string;
+    base64: string;
+    mimeType: 'image/png';
+    width: number;
+    height: number;
+  } | null>;
+  getVisibleTimeRange: () => { fromTime: number; toTime: number } | null;
+  getRenderedStructureSnapshot: () => {
+    events: Array<{
+      id: string;
+      kind: string;
+      direction: string;
+      levelPrice: number;
+      swingTime: number;
+      breakBarTime: number;
+      timeframe: string;
+    }>;
+    zones: Array<{
+      id: string;
+      kind: string;
+      topPrice: number;
+      bottomPrice: number;
+      formedTime: number;
+      state: string;
+      isActive: boolean;
+    }>;
+  };
+}
+
 interface TradingViewChartProps {
   symbol: string;
   symbolDescription?: string;
@@ -411,6 +444,9 @@ interface TradingViewChartProps {
   replaySelecting?: boolean;
   replayActive?: boolean;
   onSelectReplayStartTime?: (barTime: number) => void;
+  forexFactoryEvents?: ForexFactoryEvent[];
+  showEconomicNews?: boolean;
+  onToggleEconomicNews?: () => void;
   timezone: string;
   activeSessions: TradingSessionId[];
   appearance: ChartAppearanceConfig;
@@ -458,6 +494,7 @@ interface TradingViewChartProps {
   onSelectedDrawingChange?: (id: string | null) => void;
   openSettingsDrawingId?: string | null;
   onClearOpenSettingsDrawingId?: () => void;
+  onRegisterChartApi?: (api: TradingViewChartImperativeApi | null) => void;
   compact?: boolean;
 }
 
@@ -627,6 +664,9 @@ export function TradingViewChart({
   replaySelecting = false,
   replayActive = false,
   onSelectReplayStartTime,
+  forexFactoryEvents = [],
+  showEconomicNews = true,
+  onToggleEconomicNews,
   timezone,
   activeSessions,
   appearance,
@@ -682,6 +722,7 @@ export function TradingViewChart({
   onSelectedDrawingChange,
   openSettingsDrawingId,
   onClearOpenSettingsDrawingId,
+  onRegisterChartApi,
   compact = false,
 }: TradingViewChartProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -689,7 +730,10 @@ export function TradingViewChart({
   const chartRef = useRef<IChartApi | null>(null);
   const mainSeriesRef = useRef<ISeriesApi<SeriesType> | null>(null);
   const volumeSeriesRef = useRef<ISeriesApi<SeriesType> | null>(null);
+  const hasRealVolumeRef = useRef<boolean>(false);
   const overlaySeriesRef = useRef<Array<ISeriesApi<SeriesType>>>([]);
+  const overlaySeriesMapRef = useRef<Map<string, ISeriesApi<SeriesType>>>(new Map());
+  const overlayStructureKeyRef = useRef<string>('');
   const priceLinesRef = useRef<IPriceLine[]>([]);
   const markersPluginRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
   const barsRef = useRef<OHLCVBar[]>(bars);
@@ -1077,14 +1121,22 @@ export function TradingViewChart({
   }, [activeStrategy]);
 
   // Unified Hierarchical Multi-Timeframe Market Structure & Zone Lifecycle Engine (single source of truth)
+  // During live Bar Replay, bound the rolling window strictly causally (<= lastBar.time, max 360 LTF + 200 HTF bars)
+  // so every replay candle step renders at 60 FPS with zero lag and zero future HTF marker leakage!
   const hierarchicalAnalysis = useMemo(() => {
     if (!isPriceActionMode || bars.length < 24) return null;
-    return analyzeHierarchicalMarketStructure(bars, {
+    const latestTs = bars[bars.length - 1]?.time ?? Infinity;
+    const scopedBars = replayActive && bars.length > 360 ? bars.slice(-360) : bars;
+    const scopedHtf =
+      replayActive && htfBars && htfBars.length > 0
+        ? htfBars.filter((b) => b.time <= latestTs).slice(-200)
+        : htfBars;
+    return analyzeHierarchicalMarketStructure(scopedBars, {
       executionTimeframe: timeframe,
-      htfBars,
+      htfBars: scopedHtf,
       strategy: activeStrategy,
     });
-  }, [isPriceActionMode, bars, htfBars, timeframe, activeStrategy]);
+  }, [isPriceActionMode, bars, htfBars, timeframe, activeStrategy, replayActive]);
 
   const priceActionAnalysis = useMemo(() => {
     if (!hierarchicalAnalysis) {
@@ -1184,6 +1236,105 @@ export function TradingViewChart({
       structureLines: keptEvents.filter((e) => e.kind !== 'SWEEP' && e.kind !== 'UNCONFIRMED_BREAK'),
     };
   }, [hierarchicalAnalysis, activeStrategy, timeframe, mtfLayers]);
+
+  // Phase P3: Expose imperative screenshot capture & rendered analytical state snapshot for Visual Observation Brain
+  const hierarchicalAnalysisRef = useRef(hierarchicalAnalysis);
+  hierarchicalAnalysisRef.current = hierarchicalAnalysis;
+  useEffect(() => {
+    if (!onRegisterChartApi) return;
+    const api: TradingViewChartImperativeApi = {
+      async captureCompositeScreenshot() {
+        const chart = chartRef.current;
+        if (!chart) return null;
+        try {
+          const baseCanvas = chart.takeScreenshot(true, true);
+          const width = baseCanvas.width || 1;
+          const height = baseCanvas.height || 1;
+          const outCanvas = document.createElement('canvas');
+          outCanvas.width = width;
+          outCanvas.height = height;
+          const ctx = outCanvas.getContext('2d');
+          if (!ctx) return null;
+          ctx.drawImage(baseCanvas, 0, 0);
+
+          // Composite SVG drawings & zone overlays rendered above the chart canvas
+          const wrapper = canvasWrapperRef.current;
+          if (wrapper) {
+            const svgs = Array.from(wrapper.querySelectorAll('svg'));
+            const serializer = new XMLSerializer();
+            for (const svg of svgs) {
+              const rect = svg.getBoundingClientRect();
+              if (rect.width <= 0 || rect.height <= 0) continue;
+              try {
+                const xml = serializer.serializeToString(svg);
+                const svgUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(xml)}`;
+                await new Promise<void>((resolve) => {
+                  const img = new Image();
+                  img.onload = () => {
+                    try {
+                      ctx.drawImage(img, 0, 0, width, height);
+                    } catch {
+                      // ignore cross-origin/tainted SVG draw
+                    }
+                    resolve();
+                  };
+                  img.onerror = () => resolve();
+                  img.src = svgUrl;
+                });
+              } catch {
+                // skip unserializable overlay
+              }
+            }
+          }
+          const dataUrl = outCanvas.toDataURL('image/png');
+          const base64 = dataUrl.replace(/^data:image\/png;base64,/, '');
+          return { dataUrl, base64, mimeType: 'image/png', width, height };
+        } catch {
+          return null;
+        }
+      },
+      getVisibleTimeRange() {
+        const chart = chartRef.current;
+        if (!chart) return null;
+        try {
+          const vr = chart.timeScale().getVisibleRange();
+          if (!vr) return null;
+          const fromTime = typeof vr.from === 'number' ? vr.from : Number(vr.from);
+          const toTime = typeof vr.to === 'number' ? vr.to : Number(vr.to);
+          if (!Number.isFinite(fromTime) || !Number.isFinite(toTime)) return null;
+          return { fromTime, toTime };
+        } catch {
+          return null;
+        }
+      },
+      getRenderedStructureSnapshot() {
+        const ha = hierarchicalAnalysisRef.current;
+        if (!ha) return { events: [], zones: [] };
+        return {
+          events: ha.allEvents.map((ev) => ({
+            id: ev.id,
+            kind: ev.kind,
+            direction: ev.direction,
+            levelPrice: ev.levelPrice,
+            swingTime: ev.swingTime,
+            breakBarTime: ev.breakBarTime,
+            timeframe: ev.timeframe,
+          })),
+          zones: ha.zones.map((z) => ({
+            id: z.id,
+            kind: z.kind,
+            topPrice: z.topPrice,
+            bottomPrice: z.bottomPrice,
+            formedTime: z.formedTime,
+            state: z.state,
+            isActive: z.isActive,
+          })),
+        };
+      },
+    };
+    onRegisterChartApi(api);
+    return () => onRegisterChartApi(null);
+  }, [onRegisterChartApi]);
 
   // Strategy-Driven Trading Tools Analysis (Fibonacci Retracement & Trendlines/Channels from activeStrategy)
   const strategyToolsAnalysis = useMemo(() => {
@@ -1746,9 +1897,12 @@ export function TradingViewChart({
         axisPrimitiveRef.current = null;
       }
       overlaySeriesRef.current = [];
+      overlaySeriesMapRef.current.clear();
+      overlayStructureKeyRef.current = '';
       priceLinesRef.current = [];
       markersPluginRef.current = null;
       volumeSeriesRef.current = null;
+      hasRealVolumeRef.current = false;
       mainSeriesRef.current = null;
       chart.remove();
       chartRef.current = null;
@@ -1826,6 +1980,7 @@ export function TradingViewChart({
     if (bars.length === 0) {
       mainSeries.setData([]);
       volumeSeriesRef.current?.setData([]);
+      hasRealVolumeRef.current = false;
       prevBarCountRef.current = 0;
       prevLastTimeRef.current = 0;
       prevBarsRef.current = [];
@@ -1874,8 +2029,12 @@ export function TradingViewChart({
     wasReplayActiveRef.current = replayActive;
 
     if (prevCount > 0 && bars.length === prevCount && last.time === prevLastTime) {
+      const rawLast = bars[bars.length - 1];
       mainSeries.update(toPoint(last));
-      volumeSeriesRef.current?.update(toVol(bars[bars.length - 1]));
+      if (rawLast.volume > 0) hasRealVolumeRef.current = true;
+      if (hasRealVolumeRef.current) {
+        volumeSeriesRef.current?.update(toVol(rawLast));
+      }
       if (replayJustStarted) {
         setLogicalRangeSafe(Math.max(0, bars.length - 68), bars.length + 14, false);
       } else if (replayJustEnded) {
@@ -1886,8 +2045,12 @@ export function TradingViewChart({
       bars.length === prevCount + 1 &&
       bars[bars.length - 2]?.time === prevLastTime
     ) {
+      const rawLast = bars[bars.length - 1];
       mainSeries.update(toPoint(last));
-      volumeSeriesRef.current?.update(toVol(last));
+      if (rawLast.volume > 0) hasRealVolumeRef.current = true;
+      if (hasRealVolumeRef.current) {
+        volumeSeriesRef.current?.update(toVol(rawLast));
+      }
       if (replayActive) {
         try {
           const vr = chart.timeScale().getVisibleLogicalRange();
@@ -1954,6 +2117,7 @@ export function TradingViewChart({
 
       programmaticRangeRef.current = true;
       const hasRealVolume = bars.some((b) => b.volume > 0);
+      hasRealVolumeRef.current = hasRealVolume;
       try {
         mainSeries.setData(seriesBars.map(toPoint));
         volumeSeriesRef.current?.setData(hasRealVolume ? bars.map(toVol) : []);
@@ -2044,7 +2208,8 @@ export function TradingViewChart({
     prevLastTimeRef.current = last.time;
     prevBarsRef.current = bars;
     setRenderTick((t) => t + 1);
-  }, [bars, chartStyle, chartMode, replayActive, chartInstanceVersion]);
+    scheduleOverlaySync();
+  }, [bars, chartStyle, chartMode, replayActive, chartInstanceVersion, scheduleOverlaySync]);
 
   // Reactively toggle Percentage / Logarithmic / Linear / Inverted price scale without recreating the chart
   useEffect(() => {
@@ -2082,6 +2247,99 @@ export function TradingViewChart({
     const chart = chartRef.current;
     if (chartMode !== 'strategy' || !chart) return;
 
+    const execInds = activeStrategy?.compilerSpec?.executable_logic?.indicators;
+    const plottableStudies = liveCustomStudies.filter(
+      (study) => !(study.overlay && study.boxes && study.boxes.length > 0) && Boolean(study.plots?.length),
+    );
+
+    // Fast no-op when there are no strategy overlays or custom indicators mounted
+    if (!activeStrategy && plottableStudies.length === 0 && overlaySeriesRef.current.length === 0) {
+      return;
+    }
+
+    // Build deterministic structure signature so live price ticks update series IN-PLACE
+    // without tearing down & recreating oscillator sub-panes every second.
+    const stratSig = activeStrategy?.compilerSpec?.executable_logic
+      ? `exec:${activeStrategy.id}:${(execInds || []).map((ind, idx) => `${idx}:${ind.type}:${ind.period}:${ind.color_hex || ''}`).join(',')}`
+      : overlays && activeStrategy
+        ? `ov:${activeStrategy.id}:${strategyUsesEma ? 'ema' : 'noema'}:${overlays.bbUpper && overlays.bbLower ? 'bb' : 'nobb'}`
+        : 'nostrat';
+    const studiesSig = plottableStudies
+      .map(
+        (s) =>
+          `${s.id}:${s.overlay ? 'ov' : 'sub'}:${s.plots.map((p) => `${p.id}:${p.kind}:${p.color}:${p.lineWidth ?? ''}:${p.lineStyle ?? ''}`).join(',')}`,
+      )
+      .join('|');
+    const nextStructureKey = `${chartInstanceVersion}|${symbol}|${timeframe}|${darkMode}|${stratSig}|${studiesSig}`;
+
+    const formatPlotData = (data: Array<{ time: number; value: number; color?: string }>) =>
+      data.map((p) =>
+        p.color
+          ? { time: p.time as UTCTimestamp, value: p.value, color: p.color }
+          : { time: p.time as UTCTimestamp, value: p.value },
+      );
+
+    // Fast in-place data update when structure hasn't changed (e.g. live tick updates)
+    if (
+      nextStructureKey === overlayStructureKeyRef.current &&
+      overlaySeriesMapRef.current.size > 0
+    ) {
+      const seriesMap = overlaySeriesMapRef.current;
+      let allMatched = true;
+      const updateKeyed = (
+        key: string,
+        data: Array<{ time: number; value: number; color?: string }>,
+      ) => {
+        const s = seriesMap.get(key);
+        if (!s) {
+          if (data.length > 0) allMatched = false;
+          return;
+        }
+        try {
+          s.setData(formatPlotData(data));
+        } catch {
+          allMatched = false;
+        }
+      };
+
+      if (activeStrategy?.compilerSpec?.executable_logic) {
+        (execInds || []).forEach((ind, idx) => {
+          if (ind.type === 'ema') updateKeyed(`exec:${idx}:ema`, calcClientEma(bars, ind.period));
+          else if (ind.type === 'sma') updateKeyed(`exec:${idx}:sma`, calcClientSma(bars, ind.period));
+          else if (ind.type === 'vwap') updateKeyed(`exec:${idx}:vwap`, calcClientVwap(bars));
+          else if (ind.type === 'bb') {
+            const bb = calcClientBb(bars, ind.period, 2);
+            updateKeyed(`exec:${idx}:bb:mid`, bb.mid);
+            updateKeyed(`exec:${idx}:bb:up`, bb.upper);
+            updateKeyed(`exec:${idx}:bb:lo`, bb.lower);
+          } else if (ind.type === 'supertrend') {
+            const st = calcClientSupertrend(bars, ind.period || 10, 3);
+            updateKeyed(`exec:${idx}:st:bull`, st.bull);
+            updateKeyed(`exec:${idx}:st:bear`, st.bear);
+          }
+        });
+      } else if (overlays && activeStrategy) {
+        if (strategyUsesEma && overlays.fastEma.length > 0) updateKeyed('ov:fastEma', overlays.fastEma);
+        if (strategyUsesEma && overlays.slowEma.length > 0) updateKeyed('ov:slowEma', overlays.slowEma);
+        if (overlays.bbUpper && overlays.bbLower) {
+          updateKeyed('ov:bbUpper', overlays.bbUpper);
+          updateKeyed('ov:bbLower', overlays.bbLower);
+        }
+      }
+
+      for (const study of plottableStudies) {
+        study.plots.forEach((plot, plotIdx) => {
+          if (!plot.data || plot.data.length === 0) return;
+          updateKeyed(`study:${study.id}:${plot.id}:${plotIdx}`, plot.data);
+        });
+      }
+
+      if (allMatched) {
+        scheduleOverlaySync();
+        return;
+      }
+    }
+
     for (const s of overlaySeriesRef.current) {
       try {
         chart.removeSeries(s);
@@ -2090,6 +2348,7 @@ export function TradingViewChart({
       }
     }
     overlaySeriesRef.current = [];
+    overlaySeriesMapRef.current.clear();
 
     // Cleanly remove any previously created oscillator sub-panes (keep pane 0 intact)
     try {
@@ -2101,6 +2360,7 @@ export function TradingViewChart({
     }
 
     const addLine = (
+      key: string,
       data: Array<{ time: number; value: number; color?: string }>,
       color: string,
       lineWidth: 1 | 2 | 3,
@@ -2130,21 +2390,15 @@ export function TradingViewChart({
         },
         paneIndex,
       );
-      line.setData(
-        data.map((p) =>
-          p.color
-            ? { time: p.time as UTCTimestamp, value: p.value, color: p.color }
-            : { time: p.time as UTCTimestamp, value: p.value },
-        ),
-      );
+      line.setData(formatPlotData(data));
       overlaySeriesRef.current.push(line);
+      overlaySeriesMapRef.current.set(key, line);
       return line;
     };
 
-    const execInds = activeStrategy?.compilerSpec?.executable_logic?.indicators;
     if (activeStrategy?.compilerSpec?.executable_logic) {
       // Strictly mirror ONLY indicators explicitly extracted from the document/video
-      for (const ind of execInds || []) {
+      (execInds || []).forEach((ind, idx) => {
         const col =
           ind.color_hex && /^#[0-9a-f]{3,8}$/i.test(ind.color_hex.trim())
             ? ind.color_hex.trim()
@@ -2156,41 +2410,38 @@ export function TradingViewChart({
                   ? '#089981'
                   : '#2962FF';
         if (ind.type === 'ema') {
-          addLine(calcClientEma(bars, ind.period), col, 2);
+          addLine(`exec:${idx}:ema`, calcClientEma(bars, ind.period), col, 2);
         } else if (ind.type === 'sma') {
-          addLine(calcClientSma(bars, ind.period), col, 2);
+          addLine(`exec:${idx}:sma`, calcClientSma(bars, ind.period), col, 2);
         } else if (ind.type === 'vwap') {
-          addLine(calcClientVwap(bars), col, 2);
+          addLine(`exec:${idx}:vwap`, calcClientVwap(bars), col, 2);
         } else if (ind.type === 'bb') {
           const bb = calcClientBb(bars, ind.period, 2);
-          addLine(bb.mid, '#787B86', 1, 2);
-          addLine(bb.upper, col, 1, 2);
-          addLine(bb.lower, col, 1, 2);
+          addLine(`exec:${idx}:bb:mid`, bb.mid, '#787B86', 1, 2);
+          addLine(`exec:${idx}:bb:up`, bb.upper, col, 1, 2);
+          addLine(`exec:${idx}:bb:lo`, bb.lower, col, 1, 2);
         } else if (ind.type === 'supertrend') {
           const st = calcClientSupertrend(bars, ind.period || 10, 3);
-          addLine(st.bull, '#089981', 2);
-          addLine(st.bear, '#F23645', 2);
+          addLine(`exec:${idx}:st:bull`, st.bull, '#089981', 2);
+          addLine(`exec:${idx}:st:bear`, st.bear, '#F23645', 2);
         }
-      }
+      });
     } else if (overlays && activeStrategy) {
       if (strategyUsesEma && overlays.fastEma.length > 0) {
-        addLine(overlays.fastEma, '#2962FF', 2);
+        addLine('ov:fastEma', overlays.fastEma, '#2962FF', 2);
       }
       if (strategyUsesEma && overlays.slowEma.length > 0) {
-        addLine(overlays.slowEma, '#F59E0B', 2);
+        addLine('ov:slowEma', overlays.slowEma, '#F59E0B', 2);
       }
       if (overlays.bbUpper && overlays.bbLower) {
-        addLine(overlays.bbUpper, 'rgba(120, 123, 134, 0.55)', 1, 2);
-        addLine(overlays.bbLower, 'rgba(120, 123, 134, 0.55)', 1, 2);
+        addLine('ov:bbUpper', overlays.bbUpper, 'rgba(120, 123, 134, 0.55)', 1, 2);
+        addLine('ov:bbLower', overlays.bbLower, 'rgba(120, 123, 134, 0.55)', 1, 2);
       }
     }
 
     // Render all user-added free TradingView indicators (Price Overlays on Pane 0 + Oscillators in dedicated Sub-Panes)
     let subPaneCount = 0;
-    for (const study of liveCustomStudies) {
-      // Session/range box studies (Asian Session Range, Market Sessions, ICT Killzones, ORB) render crisp isolated boxes & rays in Pane 0 SVG
-      if (study.overlay && study.boxes && study.boxes.length > 0) continue;
-      if (!study.plots || study.plots.length === 0) continue;
+    for (const study of plottableStudies) {
       let targetPaneIndex = 0;
       if (!study.overlay) {
         try {
@@ -2208,6 +2459,7 @@ export function TradingViewChart({
       study.plots.forEach((plot, plotIdx) => {
         if (!plot.data || plot.data.length === 0) return;
         const isLastValVisible = !study.overlay && plotIdx === 0;
+        const plotKey = `study:${study.id}:${plot.id}:${plotIdx}`;
         let created: ISeriesApi<SeriesType> | null = null;
 
         if (plot.kind === 'histogram') {
@@ -2220,17 +2472,12 @@ export function TradingViewChart({
             },
             targetPaneIndex,
           );
-          hist.setData(
-            plot.data.map((p) =>
-              p.color
-                ? { time: p.time as UTCTimestamp, value: p.value, color: p.color }
-                : { time: p.time as UTCTimestamp, value: p.value },
-            ),
-          );
+          hist.setData(formatPlotData(plot.data));
           overlaySeriesRef.current.push(hist);
+          overlaySeriesMapRef.current.set(plotKey, hist);
           created = hist;
         } else if (plot.kind === 'dots') {
-          created = addLine(plot.data, plot.color, 1, 0, targetPaneIndex, {
+          created = addLine(plotKey, plot.data, plot.color, 1, 0, targetPaneIndex, {
             lastValueVisible: false,
             lineVisible: false,
             pointMarkersVisible: true,
@@ -2238,6 +2485,7 @@ export function TradingViewChart({
           });
         } else if (plot.kind === 'step') {
           created = addLine(
+            plotKey,
             plot.data,
             plot.color,
             plot.lineWidth ?? 1,
@@ -2250,6 +2498,7 @@ export function TradingViewChart({
           );
         } else {
           created = addLine(
+            plotKey,
             plot.data,
             plot.color,
             plot.lineWidth ?? 2,
@@ -2283,6 +2532,8 @@ export function TradingViewChart({
         }
       }
     }
+
+    overlayStructureKeyRef.current = nextStructureKey;
 
     // Keep Pane 0 spacious when oscillator sub-panes are active
     try {
@@ -2859,6 +3110,7 @@ export function TradingViewChart({
   );
 
   // Exact screen <-> chart anchor helpers (sticks accurately across bars, rightOffset whitespace, zoom, and Y-scale!)
+  // Uses integer logical indices + pixel-space interpolation because lightweight-charts v5's logicalToCoordinate expects integer indices!
   const anchorTimeToX = useCallback(
     (time: number): number | null => {
       const chart = chartRef.current;
@@ -2872,29 +3124,50 @@ export function TradingViewChart({
       const lastIdx = bars.length - 1;
       const lastTime = bars[lastIdx].time;
 
-      let logicalIdx: number;
+      const idxToPx = (idx: number): number | null => {
+        const clamped = Math.max(0, Math.min(lastIdx, Math.round(idx)));
+        const byTime = ts.timeToCoordinate(bars[clamped].time as UTCTimestamp);
+        if (byTime !== null) return Number(byTime);
+        const byLog = ts.logicalToCoordinate(clamped as Logical);
+        return byLog !== null ? Number(byLog) : null;
+      };
+
       if (time >= lastTime) {
-        logicalIdx = lastIdx + (time - lastTime) / Math.max(1, barStepSec);
-      } else if (time <= firstTime) {
-        logicalIdx = 0 - (firstTime - time) / Math.max(1, barStepSec);
-      } else {
-        let lo = 0;
-        let hi = lastIdx;
-        while (lo <= hi) {
-          const mid = (lo + hi) >> 1;
-          if (bars[mid].time <= time) lo = mid + 1;
-          else hi = mid - 1;
-        }
-        const leftIdx = Math.max(0, hi);
-        const rightIdx = Math.min(lastIdx, leftIdx + 1);
-        const t0 = bars[leftIdx].time;
-        const t1 = bars[rightIdx].time;
-        const frac = t1 > t0 ? (time - t0) / (t1 - t0) : 0;
-        logicalIdx = leftIdx + frac;
+        const xLast = idxToPx(lastIdx);
+        if (xLast === null) return null;
+        if (time === lastTime || lastIdx === 0) return xLast;
+        const xPrev = idxToPx(lastIdx - 1);
+        const pxPerBar = xPrev !== null && xLast > xPrev ? xLast - xPrev : 10;
+        return xLast + ((time - lastTime) / Math.max(1, barStepSec)) * pxPerBar;
       }
 
-      const coord = ts.logicalToCoordinate(logicalIdx as Logical);
-      return coord !== null ? Number(coord) : null;
+      if (time <= firstTime) {
+        const xFirst = idxToPx(0);
+        if (xFirst === null) return null;
+        if (time === firstTime || lastIdx === 0) return xFirst;
+        const xNext = idxToPx(1);
+        const pxPerBar = xNext !== null && xNext > xFirst ? xNext - xFirst : 10;
+        return xFirst - ((firstTime - time) / Math.max(1, barStepSec)) * pxPerBar;
+      }
+
+      let lo = 0;
+      let hi = lastIdx;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (bars[mid].time <= time) lo = mid + 1;
+        else hi = mid - 1;
+      }
+      const leftIdx = Math.max(0, hi);
+      const rightIdx = Math.min(lastIdx, leftIdx + 1);
+      const x0 = idxToPx(leftIdx);
+      if (x0 === null) return null;
+      if (rightIdx === leftIdx) return x0;
+      const x1 = idxToPx(rightIdx);
+      if (x1 === null) return x0;
+      const t0 = bars[leftIdx].time;
+      const t1 = bars[rightIdx].time;
+      const frac = t1 > t0 ? Math.max(0, Math.min(1, (time - t0) / (t1 - t0))) : 0;
+      return x0 + (x1 - x0) * frac;
     },
     [bars, barStepSec],
   );
@@ -4114,6 +4387,51 @@ export function TradingViewChart({
       })
       .filter((v): v is NonNullable<typeof v> => v !== null);
   }, [chartMode, renderTick, mtfLayers.executedTrades, backtestTrades, anchorTimeToX]);
+
+  // Automatic TradingView Long/Short Position Tool boxes bound 1:1 to live ReplayTrades
+  // (skips trades that already have an interactive Long/Short Position drawing rendered in DrawingSvgLayer to prevent overlapping labels!)
+  const projectedReplayPositions = useMemo(() => {
+    void renderTick;
+    if (!replayActive || !mainSeriesRef.current || replayTrades.length === 0) {
+      return [];
+    }
+    const drawnIds = new Set(
+      drawings
+        .filter((d) => d.symbol === symbol && (d.tool === 'long_pos' || d.tool === 'short_pos'))
+        .map((d) => d.id),
+    );
+    const ms = mainSeriesRef.current;
+    const totalWidth = containerRef.current?.clientWidth ?? 800;
+    const rightScaleWidth = Math.max(84, chartRef.current?.priceScale('right').width() || 84);
+    const plotRight = Math.max(80, totalWidth - rightScaleWidth);
+    const lastVisibleTime = bars.length > 0 ? bars[bars.length - 1].time : null;
+
+    return replayTrades
+      .map((rt) => {
+        if (rt.linkedDrawingId && drawnIds.has(rt.linkedDrawingId)) return null;
+        if (!rt.stopLoss || !rt.takeProfit) return null;
+        const x1 = anchorTimeToX(rt.entryTime);
+        const endTime = rt.status === 'CLOSED' && rt.exitTime ? rt.exitTime : lastVisibleTime;
+        const x2Raw = endTime ? anchorTimeToX(endTime) : null;
+        const yEntry = ms.priceToCoordinate(rt.entryPrice);
+        const ySl = ms.priceToCoordinate(rt.stopLoss);
+        const yTp = ms.priceToCoordinate(rt.takeProfit);
+        if (x1 == null || yEntry == null || ySl == null || yTp == null) return null;
+        const x2 = x2Raw == null ? Math.min(plotRight - 8, x1 + 48) : Math.max(x1 + 26, x2Raw);
+        if (x2 < -100 || x1 > plotRight + 100) return null;
+        return {
+          trade: rt,
+          x: x1,
+          width: Math.max(26, x2 - x1),
+          yEntry,
+          tpTop: Math.min(yEntry, yTp),
+          tpHeight: Math.max(3, Math.abs(yTp - yEntry)),
+          slTop: Math.min(yEntry, ySl),
+          slHeight: Math.max(3, Math.abs(ySl - yEntry)),
+        };
+      })
+      .filter((v): v is NonNullable<typeof v> => v !== null);
+  }, [replayActive, renderTick, replayTrades, bars, anchorTimeToX, drawings, symbol]);
 
   // Precompute session bar groups ONCE per bars/symbol/timeframe change (never per pan/zoom frame!)
   const sessionGroups = useMemo(() => {
@@ -5590,6 +5908,58 @@ export function TradingViewChart({
                     </g>
                   );
                 })}
+
+                {/* Live Bar Replay Long/Short Position Boxes (always visible while AI replays bars) */}
+                {projectedReplayPositions.map((pos) => {
+                  const rt = pos.trade;
+                  const isOpen = rt.status === 'OPEN';
+                  const badgeLabel = isOpen
+                    ? `${rt.side} OPEN`
+                    : `${rt.side} ${rt.pnl >= 0 ? '+' : ''}$${rt.pnl.toFixed(2)}`;
+                  return (
+                    <g key={`rp-pos-${rt.id}`} style={{ pointerEvents: 'all' }}>
+                      <title>
+                        {`${rt.side} @ ${rt.entryPrice} | SL: ${rt.stopLoss} | TP: ${rt.takeProfit}${rt.rationale ? ` | ${rt.rationale}` : ''}`}
+                      </title>
+                      <rect
+                        x={pos.x}
+                        y={pos.tpTop}
+                        width={pos.width}
+                        height={pos.tpHeight}
+                        fill="rgba(8, 153, 129, 0.20)"
+                        stroke="#089981"
+                        strokeWidth={isOpen ? 1.6 : 1.0}
+                      />
+                      <rect
+                        x={pos.x}
+                        y={pos.slTop}
+                        width={pos.width}
+                        height={pos.slHeight}
+                        fill="rgba(242, 54, 69, 0.20)"
+                        stroke="#F23645"
+                        strokeWidth={isOpen ? 1.6 : 1.0}
+                      />
+                      <line
+                        x1={pos.x}
+                        y1={pos.yEntry}
+                        x2={pos.x + pos.width}
+                        y2={pos.yEntry}
+                        stroke={rt.side === 'LONG' ? '#2962FF' : '#F23645'}
+                        strokeWidth={1.6}
+                      />
+                      <text
+                        x={pos.x + 4}
+                        y={Math.max(14, pos.yEntry - 4)}
+                        fill={rt.side === 'LONG' ? '#089981' : '#F23645'}
+                        fontSize={10}
+                        fontWeight="700"
+                        fontFamily="monospace"
+                      >
+                        {badgeLabel}
+                      </text>
+                    </g>
+                  );
+                })}
               </g>
 
               {/* Strategy-Driven Fibonacci Retracement Levels */}
@@ -5752,6 +6122,24 @@ export function TradingViewChart({
               onModifyPositionBracket={onModifyPositionBracket}
               onModifyPendingOrder={onModifyPendingOrder}
               onCancelPendingOrder={onCancelPendingOrder}
+            />
+
+            {/* TradingView-Exact High-Impact Forex Factory Economic Calendar Markers (Filtered per Asset) */}
+            <ForexFactoryChartNewsLayer
+              symbol={symbol}
+              events={forexFactoryEvents}
+              visible={showEconomicNews}
+              onToggleVisible={onToggleEconomicNews}
+              plotRight={sessionOverlays.plotRight}
+              plotBottom={sessionOverlays.plotBottom}
+              barStepSec={barStepSec}
+              latestBarTime={latestBar?.time ?? null}
+              replayActive={replayActive}
+              timezone={timezone}
+              darkMode={darkMode}
+              compact={compact}
+              timeToX={anchorTimeToX}
+              renderTick={renderTick}
             />
 
             {/* Inline Text Annotation Composer */}
@@ -6126,6 +6514,8 @@ export function TradingViewChart({
                     ['6M', 180],
                     ['YTD', Math.max(1, Math.floor((Date.now() - Date.UTC(new Date().getUTCFullYear(), 0, 1)) / 86400000))],
                     ['1Y', 365],
+                    ['2Y', 730],
+                    ['3Y', 1095],
                     ['5Y', 1825],
                     ['All', 'all'],
                   ] as const

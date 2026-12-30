@@ -61,7 +61,7 @@ interface BottomTradingDockProps {
     strategyId: string,
     patch: { pineScript: string; visualSpec?: StrategyVisualSpec; engineType?: TradingStrategy['engineType'] },
   ) => void;
-  onOpenFullBacktester: () => void;
+  onOpenFullBacktester: (preset?: '2M' | '6M' | '1Y' | '2Y' | '3Y' | '5Y' | 'ALL') => void;
   onCloseTrade: (trade: TradeRecord, exitPrice: number) => Promise<void>;
   onCancelPendingOrder?: (orderId: string) => void;
   externalPineDraft?: { code: string; title: string; nonce: number } | null;
@@ -512,13 +512,25 @@ export function BottomTradingDock({
                         · {latestBacktest.symbol} ({latestBacktest.timeframe.toUpperCase()})
                       </span>
                     </div>
-                    <button
-                      type="button"
-                      onClick={onOpenFullBacktester}
-                      className="px-3 py-1 text-xs rounded bg-[#2962FF] text-white"
-                    >
-                      Open Full Backtester
-                    </button>
+                    <div className="flex items-center gap-1.5">
+                      {(['1Y', '2Y', '3Y'] as const).map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => onOpenFullBacktester(preset)}
+                          className="px-2 py-1 text-[11px] font-mono rounded border border-slate-300 dark:border-[#363A45] bg-white dark:bg-[#1E222D] text-slate-700 dark:text-[#D1D4DC] hover:border-[#2962FF] hover:text-[#2962FF] transition-colors cursor-pointer"
+                        >
+                          {preset}
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        onClick={() => onOpenFullBacktester()}
+                        className="px-3 py-1 text-xs rounded bg-[#2962FF] hover:bg-[#1E53E5] text-white cursor-pointer"
+                      >
+                        Open Full Backtester
+                      </button>
+                    </div>
                   </div>
 
                   <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 sm:gap-3 font-mono tabular-nums text-xs">
@@ -565,14 +577,26 @@ export function BottomTradingDock({
               ) : (
                 <div className="h-full flex flex-col items-center justify-center gap-2 text-xs text-slate-500 dark:text-[#787B86]">
                   <Activity className="w-5 h-5 text-[#2962FF]" />
-                  <span>No backtest run yet in this session.</span>
-                  <button
-                    type="button"
-                    onClick={onOpenFullBacktester}
-                    className="px-3 py-1.5 rounded bg-[#2962FF] text-white"
-                  >
-                    Run 2-Month Strategy Test
-                  </button>
+                  <span>No backtest run yet in this session. Select a multi-year period:</span>
+                  <div className="flex flex-wrap items-center justify-center gap-1.5">
+                    {(['1Y', '2Y', '3Y'] as const).map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => onOpenFullBacktester(preset)}
+                        className="px-3 py-1.5 rounded bg-[#2962FF] hover:bg-[#1E53E5] text-white font-medium cursor-pointer"
+                      >
+                        Run {preset} Backtest
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      onClick={() => onOpenFullBacktester('ALL')}
+                      className="px-3 py-1.5 rounded border border-slate-300 dark:border-[#363A45] text-slate-700 dark:text-[#D1D4DC] hover:border-[#2962FF] hover:text-[#2962FF] cursor-pointer"
+                    >
+                      Custom / All
+                    </button>
+                  </div>
                 </div>
               )}
             </div>

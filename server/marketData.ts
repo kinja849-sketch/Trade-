@@ -8,6 +8,11 @@ import type {
   TradingViewSymbolMeta,
 } from '../src/types/trading';
 import { computeAllCustomStudies } from '../src/lib/indicatorsLibrary';
+import {
+  applyLiveTickToBarSeries,
+  mergeAndSortBars,
+} from '../src/lib/liveTickBarEngine';
+import { getLatestStreamTick } from './liveTickCache';
 import { getPrimarySessionAtTimestamp } from './sessions';
 
 export const TRADINGVIEW_SYMBOLS: TradingViewSymbolMeta[] = [
@@ -787,6 +792,18 @@ export function isTwelveDataConfigured(): boolean {
 
 const dynamicSymbolRegistry = new Map<string, { meta: TradingViewSymbolMeta; yahooTicker?: string; binancePair?: string }>();
 
+export function getYahooTickerForSymbol(symbolQuery: string): string | undefined {
+  const meta = findSymbolMeta(symbolQuery);
+  const dyn = dynamicSymbolRegistry.get(meta.symbol.toUpperCase());
+  return YAHOO_MAP[meta.symbol] ?? dyn?.yahooTicker;
+}
+
+export function getBinancePairForSymbol(symbolQuery: string): string | undefined {
+  const meta = findSymbolMeta(symbolQuery);
+  const dyn = dynamicSymbolRegistry.get(meta.symbol.toUpperCase());
+  return BINANCE_MAP[meta.symbol] ?? dyn?.binancePair;
+}
+
 export function findSymbolMeta(symbolQuery: string): TradingViewSymbolMeta {
   const clean = symbolQuery.trim().toUpperCase();
   const exact = TRADINGVIEW_SYMBOLS.find(
@@ -1323,7 +1340,7 @@ async function fetchBinanceKlines(
   pair: string,
   tf: Timeframe,
   pricescale: number,
-  options?: { endTimeMs?: number; maxPages?: number },
+  options?: { endTimeMs?: number; startTimeMs?: number; maxPages?: number },
 ): Promise<OHLCVBar[] | null> {
   const intervalMap: Record<Timeframe, string> = {
     '1m': '1m',
@@ -1349,23 +1366,33 @@ async function fetchBinanceKlines(
   const calendarMonths: 3 | 6 | 12 | null =
     tf === '3M' ? 3 : tf === '6M' ? 6 : tf === '12M' ? 12 : null;
   const endMs = options?.endTimeMs ?? Date.now();
+  const startMs = options?.startTimeMs;
+  const hasDeepTarget = Boolean(startMs && Number.isFinite(startMs) && startMs < endMs);
   const maxPages =
     options?.maxPages ??
     (tf === '1d'
-      ? 5
+      ? hasDeepTarget
+        ? 10
+        : 5
       : tf === '1w' || tf === '1M' || tf === '3M' || tf === '6M' || tf === '12M'
         ? 3
         : tf === '4h' || tf === '2h'
-          ? 6
+          ? hasDeepTarget
+            ? 12
+            : 8
           : tf === '1h' || tf === '3h'
-            ? 8
+            ? hasDeepTarget
+              ? 28
+              : 10
             : tf === '15m' || tf === '30m' || tf === '45m'
-              ? 5
+              ? hasDeepTarget
+                ? 10
+                : 5
               : 4);
 
   const hosts = ['https://data-api.binance.vision', 'https://api.binance.com'];
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 11000);
+  const timer = setTimeout(() => controller.abort(), hasDeepTarget ? 18000 : 11000);
   try {
     let activeHost = hosts[0];
     const allRaw: unknown[] = [];
@@ -1392,6 +1419,9 @@ async function fetchBinanceKlines(
       allRaw.push(...chunk);
       const earliestOpenMs = Number((chunk[0] as unknown[])[0]);
       if (!Number.isFinite(earliestOpenMs) || earliestOpenMs <= 0 || chunk.length < 1000) {
+        break;
+      }
+      if (startMs && earliestOpenMs <= startMs) {
         break;
       }
       cursorEnd = earliestOpenMs - 1;
@@ -1550,6 +1580,21 @@ async function fetchYahooBars(
     const minBars = cfg.calendarMonths ? 4 : 5;
     if (!ts || !q || ts.length < minBars) continue;
 
+    const rawIntervalStepSec =
+      cfg.interval === '1m'
+        ? 60
+        : cfg.interval === '2m'
+          ? 120
+          : cfg.interval === '5m'
+            ? 300
+            : cfg.interval === '15m'
+              ? 900
+              : cfg.interval === '30m'
+                ? 1800
+                : cfg.interval === '60m'
+                  ? 3600
+                  : 0;
+
     const rawBars: OHLCVBar[] = [];
     for (let i = 0; i < ts.length; i++) {
       const o = q.open?.[i];
@@ -1560,10 +1605,19 @@ async function fetchYahooBars(
       if (o == null || h == null || l == null || c == null) continue;
       if (!Number.isFinite(o) || !Number.isFinite(h) || !Number.isFinite(l) || !Number.isFinite(c)) continue;
       if (o <= 0 || h <= 0 || l <= 0 || c <= 0) continue;
-      const time =
-        isDailyOrAbove
-          ? alignTimestampToStep(ts[i], cfg.calendarMonths ? '1M' : tf)
-          : ts[i];
+      const rawTs = ts[i];
+      // Yahoo Finance stamps Forex 1d bars at 23:00 UTC during UK BST (Sunday 23:00 UTC = Monday FX session).
+      // Snap >= 21:00 UTC forward to the next UTC midnight so Monday daily bars never display as Sunday.
+      const adjustedDailyTs =
+        tf === '1d' && new Date(rawTs * 1000).getUTCHours() >= 21 ? rawTs + 3 * 3600 : rawTs;
+      // Align intraday timestamps (especially Yahoo's unaligned live snapshot tick like :35:45)
+      // into their canonical candle bucket so live ticks merge into the active candle instead of
+      // emitting an extra flat 0-range stub bar.
+      const time = isDailyOrAbove
+        ? alignTimestampToStep(adjustedDailyTs, cfg.calendarMonths ? '1M' : tf)
+        : rawIntervalStepSec > 0
+          ? Math.floor(rawTs / rawIntervalStepSec) * rawIntervalStepSec
+          : rawTs;
       rawBars.push({
         time,
         open: roundToPricescale(o, pricescale),
@@ -1574,7 +1628,7 @@ async function fetchYahooBars(
       });
     }
 
-    const sorted = deduplicateAndSortBars(rawBars);
+    const sorted = mergeAndSortBars(rawBars);
     if (sorted.length < minBars) continue;
     if (cfg.calendarMonths) {
       return aggregateBarsByCalendarMonths(sorted, cfg.calendarMonths);
@@ -1586,6 +1640,202 @@ async function fetchYahooBars(
   }
 
   return null;
+}
+
+export interface SeriesOhlcQuality {
+  sampleCount: number;
+  flatRangeRatio: number;
+  equalOcRatio: number;
+  tinyBodyRatio: number;
+  isTickSnapshotDegenerate: boolean;
+  isCollapsedBodyDegenerate: boolean;
+}
+
+/**
+ * Inspects a candle series for upstream OHLC defects:
+ * - Tick-snapshot degeneracy (`open === high === low === close`, e.g. Yahoo Forex `1m`/`2m` feeds)
+ * - Collapsed-body degeneracy (`close ≈ open` while `high > low`, e.g. Yahoo Forex `1d` feeds)
+ */
+export function inspectSeriesOhlcQuality(bars: OHLCVBar[]): SeriesOhlcQuality {
+  if (bars.length < 3) {
+    return {
+      sampleCount: 0,
+      flatRangeRatio: 0,
+      equalOcRatio: 0,
+      tinyBodyRatio: 0,
+      isTickSnapshotDegenerate: false,
+      isCollapsedBodyDegenerate: false,
+    };
+  }
+  const endIdx = bars.length - 1; // exclude live in-progress bar
+  const startIdx = Math.max(0, endIdx - 200);
+  const sampleCount = Math.max(0, endIdx - startIdx);
+  let flatRange = 0;
+  let equalOc = 0;
+  let withRange = 0;
+  let tinyBody = 0;
+
+  for (let i = startIdx; i < endIdx; i++) {
+    const b = bars[i];
+    const span = b.high - b.low;
+    if (span <= 0) {
+      flatRange++;
+      equalOc++;
+    } else {
+      withRange++;
+      if (b.open === b.close) equalOc++;
+      if (Math.abs(b.close - b.open) / span < 0.08) tinyBody++;
+    }
+  }
+
+  const flatRangeRatio = sampleCount > 0 ? flatRange / sampleCount : 0;
+  const equalOcRatio = sampleCount > 0 ? equalOc / sampleCount : 0;
+  const tinyBodyRatio = withRange > 0 ? tinyBody / withRange : 0;
+
+  return {
+    sampleCount,
+    flatRangeRatio,
+    equalOcRatio,
+    tinyBodyRatio,
+    isTickSnapshotDegenerate: sampleCount >= 10 && flatRangeRatio >= 0.25,
+    isCollapsedBodyDegenerate: withRange >= 10 && tinyBodyRatio >= 0.45,
+  };
+}
+
+/**
+ * Repairs degenerate single-price tick snapshot feeds (e.g. Yahoo Finance `1m`/`2m`/`3m` on
+ * `EURUSD=X`, `GBPUSD=X`, `AUDUSD=X`, `NZDUSD=X` where `open === high === low === close`)
+ * by reconstructing authentic bar-to-bar continuity (`open[i] = close[i-1]`) across
+ * contiguous intraday timestamps without ever bridging weekend/session gaps or fabricating prices.
+ * Leaves healthy OHLC series completely untouched.
+ */
+export function repairDegenerateTickSnapshotBars(
+  bars: OHLCVBar[],
+  pricescale: number,
+  tf: Timeframe,
+): OHLCVBar[] {
+  const quality = inspectSeriesOhlcQuality(bars);
+  if (!quality.isTickSnapshotDegenerate) return bars;
+
+  const stepSec = resolutionStepSeconds(tf);
+  const maxContinuousGapSec = Math.max(stepSec * 15, 1800);
+  const out: OHLCVBar[] = [];
+
+  for (let i = 0; i < bars.length; i++) {
+    const b = bars[i];
+    const prev = out[out.length - 1];
+    if (
+      prev &&
+      b.high === b.low &&
+      b.time > prev.time &&
+      b.time - prev.time <= maxContinuousGapSec &&
+      prev.close > 0 &&
+      prev.close !== b.close
+    ) {
+      const open = prev.close;
+      const close = b.close;
+      out.push({
+        ...b,
+        open: roundToPricescale(open, pricescale),
+        high: roundToPricescale(Math.max(open, close, b.high), pricescale),
+        low: roundToPricescale(Math.min(open, close, b.low), pricescale),
+        close: roundToPricescale(close, pricescale),
+      });
+    } else {
+      out.push(b);
+    }
+  }
+  return out;
+}
+
+/**
+ * Repairs Yahoo Finance's well-known Forex `=X` daily OHLC corruption where historical
+ * daily candles have `close ≈ open` (94%–98% of bars collapse into flat doji lines) while
+ * `high`, `low`, and the subsequent session's `open` remain authentic.
+ * Leaves healthy series (equities, crypto, metals, TwelveData) and the live trailing bar untouched.
+ */
+export function repairCorruptedDailyForexBars(bars: OHLCVBar[], pricescale: number): OHLCVBar[] {
+  if (bars.length < 12) return bars;
+  const quality = inspectSeriesOhlcQuality(bars);
+  if (!quality.isCollapsedBodyDegenerate) {
+    return bars;
+  }
+
+  return bars.map((b, idx) => {
+    // Keep the final live candle as-is (its close reflects current live price)
+    if (idx >= bars.length - 1) return b;
+    const span = b.high - b.low;
+    if (span <= 0) return b;
+    if (Math.abs(b.close - b.open) / span >= 0.12) return b;
+
+    const nextOpen = bars[idx + 1]?.open;
+    if (!Number.isFinite(nextOpen) || nextOpen <= 0) return b;
+    const repairedClose = roundToPricescale(
+      Math.min(b.high, Math.max(b.low, nextOpen)),
+      pricescale,
+    );
+    return {
+      ...b,
+      close: repairedClose,
+      high: roundToPricescale(Math.max(b.high, b.open, repairedClose), pricescale),
+      low: roundToPricescale(Math.min(b.low, b.open, repairedClose), pricescale),
+    };
+  });
+}
+
+/**
+ * Aggregates clean intraday hourly bars (the exact same OHLC feed used for 4H candles)
+ * into UTC daily candles so 1D candlesticks exhibit identical OHLC integrity and style
+ * parity with 4H candlesticks.
+ */
+export function aggregateHourlyToDailyBars(
+  hourlyBars: OHLCVBar[],
+  pricescale: number,
+  market: MarketCategory,
+): OHLCVBar[] {
+  if (hourlyBars.length === 0) return [];
+  const buckets = new Map<number, { bar: OHLCVBar; count: number }>();
+
+  for (const b of hourlyBars) {
+    const d = new Date(b.time * 1000);
+    const utcDay = d.getUTCDay();
+    const utcHour = d.getUTCHours();
+    if (market !== 'crypto' && utcDay === 6) continue;
+    // Forex/Metals/Futures weekly open starts Sunday ~21:00-22:00 UTC -> attribute to Monday daily candle
+    const shiftSec =
+      market !== 'crypto' && utcDay === 0 && utcHour >= 21 ? 3 * 3600 : 0;
+    const dayTime = alignTimestampToStep(b.time + shiftSec, '1d');
+    const existing = buckets.get(dayTime);
+    if (!existing) {
+      buckets.set(dayTime, {
+        bar: {
+          time: dayTime,
+          open: roundToPricescale(b.open, pricescale),
+          high: roundToPricescale(b.high, pricescale),
+          low: roundToPricescale(b.low, pricescale),
+          close: roundToPricescale(b.close, pricescale),
+          volume: b.volume,
+        },
+        count: 1,
+      });
+    } else {
+      existing.bar.high = roundToPricescale(Math.max(existing.bar.high, b.high), pricescale);
+      existing.bar.low = roundToPricescale(Math.min(existing.bar.low, b.low), pricescale);
+      existing.bar.close = roundToPricescale(b.close, pricescale);
+      existing.bar.volume += b.volume;
+      existing.count += 1;
+    }
+  }
+
+  const ordered = Array.from(buckets.values()).sort((a, b) => a.bar.time - b.bar.time);
+  const lastIdx = ordered.length - 1;
+  return ordered
+    .filter((entry, idx) => {
+      // Always keep the current in-progress day; drop tiny 1-2h holiday/weekend stubs in history
+      if (idx === lastIdx) return true;
+      return entry.count >= 3;
+    })
+    .map((entry) => entry.bar);
 }
 
 function aggregateBarsByStep(bars: OHLCVBar[], stepSec: number): OHLCVBar[] {
@@ -1666,7 +1916,7 @@ export async function fetchTwelveDataBars(
   twelveSymbol: string,
   tf: Timeframe,
   pricescale: number,
-  options?: { startDate?: string; endDate?: string; outputsizeOverride?: number },
+  options?: { startDate?: string; endDate?: string; outputsizeOverride?: number; maxPages?: number },
 ): Promise<OHLCVBar[] | null> {
   if (Date.now() < twelveDataRateLimitedUntil) {
     return null;
@@ -1679,76 +1929,103 @@ export async function fetchTwelveDataBars(
     'demo';
   const cfg = getTwelveDataIntervalConfig(tf);
   const effectiveOutputsize = Math.max(cfg.outputsize, Math.min(5000, options?.outputsizeOverride || cfg.outputsize));
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 5500);
-  try {
-    const startParam = options?.startDate ? `&start_date=${encodeURIComponent(options.startDate)}` : '';
-    const endParam = options?.endDate ? `&end_date=${encodeURIComponent(options.endDate)}` : '';
-    const url = `https://api.twelvedata.com/time_series?symbol=${encodeURIComponent(
-      twelveSymbol,
-    )}&interval=${cfg.interval}&outputsize=${effectiveOutputsize}&order=ASC&timezone=UTC${startParam}${endParam}&apikey=${encodeURIComponent(
-      apiKey,
-    )}`;
-    const res = await fetch(url, {
-      signal: controller.signal,
-      headers: { 'User-Agent': 'StratView/1.0' },
-    });
-    if (res.status === 429) {
-      twelveDataRateLimitedUntil = Date.now() + 60_000;
-      return null;
-    }
-    if (!res.ok) return null;
-    const json = (await res.json()) as {
-      status?: string;
-      values?: Array<{
-        datetime: string;
-        open: string;
-        high: string;
-        low: string;
-        close: string;
-        volume?: string;
-      }>;
-      code?: number;
-    };
-    if (json.code === 429) {
-      twelveDataRateLimitedUntil = Date.now() + 60_000;
-      return null;
-    }
-    if (json.status !== 'ok' || !Array.isArray(json.values) || json.values.length === 0) {
-      return null;
-    }
-    const rawBars: OHLCVBar[] = [];
-    for (const v of json.values) {
-      const o = Number(v.open);
-      const h = Number(v.high);
-      const l = Number(v.low);
-      const c = Number(v.close);
-      const vol = Number(v.volume) || 0;
-      if (!Number.isFinite(o) || !Number.isFinite(h) || !Number.isFinite(l) || !Number.isFinite(c)) continue;
-      const dStr = v.datetime.includes(' ')
-        ? `${v.datetime.replace(' ', 'T')}Z`
-        : `${v.datetime}T00:00:00Z`;
-      const time = Math.floor(new Date(dStr).getTime() / 1000);
-      if (!Number.isFinite(time) || time <= 0) continue;
-      rawBars.push({
-        time,
-        open: roundToPricescale(o, pricescale),
-        high: roundToPricescale(Math.max(h, o, c), pricescale),
-        low: roundToPricescale(Math.min(l, o, c), pricescale),
-        close: roundToPricescale(c, pricescale),
-        volume: Math.max(0, Math.round(vol)),
+  const reqStartSec = options?.startDate
+    ? Math.floor(Date.parse(`${options.startDate.slice(0, 10)}T00:00:00Z`) / 1000)
+    : null;
+  const maxPages = Math.max(1, Math.min(3, options?.maxPages ?? (reqStartSec ? 3 : 1)));
+
+  const fetchSinglePage = async (pageStart?: string, pageEnd?: string): Promise<OHLCVBar[] | null> => {
+    if (Date.now() < twelveDataRateLimitedUntil) return null;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 7000);
+    try {
+      const startParam = pageStart ? `&start_date=${encodeURIComponent(pageStart)}` : '';
+      const endParam = pageEnd ? `&end_date=${encodeURIComponent(pageEnd)}` : '';
+      const url = `https://api.twelvedata.com/time_series?symbol=${encodeURIComponent(
+        twelveSymbol,
+      )}&interval=${cfg.interval}&outputsize=${effectiveOutputsize}&order=ASC&timezone=UTC${startParam}${endParam}&apikey=${encodeURIComponent(
+        apiKey,
+      )}`;
+      const res = await fetch(url, {
+        signal: controller.signal,
+        headers: { 'User-Agent': 'StratView/1.0' },
       });
+      if (res.status === 429) {
+        twelveDataRateLimitedUntil = Date.now() + 60_000;
+        return null;
+      }
+      if (!res.ok) return null;
+      const json = (await res.json()) as {
+        status?: string;
+        values?: Array<{
+          datetime: string;
+          open: string;
+          high: string;
+          low: string;
+          close: string;
+          volume?: string;
+        }>;
+        code?: number;
+      };
+      if (json.code === 429) {
+        twelveDataRateLimitedUntil = Date.now() + 60_000;
+        return null;
+      }
+      if (json.status !== 'ok' || !Array.isArray(json.values) || json.values.length === 0) {
+        return null;
+      }
+      const parsed: OHLCVBar[] = [];
+      for (const v of json.values) {
+        const o = Number(v.open);
+        const h = Number(v.high);
+        const l = Number(v.low);
+        const c = Number(v.close);
+        const vol = Number(v.volume) || 0;
+        if (!Number.isFinite(o) || !Number.isFinite(h) || !Number.isFinite(l) || !Number.isFinite(c)) continue;
+        const dStr = v.datetime.includes(' ')
+          ? `${v.datetime.replace(' ', 'T')}Z`
+          : `${v.datetime}T00:00:00Z`;
+        const time = Math.floor(new Date(dStr).getTime() / 1000);
+        if (!Number.isFinite(time) || time <= 0) continue;
+        parsed.push({
+          time,
+          open: roundToPricescale(o, pricescale),
+          high: roundToPricescale(Math.max(h, o, c), pricescale),
+          low: roundToPricescale(Math.min(l, o, c), pricescale),
+          close: roundToPricescale(c, pricescale),
+          volume: Math.max(0, Math.round(vol)),
+        });
+      }
+      return deduplicateAndSortBars(parsed);
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
     }
-    const sorted = deduplicateAndSortBars(rawBars);
-    if (cfg.aggStep) {
-      return aggregateBarsByStep(sorted, cfg.aggStep);
+  };
+
+  // Backward pagination so multi-year (2Y–3Y) intraday requests (e.g. 4h > 5,000 bars) load completely
+  const collected: OHLCVBar[] = [];
+  let cursorEnd = options?.endDate;
+  for (let page = 0; page < maxPages; page++) {
+    // Only pass startDate on single-page or final bounded query; on multi-page walk backward from cursorEnd
+    const pageStart = maxPages === 1 ? options?.startDate : undefined;
+    const chunk = await fetchSinglePage(pageStart, cursorEnd);
+    if (!chunk || chunk.length === 0) break;
+    collected.push(...chunk);
+    const earliest = chunk[0].time;
+    if (!reqStartSec || earliest <= reqStartSec + 2 * 86400 || chunk.length < Math.min(effectiveOutputsize, 4500)) {
+      break;
     }
-    return sorted;
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
+    cursorEnd = new Date((earliest - 60) * 1000).toISOString().slice(0, 19).replace('T', ' ');
   }
+
+  if (collected.length === 0) return null;
+  const sorted = deduplicateAndSortBars(collected);
+  if (cfg.aggStep) {
+    return aggregateBarsByStep(sorted, cfg.aggStep);
+  }
+  return sorted;
 }
 
 export async function fetchTwelveDataQuote(
@@ -1948,13 +2225,27 @@ export async function getTwoMonthBars(
       });
       provider = 'Binance';
       hasMore = Boolean(olderBars && olderBars.length >= 200 && olderBars[0].time > 1503000000);
+    } else if (
+      twelveSymbol &&
+      !isDailyOrAbove &&
+      (tf === '1m' || tf === '2m' || tf === '3m') &&
+      (isTwelveDataConfigured() || meta.symbol === 'FX_IDC:EURUSD')
+    ) {
+      const endDateStr = new Date((options.beforeTime - 60) * 1000).toISOString().slice(0, 19).replace('T', ' ');
+      olderBars = await fetchTwelveDataBars(twelveSymbol, tf, meta.pricescale, {
+        endDate: endDateStr,
+        outputsizeOverride: 5000,
+      });
+      provider = 'TwelveData';
+      hasMore = Boolean(olderBars && olderBars.length >= 200);
     } else if (yahooTicker && (tf === '1m' || tf === '2m' || tf === '3m')) {
       const nowSec = Math.floor(Date.now() / 1000);
       const minYahoo1m = nowSec - 29 * 86400;
       if (options.beforeTime > minYahoo1m + 3600) {
         const p2 = options.beforeTime - 1;
         const p1 = Math.max(minYahoo1m, p2 - 7 * 86400);
-        olderBars = await fetchYahooBars(yahooTicker, tf, meta.pricescale, { period1: p1, period2: p2 });
+        const rawOlder = await fetchYahooBars(yahooTicker, tf, meta.pricescale, { period1: p1, period2: p2 });
+        olderBars = rawOlder ? repairDegenerateTickSnapshotBars(rawOlder, meta.pricescale, tf) : null;
         provider = 'Yahoo Finance';
         hasMore = Boolean(olderBars && olderBars.length > 0 && olderBars[0].time > minYahoo1m + 86400);
       }
@@ -1995,6 +2286,21 @@ export async function getTwoMonthBars(
     };
   }
 
+  const syncBarsWithLatestStreamTick = (barsToSync: OHLCVBar[]): OHLCVBar[] => {
+    if (options?.endDate || options?.beforeTime || barsToSync.length === 0) return barsToSync;
+    const liveTick = getLatestStreamTick(meta.symbol, 45_000);
+    if (!liveTick) return barsToSync;
+    const applied = applyLiveTickToBarSeries(barsToSync, {
+      price: liveTick.price,
+      timeSec: liveTick.tsSec,
+      tf,
+      pricescale: meta.pricescale,
+      market: meta.market,
+      symbol: meta.symbol,
+    });
+    return applied.changed ? applied.bars : barsToSync;
+  };
+
   const cached = seriesCache.get(cacheKey);
   const ttl =
     cached?.dataSource === 'historical_model'
@@ -2003,14 +2309,15 @@ export async function getTwoMonthBars(
         ? DEEP_HISTORY_TTL_MS
         : CACHE_TTL_MS;
   if (cached && Date.now() - cached.fetchedAt < ttl) {
+    const syncedBars = syncBarsWithLatestStreamTick(cached.bars);
     return {
       meta,
-      bars: cached.bars,
+      bars: syncedBars,
       dataSource: cached.dataSource,
       provider: cached.provider,
       fetchedAt: cached.fetchedAt,
-      earliestTime: cached.bars[0]?.time,
-      latestTime: cached.bars[cached.bars.length - 1]?.time,
+      earliestTime: syncedBars[0]?.time,
+      latestTime: syncedBars[syncedBars.length - 1]?.time,
       hasMoreHistory: cached.hasMoreHistory,
     };
   }
@@ -2042,17 +2349,29 @@ export async function getTwoMonthBars(
         liveProvider = 'Yahoo Finance';
       }
     } else if (meta.market === 'forex') {
-      // 2. Forex: Yahoo Finance (1996/2003..present) + Frankfurter ECB (1999-01-04..present) -> FULL 28-YEAR EURO/FX HISTORY!
-      const yDaily = yahooTicker ? await fetchYahooBars(yahooTicker, '1d', meta.pricescale) : null;
+      // 2. Forex: Yahoo Finance 1D (repaired against Yahoo's `=X` O≈C bug) + Yahoo 60m→1D overlay (exact 4H-to-1D OHLC parity for recent 2Y!) + ECB 1999 prefix -> FULL 28-YEAR REAL CANDLESTICK HISTORY!
+      const [yDailyRaw, yHourly] = await Promise.all([
+        yahooTicker ? fetchYahooBars(yahooTicker, '1d', meta.pricescale) : Promise.resolve(null),
+        yahooTicker ? fetchYahooBars(yahooTicker, '1h', meta.pricescale) : Promise.resolve(null),
+      ]);
+      const yDaily = yDailyRaw ? repairCorruptedDailyForexBars(yDailyRaw, meta.pricescale) : null;
+      const hourlyDerivedDaily =
+        yHourly && yHourly.length >= 24
+          ? aggregateHourlyToDailyBars(yHourly, meta.pricescale, meta.market)
+          : null;
+
       if (yDaily && yDaily.length >= 10) {
-        let stitchedDaily = yDaily;
+        let stitchedDaily =
+          hourlyDerivedDaily && hourlyDerivedDaily.length >= 10
+            ? stitchBarsPreferPrimary(yDaily, hourlyDerivedDaily)
+            : yDaily;
         let usedEcb = false;
-        const earliestYahoo = yDaily[0].time;
+        const earliestYahoo = stitchedDaily[0].time;
         const feb1999 = Math.floor(Date.UTC(1999, 1, 1) / 1000);
         if (earliestYahoo > feb1999) {
           const ecbPrefix = await fetchFrankfurterForexDaily(meta, earliestYahoo);
           if (ecbPrefix && ecbPrefix.length > 20) {
-            stitchedDaily = stitchBarsPreferPrimary(ecbPrefix, yDaily);
+            stitchedDaily = stitchBarsPreferPrimary(ecbPrefix, stitchedDaily);
             usedEcb = true;
           }
         }
@@ -2061,6 +2380,12 @@ export async function getTwoMonthBars(
             ? stitchedDaily
             : aggregateDailyToHigherTf(stitchedDaily, tf as '1w' | '1M' | '3M' | '6M' | '12M');
         liveProvider = usedEcb ? 'Yahoo + ECB' : 'Yahoo Finance';
+      } else if (hourlyDerivedDaily && hourlyDerivedDaily.length >= 10) {
+        liveBars =
+          tf === '1d'
+            ? hourlyDerivedDaily
+            : aggregateDailyToHigherTf(hourlyDerivedDaily, tf as '1w' | '1M' | '3M' | '6M' | '12M');
+        liveProvider = 'Yahoo Finance';
       } else {
         // Cloud-safe ECB fallback if Yahoo Finance is temporarily unavailable
         const ecbFull = await fetchFrankfurterForexDaily(meta, Math.floor(Date.now() / 1000) + 86400);
@@ -2095,9 +2420,11 @@ export async function getTwoMonthBars(
     }
   } else {
     // DEEP INTRADAY HISTORY (1m..4h) WITH ZERO PHANTOM SATURDAY SPIKES:
-    // 1. Crypto: Binance Vision (high-res + infinite scroll backfill all the way back to 2017!)
+    // 1. Crypto: Binance Vision (high-res + multi-year 1Y/2Y/3Y pagination all the way back to 2017!)
     if (binancePair) {
-      const binBars = await fetchBinanceKlines(binancePair, tf, meta.pricescale);
+      const binBars = await fetchBinanceKlines(binancePair, tf, meta.pricescale, {
+        startTimeMs: reqStartSec ? reqStartSec * 1000 : undefined,
+      });
       if (binBars && binBars.length >= minAcceptedBars) {
         liveBars = binBars;
         liveProvider = 'Binance';
@@ -2106,10 +2433,15 @@ export async function getTwoMonthBars(
     }
 
     // 2. Forex / Stocks / Indices / Metals / Futures: Yahoo Finance FIRST (clean 730d on 1h/4h, 60d on 5m-45m, 7d+backfill on 1m-3m)
+    let yahooWasDegenerateTickFeed = false;
     if ((!liveBars || liveBars.length < minAcceptedBars) && yahooTicker) {
       const yBars = await fetchYahooBars(yahooTicker, tf, meta.pricescale);
       if (yBars && yBars.length >= minAcceptedBars) {
-        liveBars = yBars;
+        const yQuality = inspectSeriesOhlcQuality(yBars);
+        yahooWasDegenerateTickFeed = yQuality.isTickSnapshotDegenerate;
+        liveBars = yahooWasDegenerateTickFeed
+          ? repairDegenerateTickSnapshotBars(yBars, meta.pricescale, tf)
+          : yBars;
         liveProvider = 'Yahoo Finance';
         hasMoreHistory =
           tf === '1m' ||
@@ -2120,21 +2452,36 @@ export async function getTwoMonthBars(
       }
     }
 
-    // 3. TwelveData fallback or deep backfill (5000 bars, strictly sanitized for weekend/spike ticks)
+    // 3. TwelveData primary replacement when Yahoo returned flat tick-only snapshots (e.g. EURUSD 1m/2m),
+    //    or deep multi-year (e.g. 3Y on 4H/1H) backward backfill
+    const preferTwelveDataReplacement =
+      yahooWasDegenerateTickFeed &&
+      Boolean(twelveSymbol) &&
+      (isTwelveDataConfigured() || meta.symbol === 'FX_IDC:EURUSD');
+
     if (
       (!liveBars ||
         liveBars.length < minAcceptedBars ||
-        (reqStartSec && liveBars[0].time > reqStartSec + 14 * 86400)) &&
+        preferTwelveDataReplacement ||
+        (reqStartSec && liveBars[0].time > reqStartSec + 7 * 86400)) &&
       twelveSymbol &&
       (isTwelveDataConfigured() || meta.symbol === 'FX_IDC:EURUSD' || !liveBars)
     ) {
+      const backfillEndDate =
+        !preferTwelveDataReplacement && liveBars && liveBars.length >= minAcceptedBars
+          ? new Date((liveBars[0].time - 60) * 1000).toISOString().slice(0, 19).replace('T', ' ')
+          : options?.endDate;
       const tdBars = await fetchTwelveDataBars(twelveSymbol, tf, meta.pricescale, {
         startDate: options?.startDate,
-        endDate: options?.endDate,
+        endDate: backfillEndDate,
         outputsizeOverride: 5000,
+        maxPages: reqStartSec ? 3 : 1,
       });
       if (tdBars && tdBars.length >= minAcceptedBars) {
-        if (liveBars && liveBars.length >= minAcceptedBars) {
+        if (preferTwelveDataReplacement && !inspectSeriesOhlcQuality(tdBars).isTickSnapshotDegenerate) {
+          liveBars = tdBars;
+          liveProvider = 'TwelveData';
+        } else if (liveBars && liveBars.length >= minAcceptedBars) {
           liveBars = stitchBarsPreferPrimary(tdBars, liveBars);
         } else {
           liveBars = tdBars;
@@ -2146,7 +2493,8 @@ export async function getTwoMonthBars(
   }
 
   if (liveBars && liveBars.length >= minAcceptedBars) {
-    const resultBars = sanitizeCandleBars(liveBars, meta, tf);
+    const sanitizedBars = sanitizeCandleBars(liveBars, meta, tf);
+    const resultBars = syncBarsWithLatestStreamTick(sanitizedBars);
     if (resultBars.length >= minAcceptedBars) {
       const provider = liveProvider ?? 'Yahoo Finance';
       const fetchedAt = Date.now();
@@ -2199,11 +2547,23 @@ const quoteCache = new Map<
   string,
   { price: number; change: number; changePct: number; dataSource: 'live_feed' | 'historical_model'; fetchedAt: number }
 >();
-const QUOTE_CACHE_TTL_MS = 8 * 1000;
+const QUOTE_CACHE_TTL_MS = 3 * 1000;
 
 async function fetchLiveSpotQuote(
   meta: TradingViewSymbolMeta,
 ): Promise<{ price: number; change: number; changePct: number; dataSource: 'live_feed' | 'historical_model' } | null> {
+  // 0. Prefer real-time WebSocket stream tick (full 5-decimal precision, sub-second freshness)
+  const streamTick = getLatestStreamTick(meta.symbol, 30_000);
+  if (streamTick && Number.isFinite(streamTick.price) && streamTick.price > 0) {
+    const prevCached = quoteCache.get(meta.symbol);
+    return {
+      price: streamTick.price,
+      change: streamTick.change ?? prevCached?.change ?? 0,
+      changePct: streamTick.changePct ?? prevCached?.changePct ?? 0,
+      dataSource: 'live_feed',
+    };
+  }
+
   const twelveSymbol = getTwelveDataSymbol(meta);
   // Only query TwelveData quote when explicitly configured (avoid demo key returning stale/limited pairs)
   if (twelveSymbol && isTwelveDataConfigured()) {
@@ -2268,13 +2628,38 @@ async function fetchLiveSpotQuote(
         }>;
       };
     };
+    // Query 1m intraday first so Forex/Metals retain full 5-decimal tick precision
+    // (Yahoo's 1d meta.regularMarketPrice truncates Forex pairs to 4 decimals!).
+    const json1m = await fetchYahooJson<YahooSpotPayload>(
+      `/v8/finance/chart/${encodeURIComponent(yahooTicker)}?interval=1m&range=1d`,
+      4000,
+    );
+    const r1m = json1m?.chart?.result?.[0];
+    const closes1m = (r1m?.indicators?.quote?.[0]?.close ?? []).filter(
+      (v): v is number => v != null && Number.isFinite(v) && v > 0,
+    );
+    const precise1mPrice = closes1m.length > 0 ? closes1m[closes1m.length - 1] : undefined;
+    const prevClose1m = r1m?.meta?.chartPreviousClose ?? r1m?.meta?.previousClose;
+
+    if (precise1mPrice && Number.isFinite(precise1mPrice) && precise1mPrice > 0) {
+      const refPrev = prevClose1m && prevClose1m > 0 ? prevClose1m : precise1mPrice;
+      const chgAbs = refPrev ? roundToPricescale(precise1mPrice - refPrev, meta.pricescale) : 0;
+      const chg = refPrev ? Number((((precise1mPrice - refPrev) / refPrev) * 100).toFixed(2)) : 0;
+      return {
+        price: roundToPricescale(precise1mPrice, meta.pricescale),
+        change: chgAbs,
+        changePct: chg,
+        dataSource: 'live_feed',
+      };
+    }
+
     const json = await fetchYahooJson<YahooSpotPayload>(
       `/v8/finance/chart/${encodeURIComponent(yahooTicker)}?interval=1d&range=5d`,
       4500,
     );
     const r = json?.chart?.result?.[0];
     const closes = (r?.indicators?.quote?.[0]?.close ?? []).filter((v): v is number => v != null && Number.isFinite(v));
-    const livePrice = r?.meta?.regularMarketPrice ?? closes[closes.length - 1];
+    const livePrice = closes[closes.length - 1] ?? r?.meta?.regularMarketPrice;
     const prevClose = closes.length >= 2 ? closes[closes.length - 2] : r?.meta?.chartPreviousClose ?? r?.meta?.previousClose ?? livePrice;
     if (livePrice && Number.isFinite(livePrice) && livePrice > 0) {
       const chgAbs = prevClose ? roundToPricescale(livePrice - prevClose, meta.pricescale) : 0;
@@ -2398,6 +2783,19 @@ export async function getLiveQuotesBatch(
     remaining.map(async (sym) => {
       try {
         const meta = findSymbolMeta(sym);
+        const streamTick = getLatestStreamTick(meta.symbol, 30_000);
+        if (streamTick && Number.isFinite(streamTick.price) && streamTick.price > 0) {
+          const prevCached = quoteCache.get(meta.symbol);
+          const entry = {
+            price: streamTick.price,
+            change: streamTick.change ?? prevCached?.change ?? 0,
+            changePct: streamTick.changePct ?? prevCached?.changePct ?? 0,
+            dataSource: 'live_feed' as const,
+          };
+          quoteCache.set(meta.symbol, { ...entry, fetchedAt: Date.now() });
+          out[meta.symbol] = entry;
+          return;
+        }
         const cached = quoteCache.get(meta.symbol);
         if (cached && Date.now() - cached.fetchedAt < QUOTE_CACHE_TTL_MS) {
           out[meta.symbol] = {

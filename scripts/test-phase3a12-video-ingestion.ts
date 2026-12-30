@@ -16,6 +16,8 @@
 
 import 'dotenv/config';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   cancelIngestionJob,
   clearSourceEvidenceCache,
@@ -24,6 +26,7 @@ import {
   createJobRecord,
   deleteJobRecord,
   emptyTokenUsage,
+  formatConsolidatedEvidenceForCompiler,
   getCachedSourceEvidence,
   getEvidenceCacheStats,
   getIngestionJob,
@@ -150,13 +153,136 @@ async function main() {
     assert.equal(computeSegmentCoveragePct(1241, windows), 100);
   });
 
-  // 3. Long-form 90-minute chapterless course segmentation
+  // 3. Long-form 90-minute chapterless course segmentation (explicit maxSegments compatibility)
   await test('Long-form 90-minute video splits cleanly with 100% coverage and bounded segment count', () => {
     const windows = segmentTimelineWindows(5400, [], { maxWindowSec: 360, overlapSec: 25, maxSegments: 24 });
     assert.ok(windows.length >= 15 && windows.length <= 24, `Unexpected 90m count: ${windows.length}`);
     assert.equal(windows[0].startSec, 0);
     assert.equal(windows[windows.length - 1].endSec, 5400);
     assert.equal(computeSegmentCoveragePct(5400, windows), 100);
+  });
+
+  // 3b. Phase P1: 4-hour and 6-hour courses do NOT degrade detail via a fixed default segment cap
+  await test('4-hour and 6-hour courses preserve full window detail without fixed segment compression', () => {
+    const windows4h = segmentTimelineWindows(14400, [], { maxWindowSec: 360, overlapSec: 25 });
+    assert.ok(windows4h.length >= 40, `Expected >=40 full-detail windows for 4h course, got ${windows4h.length}`);
+    assert.ok(
+      windows4h.every((w) => w.endSec - w.startSec <= 360),
+      'Every 4h window must stay within maxWindowSec without progressive compression',
+    );
+    assert.equal(computeSegmentCoveragePct(14400, windows4h), 100);
+
+    const windows6h = segmentTimelineWindows(21600, [], { maxWindowSec: 360, overlapSec: 25 });
+    assert.ok(windows6h.length >= 60, `Expected >=60 full-detail windows for 6h course, got ${windows6h.length}`);
+    assert.equal(computeSegmentCoveragePct(21600, windows6h), 100);
+  });
+
+  // 3c. Phase P1: Hierarchical chapter-level consolidation preserves cross-chapter concept links across hours
+  await test('Hierarchical chapter consolidation links Chapter 1 concept to application 3 hours later', () => {
+    const chapters = [
+      { start_sec: 0, end_sec: 1200, topic: 'Foundations & Inducement Definition' },
+      { start_sec: 1200, end_sec: 7200, topic: 'HTF Structure & Liquidity' },
+      { start_sec: 7200, end_sec: 12600, topic: 'Live Trade Execution & Exceptions' },
+    ];
+    const windows = segmentTimelineWindows(12600, chapters, { maxWindowSec: 600, overlapSec: 25 });
+    const segs = windows.map((w, idx) =>
+      makeFakeSegment(w, {
+        segment_summary:
+          idx === 0
+            ? 'Defines External Inducement as the first internal swing low swept prior to demand.'
+            : w.startSec >= 10800
+              ? 'Demonstrates an exception where External Inducement fails during news volatility.'
+              : `Middle lecture section ${idx + 1}`,
+        rules:
+          idx === 0
+            ? [
+                {
+                  category: 'definition',
+                  concept: 'External Inducement',
+                  description: 'External Inducement is the first internal pullback swept before POI.',
+                  source_citation: 'Video 05:10',
+                  status: 'EXPLICIT',
+                },
+              ]
+            : w.startSec >= 10800
+              ? [
+                  {
+                    category: 'avoid',
+                    description: 'Skip entries when External Inducement occurs inside high-impact news.',
+                    source_citation: 'Video 03:05:12',
+                    status: 'EXPLICIT',
+                  },
+                ]
+              : [],
+      }),
+    );
+
+    const cons = consolidateSegmentEvidence(segs, windows, 12600, chapters);
+    assert.equal(cons.chapterSummaries.length, 3, 'Must produce 3 hierarchical chapter summaries');
+    assert.ok(
+      cons.chapterSummaries[0].definedConcepts.includes('External Inducement'),
+      'Chapter 1 must record defined concept',
+    );
+    assert.ok(
+      cons.chapterSummaries[2].crossChapterLinks.some((l) => l.includes('External Inducement')),
+      'Chapter 3 (3+ hours later) must link back to External Inducement defined in Chapter 1',
+    );
+    const formatted = formatConsolidatedEvidenceForCompiler(cons);
+    assert.ok(formatted.includes('HIERARCHICAL CHAPTER-LEVEL KNOWLEDGE'), 'Compiler prompt must include chapter hierarchy');
+  });
+
+  // 3d. Phase P1: Streaming heartbeat, trailing-buffer flush, and stream-status recovery invariants
+  await test('Streaming ingestion server & client enforce heartbeats, timeouts, buffer flush, and job recovery', () => {
+    const serverSrc = fs.readFileSync(path.resolve('server.ts'), 'utf8');
+    const appSrc = fs.readFileSync(path.resolve('src/App.tsx'), 'utf8');
+    assert.ok(serverSrc.includes('/api/knowledge/analyze/stream-status/:jobId'), 'server.ts must expose stream-status recovery endpoint');
+    assert.ok(serverSrc.includes("type: 'heartbeat'"), 'server.ts must emit periodic NDJSON heartbeats');
+    assert.ok(serverSrc.includes("type: 'job_started'"), 'server.ts must emit job_started with jobId');
+    assert.ok(serverSrc.includes('httpServer.requestTimeout = 0'), 'server.ts must disable 5m requestTimeout for long streams');
+    assert.ok(appSrc.includes('buf += decoder.decode()'), 'App.tsx must flush trailing NDJSON buffer on stream EOF');
+    assert.ok(appSrc.includes('/api/knowledge/analyze/stream-status/'), 'App.tsx must recover interrupted streams via stream-status polling');
+    assert.ok(!appSrc.includes("throw new Error('No strategy result returned.')"), 'Opaque error message must be replaced with actionable stage diagnostic');
+  });
+
+  // 3e. Phase P1: Bounded parallel segment execution preserves chronology & checkpoints
+  await test('Bounded parallel worker pool executes segments concurrently while preserving chronological consolidation', async () => {
+    const job = createJobRecord<{ ok: boolean }>({
+      ownerId: 'owner-parallel-test',
+      sourceType: 'youtube',
+      sourceRef: 'https://www.youtube.com/watch?v=TEST_PARALLEL_1',
+    });
+    let activeNow = 0;
+    let peakConcurrency = 0;
+    const overview: VideoOverviewResult = {
+      duration_seconds: 1800,
+      has_spoken_audio: true,
+      has_chart_demonstrations: true,
+      chapters: [],
+      durationMs: 250,
+      modelUsed: 'youtube-metadata-exact',
+      usage: emptyTokenUsage(),
+    };
+    const finished = await runCheckpointedVideoPipeline(job, {
+      concurrency: 3,
+      segmentOpts: { maxWindowSec: 360, overlapSec: 25 },
+      probeOverview: async () => overview,
+      analyzeSegment: async (window) => {
+        activeNow += 1;
+        peakConcurrency = Math.max(peakConcurrency, activeNow);
+        await new Promise((r) => setTimeout(r, 40));
+        activeNow -= 1;
+        return makeFakeSegment(window);
+      },
+      finalize: async () => ({
+        result: { ok: true },
+        apiCalls: 1,
+        mechanism: 'native_gemini_youtube',
+      }),
+    });
+    assert.equal(finished.status, 'completed');
+    assert.ok(peakConcurrency >= 2, `Expected concurrent segment execution (peak=${peakConcurrency})`);
+    assert.equal(finished.checkpoints.consolidated?.completeCoverage, true);
+    deleteJobRecord(job.id, 'owner-parallel-test');
   });
 
   // 4. Consolidation: deduplication, chronology & conflict detection

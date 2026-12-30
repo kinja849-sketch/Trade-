@@ -11,11 +11,44 @@ import {
   type TradingViewSymbolMeta,
 } from '../types/trading';
 
+export type BacktestRangePreset = '2M' | '6M' | '1Y' | '2Y' | '3Y' | '5Y' | 'ALL' | 'CUSTOM';
+
+const BACKTEST_RANGE_PRESETS: Array<{ id: Exclude<BacktestRangePreset, 'CUSTOM'>; label: string }> = [
+  { id: '2M', label: '2M' },
+  { id: '6M', label: '6M' },
+  { id: '1Y', label: '1Y' },
+  { id: '2Y', label: '2Y' },
+  { id: '3Y', label: '3Y' },
+  { id: '5Y', label: '5Y' },
+  { id: 'ALL', label: 'All' },
+];
+
+export function computeBacktestPresetDates(
+  preset: Exclude<BacktestRangePreset, 'CUSTOM'>,
+  nowDate: Date = new Date(),
+): { startDate: string; endDate: string } {
+  if (preset === 'ALL') return { startDate: '', endDate: '' };
+  const end = new Date(Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), nowDate.getUTCDate()));
+  const start = new Date(end.getTime());
+  if (preset === '2M') start.setUTCMonth(start.getUTCMonth() - 2);
+  else if (preset === '6M') start.setUTCMonth(start.getUTCMonth() - 6);
+  else if (preset === '1Y') start.setUTCFullYear(start.getUTCFullYear() - 1);
+  else if (preset === '2Y') start.setUTCFullYear(start.getUTCFullYear() - 2);
+  else if (preset === '3Y') start.setUTCFullYear(start.getUTCFullYear() - 3);
+  else if (preset === '5Y') start.setUTCFullYear(start.getUTCFullYear() - 5);
+  return {
+    startDate: start.toISOString().slice(0, 10),
+    endDate: end.toISOString().slice(0, 10),
+  };
+}
+
 interface BacktesterViewProps {
   strategies: TradingStrategy[];
   symbols: TradingViewSymbolMeta[];
   selectedStrategyId: string;
   selectedSymbol: string;
+  selectedTimeframe?: Timeframe;
+  initialRangePreset?: Exclude<BacktestRangePreset, 'CUSTOM'>;
   settings: TradingSettings;
   defaultInitialCapital?: number;
   defaultRiskPerTradePct?: number;
@@ -36,6 +69,14 @@ interface BacktesterViewProps {
   }) => Promise<BacktestResult>;
   onRetryAutoBacktest?: () => void;
   onDeployStrategyToWorkspace: (strategyId: string, symbol: string, timeframe: Timeframe) => void;
+  onWatchBacktestReplay?: (opts: {
+    strategyId: string;
+    symbol: string;
+    timeframe: Timeframe;
+    startDate?: string;
+    endDate?: string;
+    plannedTrades?: import('../types/trading').BacktestTrade[];
+  }) => void;
   onInspectTradeOnChart: (symbol: string, timeframe: Timeframe, timestamp: number, result: BacktestResult) => void;
   onOpenKnowledgeBase?: () => void;
 }
@@ -45,6 +86,8 @@ export function BacktesterView({
   symbols,
   selectedStrategyId,
   selectedSymbol,
+  selectedTimeframe = '4h',
+  initialRangePreset = '1Y',
   settings,
   defaultInitialCapital = 10000,
   defaultRiskPerTradePct = 1,
@@ -55,22 +98,31 @@ export function BacktesterView({
   onRunBacktest,
   onRetryAutoBacktest,
   onDeployStrategyToWorkspace,
+  onWatchBacktestReplay,
   onInspectTradeOnChart,
   onOpenKnowledgeBase,
 }: BacktesterViewProps) {
   const [strategyId, setStrategyId] = useState(selectedStrategyId || strategies[0]?.id || '');
   const [symbol, setSymbol] = useState(selectedSymbol);
-  const [timeframe, setTimeframe] = useState<Timeframe>('1h');
+  const [timeframe, setTimeframe] = useState<Timeframe>(selectedTimeframe);
   const [initialCapital, setInitialCapital] = useState(defaultInitialCapital);
   const [capitalCustomized, setCapitalCustomized] = useState(false);
-  const [startDate, setStartDate] = useState('');
-  const [endDate, setEndDate] = useState('');
+  const [rangePreset, setRangePreset] = useState<BacktestRangePreset>(initialRangePreset);
+  const [startDate, setStartDate] = useState(() => computeBacktestPresetDates(initialRangePreset).startDate);
+  const [endDate, setEndDate] = useState(() => computeBacktestPresetDates(initialRangePreset).endDate);
   const [respectSchedule, setRespectSchedule] = useState(settings.enforceSessionSchedule);
   const [isRunning, setIsRunning] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [result, setResult] = useState<BacktestResult | null>(latestResult);
 
   const equityChartRef = useRef<HTMLDivElement | null>(null);
+
+  const applyRangePreset = (preset: Exclude<BacktestRangePreset, 'CUSTOM'>) => {
+    const dates = computeBacktestPresetDates(preset);
+    setRangePreset(preset);
+    setStartDate(dates.startDate);
+    setEndDate(dates.endDate);
+  };
 
   useEffect(() => {
     if (selectedStrategyId) setStrategyId(selectedStrategyId);
@@ -79,6 +131,14 @@ export function BacktesterView({
   useEffect(() => {
     if (selectedSymbol) setSymbol(selectedSymbol);
   }, [selectedSymbol]);
+
+  useEffect(() => {
+    if (selectedTimeframe) setTimeframe(selectedTimeframe);
+  }, [selectedTimeframe]);
+
+  useEffect(() => {
+    applyRangePreset(initialRangePreset);
+  }, [initialRangePreset]);
 
   useEffect(() => {
     if (!capitalCustomized) {
@@ -196,8 +256,47 @@ export function BacktesterView({
       {/* Controls Bar */}
       <form
         onSubmit={handleRun}
-        className="border border-slate-200 dark:border-[#2A2E39] bg-white dark:bg-[#1E222D] rounded-md p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-8 gap-3 items-end"
+        className="border border-slate-200 dark:border-[#2A2E39] bg-white dark:bg-[#1E222D] rounded-md p-4 space-y-3"
       >
+        {/* Multi-Year Lookback Period Selector */}
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-200 dark:border-[#2A2E39]">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-xs font-medium text-slate-600 dark:text-[#B2B5BE] mr-1">
+              Backtest Period:
+            </span>
+            {BACKTEST_RANGE_PRESETS.map((p) => {
+              const active = rangePreset === p.id;
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => applyRangePreset(p.id)}
+                  className={`px-2.5 py-1 text-xs font-mono rounded transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-[#2962FF] text-white font-semibold shadow-xs'
+                      : 'bg-slate-100 dark:bg-[#131722] text-slate-700 dark:text-[#D1D4DC] border border-slate-200 dark:border-[#2A2E39] hover:border-[#2962FF] hover:text-[#2962FF]'
+                  }`}
+                >
+                  {p.label}
+                </button>
+              );
+            })}
+            {rangePreset === 'CUSTOM' && (
+              <span className="px-2 py-0.5 text-[11px] font-mono rounded bg-[#2962FF]/15 text-[#2962FF]">
+                Custom
+              </span>
+            )}
+          </div>
+          <span className="text-[11px] font-mono text-slate-500 dark:text-[#787B86]">
+            {startDate && endDate
+              ? `${startDate} → ${endDate}`
+              : startDate
+                ? `From ${startDate} to Latest`
+                : 'Full Available History'}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-8 gap-3 items-end">
         <div className="lg:col-span-2 space-y-1">
           <label className="block text-xs font-medium text-slate-600 dark:text-[#B2B5BE]">
             Strategy
@@ -297,7 +396,10 @@ export function BacktesterView({
             type="date"
             min="1998-01-01"
             value={startDate}
-            onChange={(e) => setStartDate(e.target.value)}
+            onChange={(e) => {
+              setRangePreset('CUSTOM');
+              setStartDate(e.target.value);
+            }}
             className="w-full px-2.5 py-2 text-xs font-mono rounded-md border border-slate-300 dark:border-[#2A2E39] bg-slate-50 dark:bg-[#131722] text-slate-900 dark:text-white focus:outline-none focus:border-[#2962FF]"
           />
         </div>
@@ -310,7 +412,10 @@ export function BacktesterView({
             type="date"
             min="1998-01-01"
             value={endDate}
-            onChange={(e) => setEndDate(e.target.value)}
+            onChange={(e) => {
+              setRangePreset('CUSTOM');
+              setEndDate(e.target.value);
+            }}
             className="w-full px-2.5 py-2 text-xs font-mono rounded-md border border-slate-300 dark:border-[#2A2E39] bg-slate-50 dark:bg-[#131722] text-slate-900 dark:text-white focus:outline-none focus:border-[#2962FF]"
           />
         </div>
@@ -325,14 +430,38 @@ export function BacktesterView({
             />
             Enforce Sessions & {settings.maxTradesPerDay}/day Cap
           </label>
-          <button
-            type="submit"
-            disabled={isRunning || !activeStrategy}
-            className="w-full py-2 px-4 text-sm font-medium bg-[#2962FF] hover:bg-[#1E53E5] disabled:opacity-60 text-white rounded-md flex items-center justify-center gap-2 whitespace-nowrap transition-colors"
-          >
-            {isRunning ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />}
-            Run Backtest
-          </button>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="submit"
+              disabled={isRunning || !activeStrategy}
+              className="flex-1 py-2 px-3 text-xs font-medium bg-[#2962FF] hover:bg-[#1E53E5] disabled:opacity-60 text-white rounded-md flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
+            >
+              {isRunning ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
+              Run Backtest
+            </button>
+            {onWatchBacktestReplay && (
+              <button
+                type="button"
+                disabled={isRunning || !activeStrategy}
+                onClick={() => {
+                  if (!activeStrategy) return;
+                  onWatchBacktestReplay({
+                    strategyId: activeStrategy.id,
+                    symbol,
+                    timeframe,
+                    startDate: startDate || undefined,
+                    endDate: endDate || undefined,
+                  });
+                }}
+                title="Switch to chart and watch bars replay live as AI evaluates rules, checks Forex Factory news, and places trades"
+                className="py-2 px-2.5 text-xs font-medium bg-[#089981] hover:bg-[#07826D] disabled:opacity-60 text-white rounded-md flex items-center justify-center gap-1 whitespace-nowrap transition-colors cursor-pointer"
+              >
+                <Play className="w-3.5 h-3.5" />
+                Bar Replay
+              </button>
+            )}
+          </div>
+        </div>
         </div>
       </form>
 
@@ -473,15 +602,35 @@ export function BacktesterView({
             </div>
 
             {result.status !== 'BLOCKED' && result.status !== 'FAILED' && result.status !== 'INSUFFICIENT_DATA' ? (
-              <button
-                type="button"
-                onClick={() =>
-                  onDeployStrategyToWorkspace(result.strategyId, result.symbol, result.timeframe)
-                }
-                className="px-4 py-2 text-xs font-medium bg-[#089981] hover:bg-[#07826D] text-white rounded-md whitespace-nowrap shrink-0 transition-colors"
-              >
-                Load Strategy & Overlay Trades on Chart
-              </button>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {onWatchBacktestReplay && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onWatchBacktestReplay({
+                        strategyId: result.strategyId,
+                        symbol: result.symbol,
+                        timeframe: result.timeframe,
+                        startDate: result.windowStart || startDate || undefined,
+                        endDate: result.windowEnd || endDate || undefined,
+                        plannedTrades: result.trades,
+                      })
+                    }
+                    className="px-4 py-2 text-xs font-medium bg-[#2962FF] hover:bg-[#1E53E5] text-white rounded-md whitespace-nowrap transition-colors cursor-pointer"
+                  >
+                    Watch AI Bar Replay Live
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() =>
+                    onDeployStrategyToWorkspace(result.strategyId, result.symbol, result.timeframe)
+                  }
+                  className="px-4 py-2 text-xs font-medium bg-[#089981] hover:bg-[#07826D] text-white rounded-md whitespace-nowrap transition-colors cursor-pointer"
+                >
+                  Load Strategy & Overlay Trades
+                </button>
+              </div>
             ) : (
               <button
                 type="button"
@@ -665,13 +814,15 @@ export function BacktesterView({
                       <th className="px-3 py-2.5">Exit Reason</th>
                       <th className="px-3 py-2.5 text-right">R-Mult</th>
                       <th className="px-3 py-2.5 text-right">PnL ($)</th>
-                      <th className="px-3 py-2.5">Signal Rule</th>
+                      <th className="px-3 py-2.5">Forex Factory News</th>
+                      <th className="px-3 py-2.5">Rule Comprehension & Logic</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200 dark:divide-[#2A2E39] font-mono tabular-nums">
                     {result.trades.map((t, idx) => (
                       <tr
                         key={t.id}
+                        title={t.comprehension?.summary || t.explanation || t.signalRule}
                         onClick={() =>
                           onInspectTradeOnChart(result.symbol, result.timeframe, t.entryTime, result)
                         }
@@ -710,8 +861,32 @@ export function BacktesterView({
                         >
                           {t.pnl >= 0 ? `+$${t.pnl}` : `-$${Math.abs(t.pnl)}`}
                         </td>
-                        <td className="px-3 py-2 font-sans text-slate-600 dark:text-[#B2B5BE] max-w-xs truncate">
-                          {t.signalRule}
+                        <td className="px-3 py-2 font-sans text-[11px] whitespace-nowrap">
+                          {t.newsContext ? (
+                            <span
+                              title={t.newsContext.reasoning}
+                              className={`inline-flex items-center px-1.5 py-0.5 rounded font-medium ${
+                                t.newsContext.status === 'MACRO_TAILWIND'
+                                  ? 'bg-[#089981]/15 text-[#089981]'
+                                  : t.newsContext.status === 'MACRO_HEADWIND' || t.newsContext.status === 'MEDIUM_CAUTION'
+                                    ? 'bg-[#F59E0B]/15 text-[#B45309] dark:text-[#FBBF24]'
+                                    : 'bg-slate-100 dark:bg-[#2A2E39] text-slate-600 dark:text-[#B2B5BE]'
+                              }`}
+                            >
+                              {t.newsContext.status === 'MACRO_TAILWIND'
+                                ? `Tailwind (${t.newsContext.relevantCurrencies.join('/')})`
+                                : t.newsContext.status === 'MACRO_HEADWIND'
+                                  ? `Headwind (${t.newsContext.relevantCurrencies.join('/')})`
+                                  : t.newsContext.status === 'MEDIUM_CAUTION'
+                                    ? `Upcoming News`
+                                    : `Clear (${t.newsContext.relevantCurrencies.join('/')})`}
+                            </span>
+                          ) : (
+                            <span className="text-slate-400">—</span>
+                          )}
+                        </td>
+                        <td className="px-3 py-2 font-sans text-slate-600 dark:text-[#B2B5BE] max-w-sm truncate">
+                          {t.comprehension?.summary || t.explanation || t.signalRule}
                         </td>
                       </tr>
                     ))}

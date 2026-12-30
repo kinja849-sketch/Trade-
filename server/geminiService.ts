@@ -157,6 +157,147 @@ async function fetchYouTubeOEmbed(ytUrl: URL): Promise<{ title?: string; author_
   }
 }
 
+function parseDescriptionChapters(
+  description: string,
+  totalDurationSec: number,
+): Array<{ start_sec: number; end_sec: number; topic: string }> {
+  const raw: Array<{ start_sec: number; topic: string }> = [];
+  for (const line of (description || '').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    const m = trimmed.match(/^(?:\[)?(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?:\])?\s*[-–—|:]?\s*(.+)$/);
+    if (!m) continue;
+    const hrs = m[1] ? Number(m[1]) : 0;
+    const mins = Number(m[2]);
+    const secs = Number(m[3]);
+    const startSec = hrs * 3600 + mins * 60 + secs;
+    const topic = m[4].trim().slice(0, 140);
+    if (topic && Number.isFinite(startSec) && (totalDurationSec <= 0 || startSec < totalDurationSec)) {
+      raw.push({ start_sec: startSec, topic });
+    }
+  }
+  if (raw.length < 2) return [];
+  raw.sort((a, b) => a.start_sec - b.start_sec);
+  const out: Array<{ start_sec: number; end_sec: number; topic: string }> = [];
+  for (let i = 0; i < raw.length; i++) {
+    const start = raw[i].start_sec;
+    const end = i + 1 < raw.length ? raw[i + 1].start_sec : totalDurationSec;
+    if (end > start) {
+      out.push({ start_sec: start, end_sec: end, topic: raw[i].topic });
+    }
+  }
+  return out;
+}
+
+/**
+ * Fetches exact authoritative YouTube duration (lengthSeconds), title, author, and description
+ * chapters in <3s with zero Gemini tokens — eliminating 70s/470k-token overview probes and
+ * preventing LLM duration hallucination on 3h–6h courses.
+ */
+async function fetchYouTubeAuthoritativeMetadata(ytUrl: URL): Promise<{
+  durationSeconds: number;
+  title?: string;
+  author?: string;
+  chapters: Array<{ start_sec: number; end_sec: number; topic: string }>;
+  durationMs: number;
+} | null> {
+  const videoId = extractYouTubeVideoId(ytUrl);
+  if (!videoId) return null;
+  const t0 = Date.now();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5500);
+  try {
+    let durationSeconds = 0;
+    let title: string | undefined;
+    let author: string | undefined;
+    let description = '';
+
+    // 1. Innertube player endpoint (fast JSON with exact lengthSeconds & shortDescription)
+    try {
+      const playerRes = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+        method: 'POST',
+        signal: controller.signal,
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
+        },
+        body: JSON.stringify({
+          videoId,
+          context: {
+            client: {
+              clientName: 'ANDROID',
+              clientVersion: '19.44.38',
+              androidSdkVersion: 30,
+              hl: 'en',
+              gl: 'US',
+            },
+          },
+        }),
+      });
+      if (playerRes.ok) {
+        const pd = (await playerRes.json()) as {
+          videoDetails?: { lengthSeconds?: string; title?: string; author?: string; shortDescription?: string };
+        };
+        const len = Number(pd?.videoDetails?.lengthSeconds || 0);
+        if (Number.isFinite(len) && len > 0) durationSeconds = Math.round(len);
+        if (pd?.videoDetails?.title) title = pd.videoDetails.title;
+        if (pd?.videoDetails?.author) author = pd.videoDetails.author;
+        if (pd?.videoDetails?.shortDescription) description = pd.videoDetails.shortDescription;
+      }
+    } catch {
+      // fall through to watch HTML
+    }
+
+    // 2. Fallback to watch page HTML if lengthSeconds or description missing
+    if (durationSeconds <= 0 || !description) {
+      try {
+        const watchRes = await fetch(`https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}&hl=en`, {
+          signal: controller.signal,
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
+            'Accept-Language': 'en-US,en;q=0.9',
+          },
+        });
+        if (watchRes.ok) {
+          const html = await watchRes.text();
+          if (durationSeconds <= 0) {
+            const lenMatch = html.match(/"lengthSeconds":"(\d+)"/);
+            if (lenMatch?.[1]) {
+              const len = Number(lenMatch[1]);
+              if (Number.isFinite(len) && len > 0) durationSeconds = Math.round(len);
+            }
+          }
+          if (!description) {
+            const descMatch = html.match(/"shortDescription":"((?:\\.|[^"\\])*)"/);
+            if (descMatch?.[1]) {
+              try {
+                description = JSON.parse(`"${descMatch[1]}"`) as string;
+              } catch {
+                description = descMatch[1].replace(/\\n/g, '\n');
+              }
+            }
+          }
+        }
+      } catch {
+        // optional
+      }
+    }
+
+    if (durationSeconds <= 0) return null;
+    const chapters = parseDescriptionChapters(description, durationSeconds);
+    return {
+      durationSeconds,
+      title,
+      author,
+      chapters,
+      durationMs: Date.now() - t0,
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 interface CapturedVideoFrame {
   label: string;
   mimeType: 'image/jpeg' | 'image/png';
@@ -2906,8 +3047,8 @@ STAGE 03 - EXECUTABLE RULE, INDICATOR & TRADING TOOL COMPILATION:
     - Available structural/price-action primitives (use ONLY when the source actually defines that mechanic): demand_zone_touch, supply_zone_touch, fvg_retest_bull, fvg_retest_bear, order_block_retest_bull, order_block_retest_bear, fib_retracement_bull, fib_retracement_bear, trendline_bounce_bull, trendline_bounce_bear, trendline_break_up, trendline_break_down, liquidity_sweep_low, liquidity_sweep_high, displacement_candle_bull, displacement_candle_bear, bos_bull, bos_bear, choch_bull, choch_bear, session_range_break_up, session_range_break_down, session_high_sweep, session_low_sweep.
     - Available indicator primitives (ONLY if explicitly stated in the source!): ema_cross_up/down, price_above_ema/below_ema, sma_*, price_above_vwap/below_vwap, rsi_*, macd_*, stoch_cross_up/down, stoch_oversold/overbought, supertrend_bull/bear, bb_*, volume_spike.
   * If the source mentions a term (e.g. "CE", "OB", "FVG", "golden pocket", "displacement") WITHOUT stating how to measure it numerically, mark that concept status: "GAP_UNSPECIFIED" in operational_definitions, add it to unresolved_gaps / missing_details, and DO NOT invent entry_pct, lookback, or min_body_pct thresholds!
-  * When the source explicitly specifies operational parameters for Supply/Demand, Trendlines, or Session ranges, preserve them verbatim in the schema fields: zone_source ("pivot_base" | "order_block" | "fvg"), zone_buffer_atr (>= 0), impulse_atr_mult (> 0), pivot_len (integer 2..30), session_window ("HHMM-HHMM"), session_tz (valid IANA timezone), touch_tolerance_atr (>= 0), and tf ("current" | "1h" | "4h" | "1d" | "1w"). Include zone_source/zone_buffer_atr on zone_edge stop_loss_rule and zone_source/session_window/session_tz on opposing_zone/session_extreme take_profit_rule.
-- Populate stop_loss_rule and take_profit_rule ONLY from explicit source rules with source_citation. If SL, TP, or Risk:Reward is omitted from the source, mark source_citation as "UNSPECIFIED_EXPLICIT_RULE" and record it in unresolved_gaps rather than inventing a number.
+  * When the source explicitly teaches structural price-action concepts (Supply & Demand zones, Order Blocks, Fair Value Gaps, Liquidity Sweeps, BOS/CHoCH, Support & Resistance) with complete evidence, ALWAYS compile faithful executable long_conditions and short_conditions rather than leaving them empty! When the trader states qualitative structural parameters (e.g. "place stop loss just above the supply zone" or "target prior structural low"), populate the required schema fields cleanly: zone_source ("pivot_base" | "order_block" | "fvg"), zone_buffer_atr (e.g. 0.15 when "just beyond zone" is taught), impulse_atr_mult (e.g. 1.2 for impulsive departure), pivot_len (e.g. 4 or 5 for swing pivot base), and a positive take_profit_rule.value (e.g. stated R:R or 2.0 floor for opposing_swing/opposing_zone). NEVER emit take_profit_rule.value = 0 or leave zone_edge missing zone_source/zone_buffer_atr when the source actually teaches zone-based stops and swing targets!
+- Populate stop_loss_rule and take_profit_rule from explicit source rules with source_citation. If SL, TP, or Risk:Reward is completely omitted from the source, mark source_citation as "UNSPECIFIED_EXPLICIT_RULE" and record it in unresolved_gaps rather than inventing a number.
 - Only populate session_filter if the source explicitly restricts entries to specific sessions.
 - Whenever the source provides verified, cited directional setups, compile faithful long_conditions and/or short_conditions matching ONLY what the source establishes. If the source lacks concrete rules (e.g. thumbnail-only or incomplete video), leave unverified conditions empty rather than fabricating setups and set fidelity_status: "PARTIAL_RULES_NEED_CLARIFICATION".
 
@@ -3473,21 +3614,31 @@ ENGINE SELECTION:
     let totalTokensAcc = emptyTokenUsage();
     let totalApiCalls = 0;
 
-    // Fetch lightweight oEmbed title/author quickly (no blocking on fragile InnerTube during native path)
-    input.onProgress?.('Fetching YouTube metadata...');
+    // Fetch lightweight oEmbed + exact authoritative duration/chapters quickly (<3s, 0 Gemini tokens)
+    input.onProgress?.('Fetching YouTube metadata & exact video timeline...');
     const oembedStart = Date.now();
-    const oembed = await fetchYouTubeOEmbed(ytUrl);
+    const [oembed, authMeta] = await Promise.all([
+      fetchYouTubeOEmbed(ytUrl),
+      fetchYouTubeAuthoritativeMetadata(ytUrl),
+    ]);
+    const resolvedTitle = authMeta?.title || oembed?.title;
+    const resolvedAuthor = authMeta?.author || oembed?.author_name;
     fallbackAttempts.push({
       mechanism: 'youtube_oembed',
       attempted: true,
-      succeeded: Boolean(oembed?.title),
+      succeeded: Boolean(resolvedTitle || authMeta?.durationSeconds),
       durationMs: Date.now() - oembedStart,
-      note: oembed?.title ? `title="${oembed.title}"` : 'oEmbed unavailable',
+      note: [
+        resolvedTitle ? `title="${resolvedTitle}"` : 'oEmbed unavailable',
+        authMeta?.durationSeconds ? `exactDuration=${authMeta.durationSeconds}s chapters=${authMeta.chapters.length}` : '',
+      ]
+        .filter(Boolean)
+        .join(' | '),
     });
 
     const baseYtCtx: YouTubeContextResult = {
-      title: oembed?.title,
-      author: oembed?.author_name,
+      title: resolvedTitle,
+      author: resolvedAuthor,
       frames: [],
       hasStoryboard: false,
       keyframeCount: 0,
@@ -3502,7 +3653,7 @@ ENGINE SELECTION:
         ownerId: input.ownerId || 'guest',
         sourceType: 'youtube',
         sourceRef: ytUrl.toString(),
-        title: input.title || oembed?.title,
+        title: input.title || resolvedTitle,
         textContent: input.textContent,
       });
 
@@ -3513,11 +3664,14 @@ ENGINE SELECTION:
 
     let nativeResult: ExtractedKnowledgeOutput | null = null;
     try {
+      const adaptiveMaxWindowSec =
+        input.maxSegmentSec ??
+        (authMeta && authMeta.durationSeconds > 5400 ? 420 : 360);
       const finishedJob = await runCheckpointedVideoPipeline<ExtractedKnowledgeOutput>(job, {
+        concurrency: 4,
         segmentOpts: {
-          maxWindowSec: input.maxSegmentSec ?? 360,
+          maxWindowSec: adaptiveMaxWindowSec,
           overlapSec: input.overlapSec ?? 25,
-          maxSegments: 20,
         },
         onProgress: (j) => {
           input.onProgress?.(j.currentStep);
@@ -3527,6 +3681,18 @@ ENGINE SELECTION:
           input.onJobCheckpoint?.(j, seg);
         },
         probeOverview: async (jobSignal) => {
+          if (authMeta && authMeta.durationSeconds > 0) {
+            return {
+              duration_seconds: authMeta.durationSeconds,
+              has_spoken_audio: true,
+              has_chart_demonstrations: true,
+              title_on_screen: authMeta.title || resolvedTitle,
+              chapters: authMeta.chapters,
+              durationMs: authMeta.durationMs,
+              modelUsed: 'youtube-metadata-exact',
+              usage: emptyTokenUsage(),
+            };
+          }
           const mergedSignal = input.signal
             ? AbortSignal.any([jobSignal, input.signal])
             : jobSignal;
@@ -3547,7 +3713,7 @@ ENGINE SELECTION:
             thinkingLevel: 'low',
             timeoutMs: 150_000,
             signal: mergedSignal,
-            videoTitle: input.title || oembed?.title,
+            videoTitle: input.title || resolvedTitle,
             userNotes: input.textContent,
             onStatus: (status, elapsedMs) => {
               input.onProgress?.(

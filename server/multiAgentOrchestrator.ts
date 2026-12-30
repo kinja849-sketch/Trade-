@@ -3,7 +3,11 @@ import type {
   AgentTraceStep,
   BacktestResult,
   ChartControlAction,
+  CognitiveMemoryContext,
+  CognitiveRoutingPlan,
+  ControlledCorrectionProposal,
   ExecutionAssumptions,
+  KnowledgeDocument,
   MarketAnalysisReport,
   OHLCVBar,
   SessionStatusSnapshot,
@@ -18,7 +22,11 @@ import type {
   WorkflowIntentTier,
   WorkflowRun,
 } from '../src/types/trading';
-import { findSymbolMeta } from './marketData';
+import { assembleCognitiveMemory } from './cognitiveMemory';
+import { diagnoseAndProposeCorrection } from './controlledLearning';
+import { routeCognitiveIntent } from './intentRouter';
+import { TRADINGVIEW_SYMBOLS, findSymbolMeta } from './marketData';
+import { operationalizeStrategyForAiAgent } from '../src/lib/aiTradingAgent';
 import {
   classifyRequestIntent,
   invocationsToAgentTrace,
@@ -45,7 +53,9 @@ export interface OrchestratedChatInput {
   marketAnalysis: MarketAnalysisReport;
   bars?: OHLCVBar[];
   activeStrategy: TradingStrategy | null;
+  strategies?: TradingStrategy[];
   traders?: TraderMethodologyProfile[];
+  knowledgeDocs?: KnowledgeDocument[];
   settings: TradingSettings;
   sessionStatus: SessionStatusSnapshot;
   tradesTodayCount: number;
@@ -74,6 +84,9 @@ export interface OrchestratedChatInput {
 export interface OrchestratedChatOutput {
   reply: string;
   intentTier: WorkflowIntentTier;
+  cognitivePlan?: CognitiveRoutingPlan;
+  memoryContext?: CognitiveMemoryContext;
+  correctionProposal?: ControlledCorrectionProposal;
   workflowRun: WorkflowRun;
   agentTrace: AgentTraceStep[];
   chartAction?: ChartControlAction;
@@ -166,9 +179,13 @@ function evaluateAutonomousTradeTicket(input: OrchestratedChatInput): {
 
   const blocks: string[] = [];
   if (input.activeStrategy?.executionRestricted) {
-    blocks.push(
-      `Active strategy "${input.activeStrategy.name}" is execution-restricted due to incomplete source evidence or unresolved rules.`,
-    );
+    const op = operationalizeStrategyForAiAgent(input.activeStrategy, input.timeframe);
+    if (!op.ok) {
+      blocks.push(
+        op.profile.cannotOperationalizeReason ||
+          `Active strategy "${input.activeStrategy.name}" is execution-restricted due to incomplete source evidence or unresolved rules.`,
+      );
+    }
   }
   if (!input.settings.allowedMarkets.includes(targetMeta.market)) {
     blocks.push(`Market "${targetMeta.market}" is disabled in Trading Settings.`);
@@ -273,12 +290,94 @@ function evaluateAutonomousTradeTicket(input: OrchestratedChatInput): {
 export async function runOrchestratedChatTurn(
   input: OrchestratedChatInput,
 ): Promise<OrchestratedChatOutput> {
-  const intent = classifyRequestIntent({
+  const cognitivePlan = routeCognitiveIntent({
     message: input.message,
-    hasActiveStrategy: Boolean(input.activeStrategy),
+    activeStrategy: input.activeStrategy,
+    strategies: input.strategies,
+    traders: input.traders,
+    currentSymbol: input.symbol,
+    currentTimeframe: input.timeframe,
     revisionFromStage: input.revisionFromStage,
     forceFullPipeline: input.forceFullPipeline || Boolean(input.executedBacktest),
+    catalogSymbols: TRADINGVIEW_SYMBOLS,
   });
+
+  const resolvedStrategyForTurn =
+    (cognitivePlan.targetStrategyId && input.strategies?.find((s) => s.id === cognitivePlan.targetStrategyId)) ||
+    input.activeStrategy;
+
+  const memoryContext = assembleCognitiveMemory({
+    query: input.message,
+    targetTraderId: cognitivePlan.targetTraderId,
+    targetTraderName: cognitivePlan.targetTraderName,
+    activeStrategy: resolvedStrategyForTurn,
+    traders: input.traders,
+    strategies: input.strategies,
+    knowledgeDocs: input.knowledgeDocs,
+    symbol: input.symbol,
+    timeframe: input.timeframe,
+    marketAnalysis: input.marketAnalysis,
+    latestBacktest: input.executedBacktest || input.latestBacktest,
+  });
+
+  const intent = classifyRequestIntent({
+    message: input.message,
+    hasActiveStrategy: Boolean(resolvedStrategyForTurn),
+    revisionFromStage:
+      input.revisionFromStage ||
+      (cognitivePlan.taskKind === 'METHODOLOGICAL_CORRECTION' ? cognitivePlan.targetStartStage : undefined),
+    forceFullPipeline: input.forceFullPipeline || Boolean(input.executedBacktest),
+  });
+
+  // Focused clarification gate (Section 4): ask ONLY when essential information is genuinely missing
+  if (
+    cognitivePlan.missingInformation.length > 0 &&
+    cognitivePlan.clarificationPrompt &&
+    !input.executedBacktest &&
+    !input.autonomousRequested
+  ) {
+    const clarifyReply = sanitizePlainText(cognitivePlan.clarificationPrompt);
+    const nowIso = new Date().toISOString();
+    const clarifyRun: WorkflowRun = {
+      id: input.idempotencyKey || `wf-clarify-${Date.now()}`,
+      ownerId: input.ownerId || 'guest',
+      idempotencyKey: input.idempotencyKey || `wf-clarify-${Date.now()}`,
+      intentTier: 'SIMPLE_CONVERSATIONAL',
+      intentReason: cognitivePlan.reason,
+      status: 'BLOCKED',
+      currentStage: '00',
+      targetStartStage: '00',
+      completedStages: [],
+      symbol: input.symbol,
+      timeframe: input.timeframe,
+      cancelRequested: false,
+      artifactFingerprints: {},
+      totalDurationMs: 0,
+      totalTokens: { promptTokens: 0, outputTokens: 0, thoughtTokens: 0, totalTokens: 0, estimated: false },
+      agentInvocations: [],
+      finalReply: clarifyReply,
+      failureReason: `Missing required information: ${cognitivePlan.missingInformation.join(', ')}`,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    return {
+      reply: clarifyReply,
+      intentTier: 'SIMPLE_CONVERSATIONAL',
+      cognitivePlan,
+      memoryContext,
+      workflowRun: clarifyRun,
+      agentTrace: [
+        {
+          agent: 'master_orchestrator',
+          agentLabel: 'Intent & Cognitive Routing Agent',
+          status: 'blocked',
+          finding: clarifyReply,
+          confidence: 'high',
+          deterministicVerified: true,
+        },
+      ],
+    };
+  }
 
   const activeMeta = findSymbolMeta(input.symbol);
   const activeMarketStatus = input.sessionStatus.marketHours?.[activeMeta.market];
@@ -287,13 +386,18 @@ export async function runOrchestratedChatTurn(
     ? `${[detectedLoc.city, detectedLoc.region, detectedLoc.country].filter(Boolean).join(', ') || detectedLoc.timezone}`
     : `${input.settings?.region || 'America/New_York'} (${input.sessionStatus.timezone})`;
 
-  // Tier A: Simple Conversational Route (unless autonomous execution or backtest was triggered)
+  // Tier A: Simple Conversational / Workspace Control / Lightweight Market Analysis Route
   if (
     intent.tier === 'SIMPLE_CONVERSATIONAL' &&
+    cognitivePlan.taskKind !== 'METHODOLOGICAL_CORRECTION' &&
     !input.autonomousRequested &&
     !input.executedBacktest
   ) {
-    input.onProgress?.('Routing to fast conversational assistant...');
+    input.onProgress?.(
+      cognitivePlan.taskKind === 'WORKSPACE_CONTROL'
+        ? 'Applying requested chart navigation...'
+        : 'Routing to fast conversational assistant...',
+    );
     const run = await runSimpleConversationalTurn({
       ownerId: input.ownerId,
       idempotencyKey: input.idempotencyKey,
@@ -301,8 +405,8 @@ export async function runOrchestratedChatTurn(
       history: input.history,
       symbol: input.symbol,
       timeframe: input.timeframe,
-      marketSummary: `${input.marketAnalysis.symbol} ${input.marketAnalysis.timeframe.toUpperCase()} price=${input.marketAnalysis.currentPrice}, trend=${input.marketAnalysis.trend} (${input.marketAnalysis.trendStrength}), 2M_change=${input.marketAnalysis.periodChangePct}%, RSI(14)=${input.marketAnalysis.rsi14}, ATR(14)=${input.marketAnalysis.atr14} (${input.marketAnalysis.atrPct}%), range=${input.marketAnalysis.periodLow}-${input.marketAnalysis.periodHigh}, support=${input.marketAnalysis.supportLevels.slice(0, 2).join('/')}, resistance=${input.marketAnalysis.resistanceLevels.slice(0, 2).join('/')}`,
-      activeStrategy: input.activeStrategy,
+      marketSummary: `${input.marketAnalysis.symbol} ${input.marketAnalysis.timeframe.toUpperCase()} price=${input.marketAnalysis.currentPrice}, trend=${input.marketAnalysis.trend} (${input.marketAnalysis.trendStrength}), 2M_change=${input.marketAnalysis.periodChangePct}%, RSI(14)=${input.marketAnalysis.rsi14}, ATR(14)=${input.marketAnalysis.atr14} (${input.marketAnalysis.atrPct}%), range=${input.marketAnalysis.periodLow}-${input.marketAnalysis.periodHigh}, support=${input.marketAnalysis.supportLevels.slice(0, 2).join('/')}, resistance=${input.marketAnalysis.resistanceLevels.slice(0, 2).join('/')} | Memory: ${memoryContext.summary}`,
+      activeStrategy: resolvedStrategyForTurn,
       traderProfile: input.traderProfile,
       sessionSummary: `Location: ${locationSummary}, Local time: ${input.sessionStatus.localTimeFormatted}, ${activeMeta.market.toUpperCase()} market state: ${activeMarketStatus?.state || 'Unknown'} (${activeMarketStatus?.reason || ''})`,
       adapter: input.adapter,
@@ -311,6 +415,8 @@ export async function runOrchestratedChatTurn(
     return {
       reply: sanitizePlainText(run.finalReply),
       intentTier: run.intentTier,
+      cognitivePlan,
+      memoryContext,
       workflowRun: run,
       agentTrace: invocationsToAgentTrace(run.agentInvocations),
     };
@@ -319,26 +425,40 @@ export async function runOrchestratedChatTurn(
   // Tier B: Trader-Specific Methodology Q&A (strictly isolated to activeStrategy.traderId)
   if (
     intent.tier === 'TRADER_METHODOLOGY_QA' &&
+    cognitivePlan.taskKind !== 'METHODOLOGICAL_CORRECTION' &&
     !input.autonomousRequested &&
     !input.executedBacktest
   ) {
-    const traderLabel = input.activeStrategy?.traderName || 'active trader';
-    input.onProgress?.(`Consulting isolated glossary for ${traderLabel}...`);
+    const traderLabel = resolvedStrategyForTurn?.traderName || cognitivePlan.targetTraderName || 'active trader';
+    input.onProgress?.(`Consulting isolated cognitive memory for ${traderLabel}...`);
     const { workflowRun } = await runTraderMethodologyQaTurn({
       ownerId: input.ownerId,
       idempotencyKey: input.idempotencyKey,
       message: input.message,
-      requestedTerm: intent.requestedTerm,
+      requestedTerm: intent.requestedTerm || cognitivePlan.requestedTerm,
       symbol: input.symbol,
       timeframe: input.timeframe,
-      activeStrategy: input.activeStrategy,
+      activeStrategy: resolvedStrategyForTurn,
       traders: input.traders,
       adapter: input.adapter,
     });
 
+    let finalReply = sanitizePlainText(workflowRun.finalReply);
+    if (memoryContext.contradictions.length > 0) {
+      const cNote = memoryContext.contradictions
+        .map(
+          (c) =>
+            `Memory contradiction flagged for "${c.concept}": approved definition ("${c.approvedDefinition}", ${c.approvedCitation}) was preserved over conflicting supporting passage from "${c.conflictingSource}".`,
+        )
+        .join(' ');
+      finalReply = sanitizePlainText(`${finalReply}\n\n${cNote}`);
+    }
+
     return {
-      reply: sanitizePlainText(workflowRun.finalReply),
+      reply: finalReply,
       intentTier: workflowRun.intentTier,
+      cognitivePlan,
+      memoryContext,
       workflowRun,
       agentTrace: invocationsToAgentTrace(workflowRun.agentInvocations),
     };
@@ -423,9 +543,27 @@ export async function runOrchestratedChatTurn(
     };
   }
 
-  // Tier C: Full Sequential 8-Agent Verification Workflow or Targeted Revision
-  const strategy = input.activeStrategy || buildBaselineStrategy(input.symbol, input.timeframe);
+  // Tier C: Full Sequential 8-Agent Verification Workflow or Targeted Revision / Methodological Correction
+  const strategy = resolvedStrategyForTurn || buildBaselineStrategy(input.symbol, input.timeframe);
+  const correctionProposal =
+    cognitivePlan.taskKind === 'METHODOLOGICAL_CORRECTION' && resolvedStrategyForTurn
+      ? diagnoseAndProposeCorrection({
+          ownerId: input.ownerId || 'guest',
+          strategy: resolvedStrategyForTurn,
+          discrepancyDescription: input.message,
+          proposedCorrectionText: input.message,
+        })
+      : undefined;
   const effectiveAssumptions = input.executedBacktest?.assumptions || input.assumptions;
+  const effectiveRevisionStage =
+    input.revisionFromStage ||
+    (correctionProposal
+      ? correctionProposal.reentryStage
+      : cognitivePlan.taskKind === 'METHODOLOGICAL_CORRECTION'
+        ? cognitivePlan.targetStartStage
+        : intent.tier === 'TARGETED_REVISION'
+          ? intent.targetStartStage
+          : undefined);
   const wfRes = await executeSequentialWorkflowPipeline({
     ownerId: input.ownerId,
     idempotencyKey: input.idempotencyKey,
@@ -440,7 +578,9 @@ export async function runOrchestratedChatTurn(
     traderProfile: input.traderProfile,
     behaviorReport: input.behaviorReport,
     assumptions: effectiveAssumptions,
-    revisionFromStage: input.revisionFromStage || (intent.tier === 'TARGETED_REVISION' ? intent.targetStartStage : undefined),
+    revisionFromStage: effectiveRevisionStage,
+    revisionNote:
+      cognitivePlan.taskKind === 'METHODOLOGICAL_CORRECTION' ? input.message : undefined,
     previousWorkflowRun: input.previousWorkflowRun,
     forceFullPipeline: true,
     onProgress: (step, wfRun) => input.onProgress?.(step, wfRun),
@@ -450,6 +590,16 @@ export async function runOrchestratedChatTurn(
   const agentTrace = invocationsToAgentTrace(wfRes.workflowRun.agentInvocations);
   let reply = wfRes.workflowRun.finalReply;
   let tradeTicket: OrchestratedChatOutput['tradeTicket'] | undefined;
+
+  if (memoryContext.contradictions.length > 0) {
+    const conflictSummary = memoryContext.contradictions
+      .map(
+        (c) =>
+          `Contradiction detected on "${c.concept}": approved definition preserved over "${c.conflictingSource}".`,
+      )
+      .join(' ');
+    reply = `${reply}\n\n${conflictSummary}`.trim();
+  }
 
   if (input.executedBacktest) {
     const bt = input.executedBacktest;
@@ -476,6 +626,9 @@ export async function runOrchestratedChatTurn(
   return {
     reply: sanitizePlainText(reply),
     intentTier: wfRes.workflowRun.intentTier,
+    cognitivePlan,
+    memoryContext,
+    correctionProposal,
     workflowRun: wfRes.workflowRun,
     agentTrace,
     backtestResult: input.executedBacktest || wfRes.backtestResult,

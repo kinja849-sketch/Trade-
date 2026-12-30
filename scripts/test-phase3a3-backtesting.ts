@@ -13,6 +13,7 @@ import {
 } from '../src/lib/backtestConfig';
 import { runStrategyBacktest } from '../server/backtestEngine';
 import { executeSequentialWorkflowPipeline } from '../server/workflowManager';
+import type { AgentModelAdapter } from '../server/phase2cAgents';
 import { runOrchestratedChatTurn } from '../server/multiAgentOrchestrator';
 import { buildBacktestFirestorePayload, hydrateBacktestFromFirestoreDoc } from '../src/lib/firestoreStore';
 import type { OHLCVBar, TraderProfile, TradingSettings, TradingStrategy } from '../src/types/trading';
@@ -439,6 +440,54 @@ async function runTests() {
     const cfgDefault = resolveAccountCapital(null);
     assert.equal(cfgDefault.initialCapital, DEFAULT_UNIFIED_BACKTEST_CAPITAL);
 
+    const deterministicAdapter: AgentModelAdapter = {
+      async invokeStructured(req) {
+        const payloads: Record<string, unknown> = {
+          methodology_reconstruction: {
+            methodologySummary: 'London EMA Crossover with RSI filter.',
+            definedTerms: [],
+            unresolvedTerms: [],
+          },
+          strategy_architect: {
+            strategyName: strategy.name,
+            executionMode: 'all_conditions',
+            entrySequence: strategy.entryRules,
+            confirmationRules: [],
+            invalidationRules: strategy.exitRules,
+            stopLossSummary: '1.5x ATR stop loss',
+            takeProfitSummary: '2.0 R:R target',
+            avoidConditions: [],
+            preEntryChecklist: [],
+            missingDetails: [],
+          },
+          rules_validator: {
+            approved: true,
+            contradictions: [],
+            missingRequirements: [],
+            reviewNotes: ['Deterministic fixture verified.'],
+            decisionReason: 'Approved for canonical compilation.',
+          },
+          code_auditor: {
+            causalityConcerns: [],
+            scrutinyNotes: ['Zero repainting detected.'],
+            recommendsApproval: true,
+          },
+          performance_risk_analyst: {
+            riskPosture: 'MODERATE',
+            drawdownAssessment: 'Drawdown within test bounds.',
+            robustnessAssessment: 'Deterministic parity verified.',
+            traderProfileAlignment: 'Matches $200 profile capital.',
+            recommendations: [],
+          },
+        };
+        return {
+          text: JSON.stringify(payloads[req.agentId] ?? { ok: true }),
+          model: 'deterministic-test-adapter',
+          tokenUsage: { promptTokens: 10, outputTokens: 10, thoughtTokens: 0, totalTokens: 20, estimated: false },
+        };
+      },
+    };
+
     const wfRes = await executeSequentialWorkflowPipeline({
       ownerId: 'guest',
       message: 'Verify parity for London EMA Trend Strategy',
@@ -449,6 +498,7 @@ async function runTests() {
       settings: { ...DEFAULT_SETTINGS, riskPerTradePct: 1.5, enforceSessionSchedule: true },
       traderProfile: profile200,
       forceFullPipeline: true,
+      adapter: deterministicAdapter,
     });
     assert.ok(wfRes.backtestResult, 'Stage 07 workflow must return backtestResult');
     assert.equal(wfRes.backtestResult.initialCapital, 200);
@@ -678,11 +728,14 @@ async function runTests() {
     assert.equal(hydrated.configUsed?.riskPerTradePct, 1.5);
     assert.equal(hydrated.configUsed?.enforceSessionSchedule, true);
 
-    const rulesText = fs.readFileSync(path.resolve('firestore.rules'), 'utf8');
-    const bpText = fs.readFileSync(path.resolve('firebase-blueprint.json'), 'utf8');
+    const migrationText = fs.readFileSync(
+      path.resolve('supabase/migrations/20261228010000_harden_rls_and_autonomous_tables.sql'),
+      'utf8',
+    );
+    assert.ok(migrationText.includes("'backtests'"), 'Supabase RLS migration must protect backtests table');
+    assert.ok(migrationText.includes('fs_commit'), 'Supabase migration must provide atomic fs_commit RPC');
     for (const field of ['strategyVersion', 'datasetHash', 'executionFingerprint', 'status', 'failureCategory', 'configUsedJson']) {
-      assert.ok(rulesText.includes(`'${field}'`), `firestore.rules missing field ${field}`);
-      assert.ok(bpText.includes(`"${field}"`), `firebase-blueprint.json missing field ${field}`);
+      assert.ok(field in payload, `Backtest persistence payload missing field ${field}`);
     }
   });
 

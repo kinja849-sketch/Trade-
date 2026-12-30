@@ -2,13 +2,21 @@ import type {
   BacktestConfigSnapshot,
   BacktestResult,
   ExecutionAssumptions,
+  ForexFactoryEvent,
   HtfDataStatus,
   IndicatorOverlayData,
   OHLCVBar,
   Timeframe,
   TradingSessionId,
   TradingStrategy,
+  TrailingStopConfig,
 } from '../src/types/trading';
+import {
+  evaluateAiAgentCausalTimeline,
+  extractAiAgentRegulations,
+  operationalizeStrategyForAiAgent,
+} from '../src/lib/aiTradingAgent';
+import { getForexFactoryEventsForQuery } from './forexFactoryService';
 import {
   computeBacktestExecutionFingerprint,
   computeIsomorphicDatasetIdentity,
@@ -18,8 +26,12 @@ import {
 import {
   buildCanonicalStrategyIR,
   computeCodeFingerprint,
+  evaluateCanonicalSignalsAcrossBars,
   executeCanonicalBacktest,
   normalizeMintick,
+  pineAtr,
+  roundNum,
+  simulateOrdersFromSignals,
 } from '../src/lib/canonicalStrategyIR';
 import {
   TIMEFRAME_SECONDS,
@@ -84,6 +96,14 @@ export interface RunBacktestInput {
   configSourceOfTruth?: BacktestConfigSnapshot['sourceOfTruth'];
   barsOverride?: OHLCVBar[];
   htfBarsOverride?: OHLCVBar[] | null;
+  /** When true, transparently operationalizes video/document strategies with documented rules & enforces avoid regulations + Forex Factory news */
+  useAiAgentMode?: boolean;
+  /** Optional causal trailing stop configuration */
+  trailingStop?: TrailingStopConfig;
+  /** Optional preloaded Forex Factory calendar events override (useful in tests/replay parity) */
+  newsEventsOverride?: ForexFactoryEvent[];
+  /** Disable Forex Factory news guard explicitly if requested */
+  enforceNewsGuard?: boolean;
 }
 
 /**
@@ -109,7 +129,24 @@ export async function runStrategyBacktest(input: RunBacktestInput): Promise<Back
     configSourceOfTruth,
     barsOverride,
     htfBarsOverride,
+    useAiAgentMode = false,
+    trailingStop,
+    newsEventsOverride,
+    enforceNewsGuard = true,
   } = input;
+
+  // When AI Agent mode is enabled, operationalize documented video/chart strategies cleanly
+  // (still strictly refuses thumbnail_only / metadata_only / zero-rule strategies!).
+  let effectiveStrategy = strategy;
+  let aiOperationalCalibrations: string[] = [];
+  if (useAiAgentMode) {
+    const op = operationalizeStrategyForAiAgent(strategy, timeframe);
+    if (op.ok) {
+      effectiveStrategy = op.resolvedStrategy;
+      aiOperationalCalibrations = op.profile.calibrationsApplied;
+    }
+  }
+  const activeRegulations = extractAiAgentRegulations(effectiveStrategy);
 
   const { meta, bars, dataSource } = barsOverride
     ? {
@@ -123,7 +160,7 @@ export async function runStrategyBacktest(input: RunBacktestInput): Promise<Back
   const mintick = normalizeMintick(pricescale);
 
   const unifiedConfig = resolveUnifiedBacktestConfig({
-    strategy,
+    strategy: effectiveStrategy,
     overrides: {
       initialCapital,
       riskPerTradePct,
@@ -138,13 +175,14 @@ export async function runStrategyBacktest(input: RunBacktestInput): Promise<Back
         pricescale,
         mintick,
         ...executionAssumptions,
+        ...(trailingStop ? { trailingStop } : {}),
       },
     },
   });
 
   const datasetIdentity = computeIsomorphicDatasetIdentity(bars);
   const executionFingerprint = computeBacktestExecutionFingerprint({
-    strategy,
+    strategy: effectiveStrategy,
     symbol: meta.symbol,
     timeframe,
     bars,
@@ -152,8 +190,8 @@ export async function runStrategyBacktest(input: RunBacktestInput): Promise<Back
     config: unifiedConfig.snapshot,
   });
 
-  const hierarchy = resolveTraderTimeframeHierarchy(strategy, timeframe);
-  const eligibility = validateBacktestEligibility(strategy, timeframe);
+  const hierarchy = resolveTraderTimeframeHierarchy(effectiveStrategy, timeframe);
+  const eligibility = validateBacktestEligibility(effectiveStrategy, timeframe);
 
   const startSec = startDate ? Math.floor(Date.parse(`${startDate}T00:00:00Z`) / 1000) : null;
   const endSec = endDate ? Math.floor(Date.parse(`${endDate}T23:59:59Z`) / 1000) : null;
@@ -280,11 +318,11 @@ export async function runStrategyBacktest(input: RunBacktestInput): Promise<Back
   const mtfAnalysis = analyzeHierarchicalMarketStructure(bars, {
     executionTimeframe: timeframe,
     htfBars,
-    strategy,
+    strategy: effectiveStrategy,
   });
 
   const ir = buildCanonicalStrategyIR(
-    { ...strategy, timeframe: timeframe || strategy.timeframe },
+    { ...effectiveStrategy, timeframe: timeframe || effectiveStrategy.timeframe },
     { assumptions: unifiedConfig.assumptions },
   );
 
@@ -410,11 +448,153 @@ export async function runStrategyBacktest(input: RunBacktestInput): Promise<Back
     };
   }
 
-  const result = executeCanonicalBacktest(bars, ir, meta.symbol, {
-    startDate,
-    endDate,
-    dataSource,
-  });
+  let result: BacktestResult;
+  let regulationFilteredCount = 0;
+  let newsFilteredCount = 0;
+  const regulationSkipSamples: string[] = [];
+  const signalComprehensionByTime = new Map<
+    number,
+    import('../src/lib/aiTradingAgent').CausalAiAgentSignalEntry
+  >();
+
+  if (useAiAgentMode && activeRegulations.activeRegulationDescriptions.length > 0) {
+    // AI Agent comprehension & regulation-enforced backtest:
+    // Uses the EXACT same unified causal engine as Live Bar Replay & Auto-Trade,
+    // strictly enforcing every documented video/document rule, avoid regulation, AND Forex Factory major news!
+    const newsEvents =
+      newsEventsOverride ??
+      (
+        await getForexFactoryEventsForQuery({
+          symbol: meta.symbol,
+          startDate: startDate || availableStartIso,
+          endDate: endDate || availableEndIso,
+          tryLiveSync: !barsOverride,
+        })
+      ).events;
+
+    const decimals = Math.max(0, Math.min(6, Math.round(Math.log10(Math.max(1, pricescale)))));
+    const timeline = evaluateAiAgentCausalTimeline({
+      bars,
+      htfBars,
+      strategy: effectiveStrategy,
+      symbol: meta.symbol,
+      timeframe,
+      accountCapital: unifiedConfig.initialCapital,
+      riskPct: unifiedConfig.riskPerTradePct,
+      decimals,
+      assumptions: unifiedConfig.assumptions,
+      newsEvents,
+      enforceNewsGuard,
+      startSec,
+      endSec,
+    });
+
+    const filteredSigMap = new Map<
+      number,
+      { side: 'LONG' | 'SHORT'; stopLoss: number; takeProfit: number; reason: string }
+    >();
+
+    if (!('blocked' in timeline)) {
+      regulationFilteredCount = timeline.rejectedByRegulationsCount;
+      newsFilteredCount = timeline.rejectedByNewsCount;
+      regulationSkipSamples.push(...timeline.rejectionSamples.slice(0, 4));
+      for (const sig of timeline.signals) {
+        filteredSigMap.set(sig.barIndex, {
+          side: sig.side,
+          stopLoss: sig.stopLoss,
+          takeProfit: sig.takeProfit,
+          reason: sig.reason,
+        });
+        signalComprehensionByTime.set(sig.barTime, sig);
+      }
+    }
+
+    const sim = simulateOrdersFromSignals(bars, filteredSigMap, ir.assumptions, {
+      startSec,
+      endSec,
+      timeframe: ir.timeframe,
+    });
+    const winning = sim.trades.filter((t) => t.pnl > 0);
+    const losing = sim.trades.filter((t) => t.pnl <= 0);
+    const sessionStats = (sid: TradingSessionId | 'off_hours') => {
+      const sub = sim.trades.filter((t) => t.session === sid);
+      const wins = sub.filter((t) => t.pnl > 0).length;
+      return {
+        trades: sub.length,
+        winRate: sub.length ? roundNum((wins / sub.length) * 100, 1) : 0,
+        pnl: roundNum(sub.reduce((s, t) => s + t.pnl, 0), 2),
+      };
+    };
+    const wStart = windowBars.length > 0 ? new Date(windowBars[0].time * 1000).toISOString().slice(0, 10) : undefined;
+    const wEnd = windowBars.length > 0 ? new Date(windowBars[windowBars.length - 1].time * 1000).toISOString().slice(0, 10) : undefined;
+    const rangeLabel = wStart && wEnd ? `${wStart} to ${wEnd}` : 'the selected window';
+    const filterNote =
+      regulationFilteredCount > 0
+        ? ` (${regulationFilteredCount} counter-rule setup${regulationFilteredCount === 1 ? '' : 's'} filtered${newsFilteredCount > 0 ? `, including ${newsFilteredCount} Forex Factory Red-Folder news blackout` : ''})`
+        : '';
+    let verdict: BacktestResult['verdict'] = 'NEEDS_REFINEMENT';
+    let verdictReason =
+      sim.trades.length === 0
+        ? `No setups satisfied all stipulated document/video rules & Forex Factory news guardrails across ${rangeLabel}${filterNote}.`
+        : `Evaluated ${rangeLabel}: ${sim.winRate}% win rate, ${sim.totalReturnPct >= 0 ? '+' : ''}${sim.totalReturnPct}% return, PF ${sim.profitFactor}${filterNote}.`;
+    if (sim.trades.length >= 4 && sim.profitFactor >= 1.35 && sim.totalReturnPct > 0 && sim.maxDrawdownPct < 15) {
+      verdict = 'RELIABLE';
+      verdictReason = `Strong edge over ${rangeLabel}: ${sim.winRate}% win rate, +${sim.totalReturnPct}% return, PF ${sim.profitFactor}, $${sim.expectancyDollar}/trade expectancy${filterNote}.`;
+    } else if (sim.trades.length >= 2 && (sim.profitFactor >= 1.0 || sim.totalReturnPct >= 0)) {
+      verdict = 'MODERATE';
+      verdictReason = `Moderate edge over ${rangeLabel}: ${sim.winRate}% win rate, ${sim.totalReturnPct >= 0 ? '+' : ''}${sim.totalReturnPct}% return, PF ${sim.profitFactor}${filterNote}.`;
+    }
+
+    result = {
+      id: `bt-${Date.now()}`,
+      strategyId: ir.strategyId,
+      strategyName: ir.strategyName,
+      symbol: meta.symbol,
+      timeframe: ir.timeframe,
+      initialCapital: ir.assumptions.initialCapital,
+      finalEquity: sim.finalEquity,
+      totalReturnPct: sim.totalReturnPct,
+      winRate: sim.winRate,
+      profitFactor: sim.profitFactor,
+      maxDrawdownPct: sim.maxDrawdownPct,
+      sharpeRatio: sim.sharpeRatio,
+      expectancyDollar: sim.expectancyDollar,
+      totalTrades: sim.trades.length,
+      winningTrades: winning.length,
+      losingTrades: losing.length,
+      verdict,
+      verdictReason,
+      sessionRespect: Boolean(ir.assumptions.enforceSessionSchedule),
+      maxTradesPerDay: ir.assumptions.maxTradesPerDay ?? 5,
+      skippedBySession: sim.skippedBySession,
+      skippedByDailyCap: sim.skippedByDailyCap,
+      sessionBreakdown: {
+        asian: sessionStats('asian'),
+        london: sessionStats('london'),
+        new_york: sessionStats('new_york'),
+        off_hours: sessionStats('off_hours'),
+      },
+      windowStart: wStart,
+      windowEnd: wEnd,
+      barsEvaluated: windowBars.length,
+      dataSource,
+      equityCurve: sim.equityCurve,
+      trades: sim.trades,
+      createdAt: new Date().toISOString(),
+      status: 'COMPLETED',
+      irVersion: ir.irVersion,
+      specFingerprint: ir.specFingerprint,
+      assumptions: ir.assumptions,
+      totalCommission: sim.totalCommission,
+      profitFactorNote: sim.profitFactorNote,
+    };
+  } else {
+    result = executeCanonicalBacktest(bars, ir, meta.symbol, {
+      startDate,
+      endDate,
+      dataSource,
+    });
+  }
 
   // Enrich every executed trade with causal MTF context, risk metrics & explainability
   const defaultCitation =
@@ -452,26 +632,39 @@ export async function runStrategyBacktest(input: RunBacktestInput): Promise<Back
     const ltfConfirmText = recentConfirm
       ? `${recentConfirm.kind} (${recentConfirm.tier})`
       : trade.signalRule;
-    const explanation = [
-      `${trade.side} executed at ${trade.entryPrice}.`,
-      `HTF (${hierarchy.biasTimeframe.toUpperCase()}) bias: ${htfBiasLabel}.`,
-      qualifyingZone ? `Zone: ${qualifyingZone.label} (${qualifyingZone.originRule}).` : 'Direct canonical rule trigger.',
-      `Confirmation: ${ltfConfirmText}.`,
-      plannedRr ? `Risk $${riskAmount} · Planned 1:${plannedRr} R:R.` : `Risk $${riskAmount}.`,
-    ].join(' ');
+
+    // Match comprehension ledger from causal timeline (next_bar_open enters 1 bar after signal bar)
+    const matchedTimelineSig =
+      signalComprehensionByTime.get(trade.entryTime) ??
+      Array.from(signalComprehensionByTime.values()).find(
+        (s) => Math.abs(trade.entryTime - s.barTime) <= (TIMEFRAME_SECONDS[timeframe] ?? 3600) * 2,
+      );
+
+    const explanation =
+      matchedTimelineSig?.comprehension.summary ||
+      [
+        `${trade.side} executed at ${trade.entryPrice}.`,
+        `HTF (${hierarchy.biasTimeframe.toUpperCase()}) bias: ${htfBiasLabel}.`,
+        qualifyingZone ? `Zone: ${qualifyingZone.label} (${qualifyingZone.originRule}).` : 'Direct canonical rule trigger.',
+        `Confirmation: ${ltfConfirmText}.`,
+        plannedRr ? `Risk $${riskAmount} · Planned 1:${plannedRr} R:R.` : `Risk $${riskAmount}.`,
+      ].join(' ');
 
     return {
       ...trade,
       riskAmount,
       plannedRr,
       htfBiasAtEntry: snap.htfBias,
-      zoneId: qualifyingZone?.id,
-      zoneLabel: qualifyingZone?.label,
+      zoneId: matchedTimelineSig?.matchedZone?.id || qualifyingZone?.id,
+      zoneLabel: matchedTimelineSig?.matchedZone?.label || qualifyingZone?.label,
       ltfConfirmation: ltfConfirmText,
       entrySequence: trade.signalRule,
-      sourceCitation: qualifyingZone?.sourceCitation || defaultCitation,
+      sourceCitation:
+        matchedTimelineSig?.sourceCitations[0] || qualifyingZone?.sourceCitation || defaultCitation,
       isOpen: trade.exitReason === 'END_OF_WINDOW',
       explanation,
+      comprehension: matchedTimelineSig?.comprehension,
+      newsContext: matchedTimelineSig?.newsContext,
     };
   });
 
@@ -490,6 +683,16 @@ export async function runStrategyBacktest(input: RunBacktestInput): Promise<Back
   }
   if (coverageNote) {
     rejectedEntryConditions.push(coverageNote);
+  }
+  if (regulationFilteredCount > 0) {
+    rejectedEntryConditions.push(
+      `AI Rule Guard filtered ${regulationFilteredCount} candidate setup(s) violating video/chart avoid regulations${regulationSkipSamples.length > 0 ? ` (e.g. ${regulationSkipSamples[0]})` : ''}.`,
+    );
+  }
+  if (aiOperationalCalibrations.length > 0) {
+    rejectedEntryConditions.push(
+      `AI Operational Calibrations: ${aiOperationalCalibrations.join(' ')}`,
+    );
   }
 
   result.strategyVersion = strategy.strategyVersion ?? 1;

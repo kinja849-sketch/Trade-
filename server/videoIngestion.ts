@@ -82,6 +82,18 @@ export interface SegmentEvidencePayload {
   usage: IngestionTokenUsage;
 }
 
+export interface ChapterKnowledgeSummary {
+  chapterIndex: number;
+  startSec: number;
+  endSec: number;
+  topic: string;
+  segmentIndices: number[];
+  summary: string;
+  definedConcepts: string[];
+  keyRules: string[];
+  crossChapterLinks: string[];
+}
+
 export interface ConsolidatedVideoEvidence {
   totalDurationSec: number;
   segmentsPlanned: number;
@@ -90,6 +102,7 @@ export interface ConsolidatedVideoEvidence {
   segmentCoveragePct: number;
   completeCoverage: boolean;
   summaries: Array<{ label: string; startSec: number; endSec: number; summary: string }>;
+  chapterSummaries: ChapterKnowledgeSummary[];
   audiovisual_observations: AudiovisualObservation[];
   rules: SegmentRuleItem[];
   golden_examples: SegmentGoldenExample[];
@@ -414,7 +427,15 @@ export async function createBackgroundInteractionWithPolling(
           throw new Error(errPayload);
         }
 
-        const outputText = typeof rawRes?.output_text === 'string' ? rawRes.output_text : undefined;
+        let outputText = typeof rawRes?.output_text === 'string' ? rawRes.output_text : undefined;
+        if (!outputText && Array.isArray(rawRes?.outputs)) {
+          const joined = (rawRes.outputs as Array<{ type?: string; text?: string }>)
+            .filter((o) => o && typeof o.text === 'string' && o.text.trim().length > 0)
+            .map((o) => String(o.text))
+            .join('\n')
+            .trim();
+          if (joined) outputText = joined;
+        }
         return {
           id: activeInteractionId ?? (typeof rawRes?.id === 'string' ? rawRes.id : undefined),
           status,
@@ -689,7 +710,12 @@ export function segmentTimelineWindows(
   const maxWindowSec = Math.max(60, opts.maxWindowSec ?? 360);
   const minWindowSec = Math.max(30, Math.min(maxWindowSec / 2, opts.minWindowSec ?? 90));
   const overlapSec = Math.max(0, Math.min(60, opts.overlapSec ?? 25));
-  const maxSegments = Math.max(1, opts.maxSegments ?? 24);
+  // Do NOT impose a fixed default segment cap that progressively degrades long-form (4h-6h) detail.
+  // Only compress if the caller explicitly requests a finite positive maxSegments limit.
+  const explicitMaxSegments =
+    typeof opts.maxSegments === 'number' && Number.isFinite(opts.maxSegments) && opts.maxSegments > 0
+      ? Math.max(1, Math.round(opts.maxSegments))
+      : null;
 
   if (safeDuration <= maxWindowSec + 30) {
     return [
@@ -759,18 +785,20 @@ export function segmentTimelineWindows(
     }
   }
 
-  // Respect maxSegments cap by merging adjacent windows proportionally if needed (never dropping tail coverage!)
+  // Only merge adjacent windows when an explicit maxSegments cap was requested by the caller
   let merged = rawRanges.slice();
-  while (merged.length > maxSegments) {
-    const next: Array<{ startSec: number; endSec: number }> = [];
-    for (let i = 0; i < merged.length; i += 2) {
-      if (i + 1 < merged.length) {
-        next.push({ startSec: merged[i].startSec, endSec: merged[i + 1].endSec });
-      } else {
-        next.push(merged[i]);
+  if (explicitMaxSegments !== null) {
+    while (merged.length > explicitMaxSegments) {
+      const next: Array<{ startSec: number; endSec: number }> = [];
+      for (let i = 0; i < merged.length; i += 2) {
+        if (i + 1 < merged.length) {
+          next.push({ startSec: merged[i].startSec, endSec: merged[i + 1].endSec });
+        } else {
+          next.push(merged[i]);
+        }
       }
+      merged = next;
     }
-    merged = next;
   }
 
   return merged.map((range, idx) => {
@@ -984,8 +1012,136 @@ function extractRrRatios(text: string): string[] {
   return matches.map((m) => m.replace(/\s+/g, ''));
 }
 
+function buildChapterKnowledgeSummaries(
+  ordered: SegmentEvidencePayload[],
+  totalDurationSec: number,
+  chapters: VideoChapter[] = [],
+): ChapterKnowledgeSummary[] {
+  if (ordered.length === 0) return [];
+
+  const validChapters = chapters
+    .filter((c) => c.end_sec > c.start_sec && c.start_sec < totalDurationSec)
+    .map((c) => ({
+      start_sec: Math.max(0, c.start_sec),
+      end_sec: Math.min(totalDurationSec, c.end_sec),
+      topic: c.topic || 'Section',
+    }))
+    .sort((a, b) => a.start_sec - b.start_sec);
+
+  // Build chapter buckets: use explicit chapters when present, else ~30m macro-chapters for long courses
+  const buckets: Array<{ startSec: number; endSec: number; topic: string; segments: SegmentEvidencePayload[] }> = [];
+  if (validChapters.length >= 2) {
+    for (const ch of validChapters) {
+      const segs = ordered.filter((s) => s.window.endSec > ch.start_sec && s.window.startSec < ch.end_sec);
+      if (segs.length > 0) {
+        buckets.push({
+          startSec: ch.start_sec,
+          endSec: ch.end_sec,
+          topic: ch.topic,
+          segments: segs,
+        });
+      }
+    }
+  } else {
+    const macroSpanSec = totalDurationSec > 3600 ? 1800 : 900; // 30m macro-chapters for >1h courses, 15m otherwise
+    let curStart = ordered[0].window.startSec;
+    let curSegs: SegmentEvidencePayload[] = [];
+    for (const seg of ordered) {
+      if (curSegs.length > 0 && seg.window.endSec - curStart > macroSpanSec) {
+        const lastEnd = curSegs[curSegs.length - 1].window.endSec;
+        buckets.push({
+          startSec: curStart,
+          endSec: lastEnd,
+          topic:
+            curSegs[0].window.chapterTopics[0] ||
+            `Part ${buckets.length + 1} (${formatSecondsMmSs(curStart)}-${formatSecondsMmSs(lastEnd)})`,
+          segments: curSegs,
+        });
+        curStart = seg.window.startSec;
+        curSegs = [seg];
+      } else {
+        curSegs.push(seg);
+      }
+    }
+    if (curSegs.length > 0) {
+      const lastEnd = curSegs[curSegs.length - 1].window.endSec;
+      buckets.push({
+        startSec: curStart,
+        endSec: lastEnd,
+        topic:
+          curSegs[0].window.chapterTopics[0] ||
+          `Part ${buckets.length + 1} (${formatSecondsMmSs(curStart)}-${formatSecondsMmSs(lastEnd)})`,
+        segments: curSegs,
+      });
+    }
+  }
+
+  // Track concepts introduced in earlier chapters so later applications/modifications stay linked
+  const introducedConcepts = new Map<string, { display: string; chapterIndex: number; topic: string }>();
+  const out: ChapterKnowledgeSummary[] = [];
+
+  buckets.forEach((b, chapterIdx) => {
+    const conceptSet = new Map<string, string>();
+    const ruleSet = new Map<string, string>();
+    const crossLinks = new Set<string>();
+    const summaryParts: string[] = [];
+
+    for (const seg of b.segments) {
+      if (seg.segment_summary) summaryParts.push(seg.segment_summary);
+      for (const r of seg.rules) {
+        const ruleKey = normalizeForDedup(r.description);
+        if (ruleKey && !ruleSet.has(ruleKey)) {
+          ruleSet.set(ruleKey, `[${r.source_citation}] ${r.description}`);
+        }
+        if (r.concept) {
+          const normConcept = normalizeForDedup(r.concept);
+          if (normConcept.length >= 2) {
+            conceptSet.set(normConcept, r.concept.trim());
+          }
+        }
+      }
+    }
+
+    const chapterCorpus = normalizeForDedup(
+      `${summaryParts.join(' ')} ${Array.from(ruleSet.values()).join(' ')}`,
+    );
+
+    // Detect references to concepts established in earlier chapters
+    for (const [normConcept, origin] of introducedConcepts.entries()) {
+      if (normConcept.length < 3) continue;
+      const padded = ` ${chapterCorpus} `;
+      if (padded.includes(` ${normConcept} `)) {
+        crossLinks.add(
+          `Applies/revisits "${origin.display}" (introduced in Chapter ${origin.chapterIndex + 1}: ${origin.topic})`,
+        );
+      }
+    }
+
+    for (const [normConcept, display] of conceptSet.entries()) {
+      if (!introducedConcepts.has(normConcept)) {
+        introducedConcepts.set(normConcept, { display, chapterIndex: chapterIdx, topic: b.topic });
+      }
+    }
+
+    out.push({
+      chapterIndex: chapterIdx,
+      startSec: b.startSec,
+      endSec: b.endSec,
+      topic: b.topic,
+      segmentIndices: Array.from(new Set(b.segments.map((s) => s.window.index))).sort((a, c) => a - c),
+      summary: summaryParts.join(' ').slice(0, 900),
+      definedConcepts: Array.from(conceptSet.values()).slice(0, 12),
+      keyRules: Array.from(ruleSet.values()).slice(0, 12),
+      crossChapterLinks: Array.from(crossLinks).slice(0, 8),
+    });
+  });
+
+  return out;
+}
+
 /**
  * Pure deterministic consolidation of chronological video segment evidence.
+ * Combines segment-level findings into chapter-level knowledge and then full methodology evidence.
  * Preserves order, deduplicates overlapping rules/definitions, and EXPLICITLY flags
  * contradictions or multiple strategy variants instead of silently overwriting.
  */
@@ -993,6 +1149,7 @@ export function consolidateSegmentEvidence(
   completedSegments: SegmentEvidencePayload[],
   plannedWindows: IngestionSegmentWindow[],
   totalDurationSec: number,
+  chapters: VideoChapter[] = [],
 ): ConsolidatedVideoEvidence {
   const ordered = completedSegments.slice().sort((a, b) => a.window.startSec - b.window.startSec);
   const completedIdxSet = new Set(ordered.map((s) => s.window.index));
@@ -1174,6 +1331,8 @@ export function consolidateSegmentEvidence(
     apiCalls += seg.attempts;
   }
 
+  const chapterSummaries = buildChapterKnowledgeSummaries(ordered, totalDurationSec, chapters);
+
   return {
     totalDurationSec,
     segmentsPlanned: plannedWindows.length,
@@ -1182,6 +1341,7 @@ export function consolidateSegmentEvidence(
     segmentCoveragePct,
     completeCoverage: failedSegmentIndices.length === 0 && segmentCoveragePct >= 80,
     summaries,
+    chapterSummaries,
     audiovisual_observations,
     rules,
     golden_examples,
@@ -1202,6 +1362,24 @@ export function formatConsolidatedEvidenceForCompiler(consolidated: Consolidated
   );
   if (consolidated.detected_model_variants.length > 0) {
     sections.push(`MODEL VARIANTS TAUGHT: ${consolidated.detected_model_variants.join(' | ')}`);
+  }
+  if (consolidated.chapterSummaries && consolidated.chapterSummaries.length > 0) {
+    sections.push(
+      `=== HIERARCHICAL CHAPTER-LEVEL KNOWLEDGE ===\n${consolidated.chapterSummaries
+        .map((ch) => {
+          const lines = [
+            `[Chapter ${ch.chapterIndex + 1}: ${ch.topic} (${formatSecondsMmSs(ch.startSec)}-${formatSecondsMmSs(ch.endSec)})] ${ch.summary}`,
+          ];
+          if (ch.definedConcepts.length > 0) {
+            lines.push(`  Concepts: ${ch.definedConcepts.join(', ')}`);
+          }
+          if (ch.crossChapterLinks.length > 0) {
+            lines.push(`  Cross-chapter links: ${ch.crossChapterLinks.join('; ')}`);
+          }
+          return lines.join('\n');
+        })
+        .join('\n')}`,
+    );
   }
   if (consolidated.summaries.length > 0) {
     sections.push(
@@ -1837,79 +2015,114 @@ export async function runCheckpointedVideoPipeline<TResult>(
       emit();
     }
 
-    // Stage 3: Per-segment audiovisual extraction (skip already-completed checkpoints & lock per segment!)
+    // Stage 3: Per-segment audiovisual extraction (skip already-completed checkpoints, lock per segment, bounded concurrency)
     const planned = job.checkpoints.plannedWindows;
+    const workerCount = Math.max(1, Math.min(6, Math.round(callbacks.concurrency ?? 1)));
     job.status = 'analyzing_segments';
-    job.currentStep = `Analyzing ${planned.length} video segment(s)...`;
+    job.currentStep = `Analyzing ${planned.length} video segment(s)${workerCount > 1 ? ` (${workerCount} parallel workers)` : ''}...`;
     emit();
 
     const pending = planned.filter((w) => !job.checkpoints.completedSegments[w.index]);
-    for (const window of pending) {
-      throwIfAborted(ctrl.signal);
-      const segLockKey = `${job.id}:${window.index}`;
-      if (activeSegmentLocks.has(segLockKey) || job.checkpoints.completedSegments[window.index]) {
-        continue;
-      }
-      activeSegmentLocks.add(segLockKey);
-      const completedCount = Object.keys(job.checkpoints.completedSegments).length;
-      job.progressPct = 15 + Math.round((completedCount / Math.max(1, planned.length)) * 65);
-      job.currentStep = `Studying ${window.label} (${completedCount + 1}/${planned.length})...`;
-      emit();
+    let cursor = 0;
+    let trimmedAtIndex: number | null = null;
+    let abortErr: unknown = null;
 
-      try {
-        const seg = await callbacks.analyzeSegment(window, ctrl.signal);
-        job.checkpoints.completedSegments[window.index] = seg;
-        delete job.checkpoints.failedSegments[window.index];
-        job.metrics.apiCalls += seg.attempts;
-        job.metrics.retries += Math.max(0, seg.attempts - 1);
-        job.metrics.tokens = addTokenUsage(job.metrics.tokens, seg.usage);
-        job.metrics.segmentDurationsMs[window.index] = seg.durationMs;
-        emit();
-        callbacks.onSegmentCompleted?.(job, seg);
-      } catch (err) {
-        if (isAbortError(err)) {
-          throw err;
+    const runWorker = async () => {
+      while (!abortErr) {
+        if (ctrl.signal.aborted) {
+          const e = new Error('INGESTION_CANCELLED');
+          e.name = 'AbortError';
+          abortErr = e;
+          return;
         }
-        // If a trailing window starts past real EOF after earlier segment(s) succeeded, trim phantom tail cleanly
-        if (
-          window.index > 0 &&
-          Object.keys(job.checkpoints.completedSegments).length > 0 &&
-          isMediaOutOfRangeError(err)
-        ) {
-          const prevEnd = Math.max(
-            ...Object.values(job.checkpoints.completedSegments).map((s) => {
-              const obsMax = Math.max(
-                0,
-                ...s.audiovisual_observations
-                  .map((o) => parseTimestampToSeconds(o.timestamp))
-                  .filter((n) => n < Number.MAX_SAFE_INTEGER),
-              );
-              return Math.max(obsMax, s.window.startSec + 30);
-            }),
-          );
-          const trimmedDuration = Math.min(overview.duration_seconds, Math.max(prevEnd, window.startSec));
-          job.checkpoints.plannedWindows = job.checkpoints.plannedWindows.filter((w) => w.index < window.index);
-          overview.duration_seconds = trimmedDuration;
-          job.checkpoints.fallbackAttempts.push({
-            mechanism: 'eof_tail_trim',
-            attempted: true,
-            succeeded: true,
-            durationMs: 0,
-            note: `Trimmed phantom trailing segment ${window.label}; inferred real EOF ~${formatSecondsMmSs(trimmedDuration)}`,
-          });
+        const idx = cursor++;
+        if (idx >= pending.length) return;
+        const window = pending[idx];
+        if (trimmedAtIndex !== null && window.index >= trimmedAtIndex) return;
+
+        const segLockKey = `${job.id}:${window.index}`;
+        if (activeSegmentLocks.has(segLockKey) || job.checkpoints.completedSegments[window.index]) {
+          continue;
+        }
+        activeSegmentLocks.add(segLockKey);
+        const completedCount = Object.keys(job.checkpoints.completedSegments).length;
+        job.progressPct = 15 + Math.round((completedCount / Math.max(1, job.checkpoints.plannedWindows.length)) * 65);
+        job.currentStep = `Studying ${window.label} (${completedCount + 1}/${job.checkpoints.plannedWindows.length})...`;
+        emit();
+
+        try {
+          const seg = await callbacks.analyzeSegment(window, ctrl.signal);
+          job.checkpoints.completedSegments[window.index] = seg;
+          delete job.checkpoints.failedSegments[window.index];
+          job.metrics.apiCalls += seg.attempts;
+          job.metrics.retries += Math.max(0, seg.attempts - 1);
+          job.metrics.tokens = addTokenUsage(job.metrics.tokens, seg.usage);
+          job.metrics.segmentDurationsMs[window.index] = seg.durationMs;
+          const nowCompleted = Object.keys(job.checkpoints.completedSegments).length;
+          job.progressPct = 15 + Math.round((nowCompleted / Math.max(1, job.checkpoints.plannedWindows.length)) * 65);
           emit();
-          break;
+          callbacks.onSegmentCompleted?.(job, seg);
+        } catch (err) {
+          if (isAbortError(err)) {
+            abortErr = err;
+            return;
+          }
+          // If a trailing window starts past real EOF after earlier segment(s) succeeded, trim phantom tail cleanly
+          if (
+            window.index > 0 &&
+            Object.keys(job.checkpoints.completedSegments).length > 0 &&
+            isMediaOutOfRangeError(err)
+          ) {
+            trimmedAtIndex = trimmedAtIndex === null ? window.index : Math.min(trimmedAtIndex, window.index);
+            const prevEnd = Math.max(
+              ...Object.values(job.checkpoints.completedSegments).map((s) => {
+                const obsMax = Math.max(
+                  0,
+                  ...s.audiovisual_observations
+                    .map((o) => parseTimestampToSeconds(o.timestamp))
+                    .filter((n) => n < Number.MAX_SAFE_INTEGER),
+                );
+                return Math.max(obsMax, s.window.startSec + 30);
+              }),
+            );
+            const trimmedDuration = Math.min(overview.duration_seconds, Math.max(prevEnd, window.startSec));
+            job.checkpoints.plannedWindows = job.checkpoints.plannedWindows.filter((w) => w.index < trimmedAtIndex!);
+            overview.duration_seconds = trimmedDuration;
+            job.checkpoints.fallbackAttempts.push({
+              mechanism: 'eof_tail_trim',
+              attempted: true,
+              succeeded: true,
+              durationMs: 0,
+              note: `Trimmed phantom trailing segment ${window.label}; inferred real EOF ~${formatSecondsMmSs(trimmedDuration)}`,
+            });
+            emit();
+            continue;
+          }
+          job.checkpoints.failedSegments[window.index] =
+            err instanceof Error ? err.message : String(err);
+          job.metrics.apiCalls += 1;
+          emit();
+        } finally {
+          activeSegmentLocks.delete(segLockKey);
         }
-        job.checkpoints.failedSegments[window.index] =
-          err instanceof Error ? err.message : String(err);
-        job.metrics.apiCalls += 1;
-        emit();
-      } finally {
-        activeSegmentLocks.delete(segLockKey);
       }
+    };
+
+    if (workerCount <= 1 || pending.length <= 1) {
+      await runWorker();
+    } else {
+      await Promise.all(
+        Array.from({ length: Math.min(workerCount, pending.length) }, () => runWorker()),
+      );
+    }
+    if (abortErr) {
+      throw abortErr;
     }
 
-    const completedList = Object.values(job.checkpoints.completedSegments);
+    const activePlanned = job.checkpoints.plannedWindows;
+    const completedList = Object.values(job.checkpoints.completedSegments).filter((s) =>
+      activePlanned.some((w) => w.index === s.window.index),
+    );
     if (completedList.length === 0) {
       const firstErr = Object.values(job.checkpoints.failedSegments)[0] || 'All video segments failed.';
       throw new Error(firstErr);
@@ -1918,13 +2131,14 @@ export async function runCheckpointedVideoPipeline<TResult>(
     // Stage 4: Cross-segment consolidation
     job.status = 'consolidating';
     job.progressPct = 85;
-    job.currentStep = `Consolidating ${completedList.length}/${planned.length} segment(s) chronologically...`;
+    job.currentStep = `Consolidating ${completedList.length}/${activePlanned.length} segment(s) chronologically...`;
     emit();
 
     const consolidated = consolidateSegmentEvidence(
       completedList,
-      planned,
+      activePlanned,
       overview.duration_seconds,
+      overview.chapters,
     );
     job.checkpoints.consolidated = consolidated;
     emit();

@@ -191,15 +191,80 @@ function buildBaselineStrategyForChat(symbol: string, timeframe: Timeframe): Tra
  * Tier A — Simple Conversational Request:
  * Executes ONE lightweight Gemini call with ZERO multi-agent pipeline overhead.
  */
+export interface AiContextIsolationBundle {
+  activeStrategyContext: {
+    id: string;
+    name: string;
+    version: number;
+    approvalStatus: string;
+    methodology: string;
+    timeframe: string;
+    preferredSymbols: string[];
+    preferredSessions: string[];
+    engineType: string;
+    riskRewardRatio?: string;
+    entryRules: string[];
+    exitRules: string[];
+    explicitEntryRules: Array<{ description: string; source_citation: string }>;
+    explicitExitRules: Array<{ description: string; source_citation: string }>;
+    riskManagementRules: Array<{ description: string; source_citation: string }>;
+    avoidConditions: Array<{ description: string; source_citation: string }>;
+    preEntryChecklist: string[];
+    operationalDefinitions: Array<{ concept: string; operational_definition: string; required_sequence_step?: number }>;
+    unresolvedGaps: string[];
+  } | null;
+  otherLibraryStrategies: Array<{
+    id: string;
+    name: string;
+    methodology: string;
+    timeframe: string;
+    approvalStatus: string;
+  }>;
+  activeStrategyBacktests: Array<{
+    id: string;
+    strategyVersion?: number;
+    symbol: string;
+    timeframe: string;
+    totalTrades: number;
+    winRate: number;
+    profitFactor: number;
+    totalReturnPct: number;
+    verdict: string;
+    createdAt: string;
+  }>;
+  otherHistoricalBacktests: Array<{
+    id: string;
+    strategyName: string;
+    strategyVersion?: number;
+    symbol: string;
+    timeframe: string;
+    totalTrades: number;
+    winRate: number;
+    totalReturnPct: number;
+    verdict: string;
+  }>;
+  activePaperTradingSessions: Array<{
+    sessionId: string;
+    strategyId: string;
+    strategyName: string;
+    symbol: string;
+    timeframe: string;
+    status: string;
+    realizedPnl?: number;
+    tradesExecuted?: number;
+  }>;
+}
+
 export async function runSimpleConversationalTurn(params: {
   ownerId?: string;
   idempotencyKey?: string;
   message: string;
-  history: Array<{ role: 'user' | 'assistant'; content: string }>;
+  history: Array<{ role: 'user' | 'assistant'; content: string; strategyId?: string; strategyName?: string }>;
   symbol: string;
   timeframe: Timeframe;
   marketSummary?: string;
   activeStrategy?: TradingStrategy | null;
+  contextBundle?: AiContextIsolationBundle;
   traderProfile?: Partial<TraderProfile> | null;
   sessionSummary?: string;
   adapter?: AgentModelAdapter;
@@ -224,9 +289,13 @@ export async function runSimpleConversationalTurn(params: {
       agentId: 'master_orchestrator',
       stage: '00',
       model: 'gemini-3.5-flash-lite',
-      systemInstruction: `You are StratView AI Assistant. Answer concisely in clean plain paragraphs without markdown symbols (*, #, \`\`\`), bullets, or emojis.
-Do NOT invent unrequested EMAs or indicators unless asked.
-If the trader asks about general trading concepts, market hours, or location, answer directly and accurately.`,
+      systemInstruction: `You are StratView AI Copilot. Answer concisely in clean plain paragraphs without markdown symbols (*, #, \`\`\`), bullets, or emojis.
+STRICT STRATEGY & SESSION ISOLATION:
+- activeStrategyContext contains the ONLY strategy currently active on the chart, including its full approved rules, stipulations, avoid conditions, checklist, and operational definitions.
+- otherLibraryStrategies are INACTIVE saved strategies in the user's library — NEVER mix their rules into the active strategy unless explicitly comparing them.
+- activeStrategyBacktests are historical simulations belonging strictly to the active strategy; otherHistoricalBacktests belong to other strategies and must be clearly distinguished.
+- activePaperTradingSessions are independent autonomous paper-trading sessions running in the background; switching the chart strategy does NOT stop them — report their status accurately and distinctly from the chart strategy and historical backtests.
+- Do NOT invent unrequested EMAs or indicators unless present in activeStrategyContext or explicitly asked.`,
       input: JSON.stringify(
         {
           traderName: params.traderProfile?.preferredName || '',
@@ -234,8 +303,12 @@ If the trader asks about general trading concepts, market hours, or location, an
           timeframe: params.timeframe,
           sessionSummary: params.sessionSummary || '',
           marketSummary: params.marketSummary || '',
-          activeStrategyName: params.activeStrategy?.name || null,
-          recentHistory: params.history.slice(-4),
+          activeStrategyContext: params.contextBundle?.activeStrategyContext ?? (params.activeStrategy ? { name: params.activeStrategy.name, entryRules: params.activeStrategy.entryRules, exitRules: params.activeStrategy.exitRules } : null),
+          otherLibraryStrategies: params.contextBundle?.otherLibraryStrategies ?? [],
+          activeStrategyBacktests: params.contextBundle?.activeStrategyBacktests ?? [],
+          otherHistoricalBacktests: params.contextBundle?.otherHistoricalBacktests ?? [],
+          activePaperTradingSessions: params.contextBundle?.activePaperTradingSessions ?? [],
+          recentHistory: params.history.slice(-6),
           userQuestion: params.message,
         },
         null,
@@ -337,6 +410,7 @@ export async function runTraderMethodologyQaTurn(params: {
   timeframe: Timeframe;
   activeStrategy?: TradingStrategy | null;
   traders?: TraderMethodologyProfile[];
+  contextBundle?: AiContextIsolationBundle;
   adapter?: AgentModelAdapter;
 }): Promise<{ workflowRun: WorkflowRun; lookup: ReturnType<typeof resolveTermDefinitionForTrader> }> {
   const adapter = params.adapter || createGeminiAgentAdapter();
@@ -384,8 +458,21 @@ Output clean plain paragraphs with zero markdown formatting or bullets.`,
             explicitGapMessage: lookup.explicitGapMessage || null,
             matchedGlossaryTerms: lookup.matchedTerms,
             matchedOperationalDefinitions: lookup.matchedOpDefs,
-            avoidConditions: params.activeStrategy?.compilerSpec?.avoid_conditions || [],
-            preEntryChecklist: params.activeStrategy?.compilerSpec?.pre_entry_checklist || [],
+            activeStrategyRules: params.contextBundle?.activeStrategyContext || {
+              name: params.activeStrategy?.name || null,
+              methodology: params.activeStrategy?.methodology || null,
+              timeframe: params.activeStrategy?.timeframe || null,
+              entryRules: params.activeStrategy?.entryRules || [],
+              exitRules: params.activeStrategy?.exitRules || [],
+              explicitEntryRules: params.activeStrategy?.compilerSpec?.explicit_entry_rules || [],
+              explicitExitRules: params.activeStrategy?.compilerSpec?.explicit_exit_rules || [],
+              riskManagementRules: params.activeStrategy?.compilerSpec?.risk_management_rules || [],
+              avoidConditions: params.activeStrategy?.compilerSpec?.avoid_conditions || [],
+              preEntryChecklist: params.activeStrategy?.compilerSpec?.pre_entry_checklist || [],
+            },
+            activeStrategyBacktests: params.contextBundle?.activeStrategyBacktests ?? [],
+            activePaperTradingSessions: params.contextBundle?.activePaperTradingSessions ?? [],
+            otherLibraryStrategies: params.contextBundle?.otherLibraryStrategies ?? [],
           },
         },
         null,

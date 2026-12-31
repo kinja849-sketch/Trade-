@@ -5,24 +5,37 @@ import {
   ChevronUp,
   Code2,
   Copy,
+  ExternalLink,
+  Eye,
+  EyeOff,
   FlaskConical,
+  Globe2,
+  History,
+  Link2,
   Loader2,
   Play,
   RefreshCw,
   Sparkles,
   Table2,
+  Trash2,
   Wallet,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { authFetch } from '../lib/authFetch';
+import { BrokerBadge } from './BrokerBadge';
+import { getAssetInstrumentClass, getBrokersForInstrument } from '../lib/brokerCatalog';
 import type {
   BacktestResult,
+  BrokerProfile,
+  BrokerProviderId,
+  BrokerRegion,
   MarketCategory,
   PendingOrder,
   StrategyVisualSpec,
   Timeframe,
   TradeRecord,
   TradingStrategy,
+  TradingViewSymbolMeta,
 } from '../types/trading';
 
 interface ScreenerRow {
@@ -48,6 +61,20 @@ interface BottomTradingDockProps {
   timeframe: Timeframe;
   activeStrategy: TradingStrategy | null;
   latestBacktest: BacktestResult | null;
+  backtestHistory?: BacktestResult[];
+  overlayBacktestOnChart?: boolean;
+  onSelectHistoricalBacktest?: (bt: BacktestResult, showOnChart?: boolean) => void;
+  onToggleBacktestOverlay?: (show: boolean, bt?: BacktestResult) => void;
+  onDeleteHistoricalBacktest?: (backtestId: string) => void;
+  selectedBrokerId?: BrokerProviderId;
+  onSelectBroker?: (brokerId: BrokerProviderId) => void;
+  brokers?: BrokerProfile[];
+  onBrokersUpdated?: (brokers: BrokerProfile[]) => void;
+  activeSymbolMeta?: TradingViewSymbolMeta | null;
+  userRegion?: BrokerRegion;
+  userRegionLabel?: string;
+  requestedBrokerConnect?: { brokerId: BrokerProviderId; nonce: number } | null;
+  onClearRequestedBrokerConnect?: () => void;
   trades: TradeRecord[];
   pendingOrders?: PendingOrder[];
   startingCapital?: number;
@@ -99,6 +126,20 @@ export function BottomTradingDock({
   timeframe,
   activeStrategy,
   latestBacktest,
+  backtestHistory = [],
+  overlayBacktestOnChart = false,
+  onSelectHistoricalBacktest,
+  onToggleBacktestOverlay,
+  onDeleteHistoricalBacktest,
+  selectedBrokerId = 'paper',
+  onSelectBroker,
+  brokers: externalBrokers,
+  onBrokersUpdated,
+  activeSymbolMeta,
+  userRegion = 'GLOBAL',
+  userRegionLabel = 'Global',
+  requestedBrokerConnect,
+  onClearRequestedBrokerConnect,
   trades,
   pendingOrders = [],
   startingCapital = 200,
@@ -124,6 +165,158 @@ export function BottomTradingDock({
   const [screenerRows, setScreenerRows] = useState<ScreenerRow[]>([]);
   const [screenerLoading, setScreenerLoading] = useState(false);
   const [screenerMarketFilter, setScreenerMarketFilter] = useState<'all' | MarketCategory>('all');
+  const [testerSubTab, setTesterSubTab] = useState<'overview' | 'history'>('overview');
+  const [localBrokers, setLocalBrokers] = useState<BrokerProfile[]>([]);
+  const brokers = externalBrokers && externalBrokers.length > 0 ? externalBrokers : localBrokers;
+  const setBrokers = (next: BrokerProfile[]) => {
+    setLocalBrokers(next);
+    onBrokersUpdated?.(next);
+  };
+  const [showBrokerDrawer, setShowBrokerDrawer] = useState(false);
+  const [brokerFilterTab, setBrokerFilterTab] = useState<'asset' | 'region' | 'all' | 'connected'>('asset');
+  const [connectingBroker, setConnectingBroker] = useState<BrokerProfile | null>(null);
+  const [partnerInfoBroker, setPartnerInfoBroker] = useState<BrokerProfile | null>(null);
+  const [brokerCreds, setBrokerCreds] = useState<Record<string, string>>({});
+  const [brokerBusy, setBrokerBusy] = useState(false);
+  const [brokerError, setBrokerError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isOpen || activeTab !== 'trading') return;
+    if (externalBrokers && externalBrokers.length > 0) return;
+    let cancelled = false;
+    authFetch(`/api/brokers/catalog?region=${encodeURIComponent(userRegion)}`)
+      .then((r) => r.json())
+      .then((json: { brokers?: BrokerProfile[] }) => {
+        if (!cancelled && Array.isArray(json.brokers)) setBrokers(json.brokers);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, activeTab, userRegion, externalBrokers]);
+
+  // Honor external "Connect Broker" request triggered from Symbol Search or Chart Header Broker Popover
+  useEffect(() => {
+    if (!requestedBrokerConnect) return;
+    const target = brokers.find((b) => b.id === requestedBrokerConnect.brokerId);
+    setShowBrokerDrawer(true);
+    setBrokerFilterTab('asset');
+    if (target) {
+      if (target.executionMode === 'rest_api' && !target.connected) {
+        setConnectingBroker(target);
+        setPartnerInfoBroker(null);
+        setBrokerCreds({});
+        setBrokerError(null);
+      } else if (target.executionMode === 'partner_portal') {
+        setPartnerInfoBroker(target);
+        setConnectingBroker(null);
+      } else {
+        onSelectBroker?.(target.id);
+        setConnectingBroker(null);
+        setPartnerInfoBroker(null);
+      }
+    }
+    onClearRequestedBrokerConnect?.();
+  }, [requestedBrokerConnect, brokers, onSelectBroker, onClearRequestedBrokerConnect]);
+
+  const shortActiveTicker = activeSymbol.includes(':') ? activeSymbol.split(':')[1] : activeSymbol;
+  const activeAssetClass = useMemo(
+    () =>
+      getAssetInstrumentClass({
+        symbol: activeSymbol,
+        name: activeSymbolMeta?.name || shortActiveTicker,
+        market: activeSymbolMeta?.market,
+        type: activeSymbolMeta?.type,
+      }),
+    [activeSymbol, activeSymbolMeta, shortActiveTicker],
+  );
+
+  const assetSupportedMatches = useMemo(
+    () =>
+      getBrokersForInstrument(
+        {
+          symbol: activeSymbol,
+          name: activeSymbolMeta?.name || shortActiveTicker,
+          description: activeSymbolMeta?.description || shortActiveTicker,
+          market: activeSymbolMeta?.market || 'stocks',
+          type: activeAssetClass,
+        },
+        userRegion,
+        brokers,
+        { includeOtherRegions: true, includePaper: true },
+      ),
+    [activeSymbol, activeSymbolMeta, shortActiveTicker, activeAssetClass, userRegion, brokers],
+  );
+
+  const assetSupportedBrokerIds = useMemo(
+    () => new Set(assetSupportedMatches.map((m) => m.broker.id)),
+    [assetSupportedMatches],
+  );
+
+  const displayedBrokers = useMemo(() => {
+    if (brokerFilterTab === 'asset') {
+      return assetSupportedMatches.map((m) => m.broker);
+    }
+    if (brokerFilterTab === 'region') {
+      return brokers.filter((b) => b.regionEligible !== false);
+    }
+    if (brokerFilterTab === 'connected') {
+      return brokers.filter((b) => b.connected);
+    }
+    return brokers;
+  }, [brokerFilterTab, assetSupportedMatches, brokers]);
+
+  const activeBrokerProfile =
+    brokers.find((b) => b.id === selectedBrokerId) ||
+    brokers.find((b) => b.id === 'paper') ||
+    null;
+
+  const handleBrokerConnectSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!connectingBroker || brokerBusy) return;
+    setBrokerError(null);
+    setBrokerBusy(true);
+    try {
+      const res = await authFetch('/api/brokers/connect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          brokerId: connectingBroker.id,
+          credentials: brokerCreds,
+        }),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        brokers?: BrokerProfile[];
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(json.error || 'Broker authorization failed.');
+      }
+      if (Array.isArray(json.brokers)) setBrokers(json.brokers);
+      onSelectBroker?.(connectingBroker.id);
+      setConnectingBroker(null);
+      setBrokerCreds({});
+    } catch (err) {
+      setBrokerError(err instanceof Error ? err.message : 'Broker authorization failed.');
+    } finally {
+      setBrokerBusy(false);
+    }
+  };
+
+  const handleBrokerDisconnect = async (brokerId: BrokerProviderId) => {
+    try {
+      const res = await authFetch('/api/brokers/disconnect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ brokerId }),
+      });
+      const json = (await res.json().catch(() => ({}))) as { brokers?: BrokerProfile[] };
+      if (Array.isArray(json.brokers)) setBrokers(json.brokers);
+      if (selectedBrokerId === brokerId) onSelectBroker?.('paper');
+    } catch {
+      // ignore
+    }
+  };
 
   // Auto-sync Pine Editor with activeStrategy's saved Pine Script
   useEffect(() => {
@@ -500,129 +693,585 @@ export function BottomTradingDock({
           )}
 
           {activeTab === 'tester' && (
-            <div className="h-full p-4 flex flex-col justify-between">
-              {latestBacktest ? (
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between">
-                    <div className="text-xs">
-                      <span className="font-semibold text-slate-900 dark:text-white">
-                        {latestBacktest.strategyName}
-                      </span>{' '}
-                      <span className="font-mono text-slate-500 dark:text-[#787B86]">
-                        · {latestBacktest.symbol} ({latestBacktest.timeframe.toUpperCase()})
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      {(['1Y', '2Y', '3Y'] as const).map((preset) => (
-                        <button
-                          key={preset}
-                          type="button"
-                          onClick={() => onOpenFullBacktester(preset)}
-                          className="px-2 py-1 text-[11px] font-mono rounded border border-slate-300 dark:border-[#363A45] bg-white dark:bg-[#1E222D] text-slate-700 dark:text-[#D1D4DC] hover:border-[#2962FF] hover:text-[#2962FF] transition-colors cursor-pointer"
-                        >
-                          {preset}
-                        </button>
-                      ))}
-                      <button
-                        type="button"
-                        onClick={() => onOpenFullBacktester()}
-                        className="px-3 py-1 text-xs rounded bg-[#2962FF] hover:bg-[#1E53E5] text-white cursor-pointer"
-                      >
-                        Open Full Backtester
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 sm:gap-3 font-mono tabular-nums text-xs">
-                    <div className="p-2.5 rounded border border-slate-200 dark:border-[#2A2E39] bg-white dark:bg-[#1E222D]">
-                      <div className="text-[10px] text-slate-500">NET RETURN</div>
-                      <div
-                        className={`text-sm font-semibold ${
-                          latestBacktest.totalReturnPct >= 0 ? 'text-[#089981]' : 'text-[#F23645]'
-                        }`}
-                      >
-                        {latestBacktest.totalReturnPct >= 0 ? '+' : ''}
-                        {latestBacktest.totalReturnPct}%
-                      </div>
-                    </div>
-                    <div className="p-2.5 rounded border border-slate-200 dark:border-[#2A2E39] bg-white dark:bg-[#1E222D]">
-                      <div className="text-[10px] text-slate-500">WIN RATE</div>
-                      <div className="text-sm font-semibold text-slate-900 dark:text-white">
-                        {latestBacktest.winRate}%
-                      </div>
-                    </div>
-                    <div className="p-2.5 rounded border border-slate-200 dark:border-[#2A2E39] bg-white dark:bg-[#1E222D]">
-                      <div className="text-[10px] text-slate-500">PROFIT FACTOR</div>
-                      <div className="text-sm font-semibold text-slate-900 dark:text-white">
-                        {latestBacktest.profitFactor}
-                      </div>
-                    </div>
-                    <div className="p-2.5 rounded border border-slate-200 dark:border-[#2A2E39] bg-white dark:bg-[#1E222D]">
-                      <div className="text-[10px] text-slate-500">MAX DD</div>
-                      <div className="text-sm font-semibold text-[#F23645]">
-                        -{latestBacktest.maxDrawdownPct}%
-                      </div>
-                    </div>
-                    <div className="p-2.5 rounded border border-slate-200 dark:border-[#2A2E39] bg-white dark:bg-[#1E222D]">
-                      <div className="text-[10px] text-slate-500">VERDICT</div>
-                      <div className="text-sm font-semibold text-[#2962FF]">
-                        {latestBacktest.verdict}
-                      </div>
-                    </div>
-                  </div>
-                  <p className="text-xs text-slate-600 dark:text-[#B2B5BE]">
-                    {latestBacktest.verdictReason}
-                  </p>
+            <div className="h-full flex flex-col overflow-hidden">
+              <div className="px-4 py-1.5 border-b border-slate-200 dark:border-[#2A2E39] bg-slate-50 dark:bg-[#181C27] flex items-center justify-between gap-2 shrink-0 text-xs">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setTesterSubTab('overview')}
+                    className={`px-2 py-0.5 rounded font-medium ${
+                      testerSubTab === 'overview'
+                        ? 'bg-[#2962FF] text-white'
+                        : 'text-slate-600 dark:text-[#B2B5BE] hover:bg-slate-200 dark:hover:bg-[#2A2E39]'
+                    }`}
+                  >
+                    Overview
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTesterSubTab('history')}
+                    className={`px-2 py-0.5 rounded font-medium inline-flex items-center gap-1 ${
+                      testerSubTab === 'history'
+                        ? 'bg-[#2962FF] text-white'
+                        : 'text-slate-600 dark:text-[#B2B5BE] hover:bg-slate-200 dark:hover:bg-[#2A2E39]'
+                    }`}
+                  >
+                    <History className="w-3 h-3" />
+                    History ({backtestHistory.length})
+                  </button>
                 </div>
-              ) : (
-                <div className="h-full flex flex-col items-center justify-center gap-2 text-xs text-slate-500 dark:text-[#787B86]">
-                  <Activity className="w-5 h-5 text-[#2962FF]" />
-                  <span>No backtest run yet in this session. Select a multi-year period:</span>
-                  <div className="flex flex-wrap items-center justify-center gap-1.5">
-                    {(['1Y', '2Y', '3Y'] as const).map((preset) => (
-                      <button
-                        key={preset}
-                        type="button"
-                        onClick={() => onOpenFullBacktester(preset)}
-                        className="px-3 py-1.5 rounded bg-[#2962FF] hover:bg-[#1E53E5] text-white font-medium cursor-pointer"
-                      >
-                        Run {preset} Backtest
-                      </button>
-                    ))}
+
+                <div className="flex items-center gap-1.5">
+                  {latestBacktest && onToggleBacktestOverlay && (
                     <button
                       type="button"
-                      onClick={() => onOpenFullBacktester('ALL')}
-                      className="px-3 py-1.5 rounded border border-slate-300 dark:border-[#363A45] text-slate-700 dark:text-[#D1D4DC] hover:border-[#2962FF] hover:text-[#2962FF] cursor-pointer"
+                      onClick={() => onToggleBacktestOverlay(!overlayBacktestOnChart, latestBacktest)}
+                      className={`px-2 py-0.5 rounded text-[11px] font-medium inline-flex items-center gap-1 border ${
+                        overlayBacktestOnChart
+                          ? 'border-[#2962FF] bg-[#2962FF]/15 text-[#2962FF]'
+                          : 'border-slate-300 dark:border-[#363A45] text-slate-600 dark:text-[#B2B5BE] hover:border-[#2962FF]'
+                      }`}
                     >
-                      Custom / All
+                      {overlayBacktestOnChart ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                      {overlayBacktestOnChart ? 'Hide Chart Overlays' : 'Show on Chart'}
                     </button>
-                  </div>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onOpenFullBacktester()}
+                    className="px-2.5 py-0.5 text-[11px] rounded bg-[#2962FF] hover:bg-[#1E53E5] text-white cursor-pointer"
+                  >
+                    Open Full Backtester
+                  </button>
+                </div>
+              </div>
+
+              {testerSubTab === 'history' ? (
+                <div className="flex-1 overflow-auto">
+                  {backtestHistory.length === 0 ? (
+                    <div className="h-full flex items-center justify-center text-xs text-slate-500 dark:text-[#787B86] px-4">
+                      Completed backtest sessions are archived here automatically with strategy version, configuration, trades, and metrics.
+                    </div>
+                  ) : (
+                    <table className="w-full min-w-[700px] text-left text-xs">
+                      <thead className="sticky top-0 bg-slate-100 dark:bg-[#181C27] text-[10px] font-mono uppercase text-slate-500 dark:text-[#787B86]">
+                        <tr>
+                          <th className="px-3 py-1.5">Strategy &amp; Ver</th>
+                          <th className="px-3 py-1.5">Instrument / TF</th>
+                          <th className="px-3 py-1.5">Return</th>
+                          <th className="px-3 py-1.5">Win Rate</th>
+                          <th className="px-3 py-1.5">PF</th>
+                          <th className="px-3 py-1.5">Trades</th>
+                          <th className="px-3 py-1.5">Date</th>
+                          <th className="px-3 py-1.5 text-right">Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200 dark:divide-[#2A2E39] font-mono tabular-nums">
+                        {backtestHistory.map((run) => {
+                          const isSelectedRun = latestBacktest?.id === run.id;
+                          return (
+                            <tr
+                              key={run.id}
+                              className={
+                                isSelectedRun
+                                  ? 'bg-[#2962FF]/8'
+                                  : 'hover:bg-slate-50 dark:hover:bg-[#1E222D]'
+                              }
+                            >
+                              <td className="px-3 py-1.5 font-sans font-medium text-slate-900 dark:text-white">
+                                {run.strategyName}{' '}
+                                <span className="text-[10px] font-mono text-slate-500">
+                                  v{run.strategyVersion || 1}
+                                </span>
+                              </td>
+                              <td className="px-3 py-1.5 text-slate-600 dark:text-[#B2B5BE]">
+                                {run.symbol.split(':')[1] || run.symbol} · {run.timeframe.toUpperCase()}
+                              </td>
+                              <td
+                                className={`px-3 py-1.5 font-semibold ${
+                                  run.totalReturnPct >= 0 ? 'text-[#089981]' : 'text-[#F23645]'
+                                }`}
+                              >
+                                {run.totalReturnPct >= 0 ? '+' : ''}
+                                {run.totalReturnPct}%
+                              </td>
+                              <td className="px-3 py-1.5">{run.winRate}%</td>
+                              <td className="px-3 py-1.5">{run.profitFactor}</td>
+                              <td className="px-3 py-1.5">{run.totalTrades}</td>
+                              <td className="px-3 py-1.5 text-[10.5px] text-slate-500">
+                                {run.createdAt ? new Date(run.createdAt).toLocaleDateString() : '—'}
+                              </td>
+                              <td className="px-3 py-1.5 text-right whitespace-nowrap space-x-1">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onSelectHistoricalBacktest?.(run, false);
+                                    setTesterSubTab('overview');
+                                  }}
+                                  className="px-2 py-0.5 rounded border border-slate-300 dark:border-[#363A45] text-[10.5px] font-sans text-slate-700 dark:text-[#D1D4DC] hover:border-[#2962FF]"
+                                >
+                                  Review
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => onSelectHistoricalBacktest?.(run, true)}
+                                  className="px-2 py-0.5 rounded bg-[#2962FF]/15 text-[#2962FF] hover:bg-[#2962FF] hover:text-white text-[10.5px] font-sans"
+                                >
+                                  Overlay
+                                </button>
+                                {onDeleteHistoricalBacktest && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onDeleteHistoricalBacktest(run.id)}
+                                    title="Delete historical backtest"
+                                    className="p-0.5 text-slate-400 hover:text-[#F23645] align-middle"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5 inline" />
+                                  </button>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              ) : (
+                <div className="flex-1 p-4 overflow-auto flex flex-col justify-between">
+                  {latestBacktest ? (
+                    <div className="space-y-3">
+                      <div className="flex items-center justify-between flex-wrap gap-2">
+                        <div className="text-xs">
+                          <span className="font-semibold text-slate-900 dark:text-white">
+                            {latestBacktest.strategyName}
+                          </span>{' '}
+                          <span className="font-mono text-slate-500 dark:text-[#787B86]">
+                            v{latestBacktest.strategyVersion || 1} · {latestBacktest.symbol} ({latestBacktest.timeframe.toUpperCase()})
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          {(['1Y', '2Y', '3Y'] as const).map((preset) => (
+                            <button
+                              key={preset}
+                              type="button"
+                              onClick={() => onOpenFullBacktester(preset)}
+                              className="px-2 py-1 text-[11px] font-mono rounded border border-slate-300 dark:border-[#363A45] bg-white dark:bg-[#1E222D] text-slate-700 dark:text-[#D1D4DC] hover:border-[#2962FF] hover:text-[#2962FF] transition-colors cursor-pointer"
+                            >
+                              {preset}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 sm:gap-3 font-mono tabular-nums text-xs">
+                        <div className="p-2.5 rounded border border-slate-200 dark:border-[#2A2E39] bg-white dark:bg-[#1E222D]">
+                          <div className="text-[10px] text-slate-500">NET RETURN</div>
+                          <div
+                            className={`text-sm font-semibold ${
+                              latestBacktest.totalReturnPct >= 0 ? 'text-[#089981]' : 'text-[#F23645]'
+                            }`}
+                          >
+                            {latestBacktest.totalReturnPct >= 0 ? '+' : ''}
+                            {latestBacktest.totalReturnPct}%
+                          </div>
+                        </div>
+                        <div className="p-2.5 rounded border border-slate-200 dark:border-[#2A2E39] bg-white dark:bg-[#1E222D]">
+                          <div className="text-[10px] text-slate-500">WIN RATE</div>
+                          <div className="text-sm font-semibold text-slate-900 dark:text-white">
+                            {latestBacktest.winRate}%
+                          </div>
+                        </div>
+                        <div className="p-2.5 rounded border border-slate-200 dark:border-[#2A2E39] bg-white dark:bg-[#1E222D]">
+                          <div className="text-[10px] text-slate-500">PROFIT FACTOR</div>
+                          <div className="text-sm font-semibold text-slate-900 dark:text-white">
+                            {latestBacktest.profitFactor}
+                          </div>
+                        </div>
+                        <div className="p-2.5 rounded border border-slate-200 dark:border-[#2A2E39] bg-white dark:bg-[#1E222D]">
+                          <div className="text-[10px] text-slate-500">MAX DD</div>
+                          <div className="text-sm font-semibold text-[#F23645]">
+                            -{latestBacktest.maxDrawdownPct}%
+                          </div>
+                        </div>
+                        <div className="p-2.5 rounded border border-slate-200 dark:border-[#2A2E39] bg-white dark:bg-[#1E222D]">
+                          <div className="text-[10px] text-slate-500">VERDICT</div>
+                          <div className="text-sm font-semibold text-[#2962FF]">
+                            {latestBacktest.verdict}
+                          </div>
+                        </div>
+                      </div>
+                      <p className="text-xs text-slate-600 dark:text-[#B2B5BE]">
+                        {latestBacktest.verdictReason}
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="h-full flex flex-col items-center justify-center gap-2 text-xs text-slate-500 dark:text-[#787B86]">
+                      <Activity className="w-5 h-5 text-[#2962FF]" />
+                      <span>No backtest selected. Run a new multi-year test or review saved History:</span>
+                      <div className="flex flex-wrap items-center justify-center gap-1.5">
+                        {(['1Y', '2Y', '3Y'] as const).map((preset) => (
+                          <button
+                            key={preset}
+                            type="button"
+                            onClick={() => onOpenFullBacktester(preset)}
+                            className="px-3 py-1.5 rounded bg-[#2962FF] hover:bg-[#1E53E5] text-white font-medium cursor-pointer"
+                          >
+                            Run {preset} Backtest
+                          </button>
+                        ))}
+                        {backtestHistory.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setTesterSubTab('history')}
+                            className="px-3 py-1.5 rounded border border-slate-300 dark:border-[#363A45] text-slate-700 dark:text-[#D1D4DC] hover:border-[#2962FF] hover:text-[#2962FF] cursor-pointer"
+                          >
+                            Open History ({backtestHistory.length})
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
           )}
 
           {activeTab === 'trading' && (
-            <div className="h-full overflow-auto">
-              {openTrades.length === 0 && pendingOrders.length === 0 ? (
-                <div className="h-full flex items-center justify-center px-4 text-center text-xs text-slate-500 dark:text-[#787B86]">
-                  No open paper positions or pending orders. Click BUY/SELL on the chart, use the Order Ticket, or convert a Long/Short Position drawing.
+            <div className="h-full flex flex-col overflow-hidden">
+              {/* TradingView-style Authorized Broker Connection Bar */}
+              <div className="px-3 py-1.5 border-b border-slate-200 dark:border-[#2A2E39] bg-slate-50 dark:bg-[#181C27] flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-slate-900 dark:text-white">
+                    {activeBrokerProfile ? (
+                      <BrokerBadge broker={activeBrokerProfile} size="xs" />
+                    ) : (
+                      <span className="w-2 h-2 rounded-full bg-[#089981]" />
+                    )}
+                    {activeBrokerProfile?.name || 'StratView Paper Trading'}
+                  </span>
+                  <span className="text-[11px] text-slate-500 dark:text-[#787B86] truncate hidden sm:inline">
+                    {activeBrokerProfile?.statusDetail || 'Connected · Simulated execution using live market quotes'}
+                  </span>
+                  <span className="hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#2962FF]/10 text-[#2962FF] text-[10.5px] font-medium">
+                    {Math.max(0, assetSupportedMatches.length - 1)} brokers support {shortActiveTicker} ({activeAssetClass})
+                  </span>
+                  {activeBrokerProfile?.balance !== undefined && activeBrokerProfile.id !== 'paper' && (
+                    <span className="font-mono text-[11px] text-[#089981]">
+                      Bal: ${activeBrokerProfile.balance.toLocaleString()} {activeBrokerProfile.currency || 'USD'}
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowBrokerDrawer((v) => !v)}
+                  className="px-2.5 py-1 rounded border border-slate-300 dark:border-[#363A45] text-[11px] font-medium text-slate-700 dark:text-[#D1D4DC] hover:border-[#2962FF] hover:text-[#2962FF] inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                >
+                  <Link2 className="w-3 h-3" />
+                  {showBrokerDrawer
+                    ? 'Back to Positions'
+                    : `Brokers & Feeds (${Math.max(0, assetSupportedMatches.length - 1)} for ${shortActiveTicker})`}
+                </button>
+              </div>
+
+              {showBrokerDrawer ? (
+                <div className="flex-1 overflow-auto p-3 space-y-3">
+                  {/* Broker Filter Bar */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-1 flex-wrap">
+                      {(
+                        [
+                          ['asset', `Supports ${shortActiveTicker} (${assetSupportedMatches.length})`],
+                          ['region', `My Region · ${userRegionLabel}`],
+                          ['all', `All Brokers (${brokers.length})`],
+                          ['connected', `Connected (${brokers.filter((b) => b.connected).length})`],
+                        ] as const
+                      ).map(([tabId, label]) => (
+                        <button
+                          key={tabId}
+                          type="button"
+                          onClick={() => setBrokerFilterTab(tabId)}
+                          className={`px-2.5 py-1 rounded-full text-[11px] font-medium transition-colors cursor-pointer ${
+                            brokerFilterTab === tabId
+                              ? 'bg-[#2962FF] text-white'
+                              : 'bg-slate-100 dark:bg-[#2A2E39] text-slate-700 dark:text-[#D1D4DC] hover:bg-slate-200 dark:hover:bg-[#363A45]'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                    <span className="text-[10.5px] text-slate-500 dark:text-[#787B86] inline-flex items-center gap-1">
+                      <Globe2 className="w-3 h-3" />
+                      Active Asset: <strong className="text-slate-700 dark:text-white">{activeSymbol}</strong> ({activeAssetClass})
+                    </span>
+                  </div>
+
+                  {partnerInfoBroker && (
+                    <div className="p-3 rounded-md border border-[#2962FF]/40 bg-[#2962FF]/5 flex flex-wrap items-center justify-between gap-3 text-xs">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <BrokerBadge broker={partnerInfoBroker} size="md" />
+                        <div className="min-w-0">
+                          <div className="font-semibold text-slate-900 dark:text-white">
+                            {partnerInfoBroker.name} — TradingView Partner Broker ({partnerInfoBroker.exchangeCode})
+                          </div>
+                          <div className="text-[11px] text-slate-600 dark:text-[#B2B5BE]">
+                            Supports {partnerInfoBroker.supportedInstrumentTypes.join(', ')} · Regions:{' '}
+                            {partnerInfoBroker.regions.join(', ')}. Open your official {partnerInfoBroker.shortName} account or trade {shortActiveTicker} immediately using live market data in Paper Mode.
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onSelectBroker?.(partnerInfoBroker.id);
+                            onSelectSymbol(`${partnerInfoBroker.exchangeCode}:${shortActiveTicker}`);
+                            setPartnerInfoBroker(null);
+                            setShowBrokerDrawer(false);
+                          }}
+                          className="px-2.5 py-1 rounded bg-[#2962FF] hover:bg-[#1E53E5] text-white font-medium text-[11px] cursor-pointer"
+                        >
+                          Trade {shortActiveTicker} (Paper + {partnerInfoBroker.shortName} Feed)
+                        </button>
+                        {partnerInfoBroker.tradeUrl && (
+                          <a
+                            href={partnerInfoBroker.tradeUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="px-2.5 py-1 rounded border border-slate-300 dark:border-[#363A45] text-slate-700 dark:text-[#D1D4DC] hover:border-[#2962FF] hover:text-[#2962FF] font-medium text-[11px] inline-flex items-center gap-1"
+                          >
+                            <span>Open {partnerInfoBroker.shortName}</span>
+                            <ExternalLink className="w-3 h-3" />
+                          </a>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setPartnerInfoBroker(null)}
+                          className="text-[11px] text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+                        >
+                          Dismiss
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {connectingBroker && (
+                    <form
+                      onSubmit={handleBrokerConnectSubmit}
+                      className="p-3 rounded-md border border-[#2962FF]/40 bg-[#2962FF]/5 space-y-2.5 text-xs"
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+                          <BrokerBadge broker={connectingBroker} size="sm" />
+                          Authorize {connectingBroker.name} (Verified against Live Broker API)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setConnectingBroker(null);
+                            setBrokerError(null);
+                          }}
+                          className="text-slate-500 hover:text-slate-900 dark:hover:text-white text-[11px] cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        {(connectingBroker.requiresCredentials || []).map((field) => (
+                          <label key={field.key} className="space-y-1">
+                            <span className="block text-[10.5px] text-slate-600 dark:text-[#B2B5BE]">
+                              {field.label}
+                            </span>
+                            <input
+                              type={field.secret ? 'password' : 'text'}
+                              value={brokerCreds[field.key] || ''}
+                              onChange={(e) =>
+                                setBrokerCreds((prev) => ({ ...prev, [field.key]: e.target.value }))
+                              }
+                              placeholder={field.placeholder}
+                              className="w-full px-2 py-1 rounded border border-slate-300 dark:border-[#363A45] bg-white dark:bg-[#131722] text-slate-900 dark:text-white font-mono text-[11px]"
+                            />
+                          </label>
+                        ))}
+                      </div>
+                      {brokerError && <div className="text-[11px] text-[#F23645]">{brokerError}</div>}
+                      <div className="flex justify-end">
+                        <button
+                          type="submit"
+                          disabled={brokerBusy}
+                          className="px-3 py-1 rounded bg-[#2962FF] hover:bg-[#1E53E5] disabled:opacity-60 text-white font-medium text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          {brokerBusy && <Loader2 className="w-3 h-3 animate-spin" />}
+                          {brokerBusy ? 'Verifying with Broker…' : 'Verify & Connect'}
+                        </button>
+                      </div>
+                    </form>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                    {displayedBrokers.map((b) => {
+                      const isSelected = b.id === selectedBrokerId;
+                      const supportsActive = assetSupportedBrokerIds.has(b.id);
+                      return (
+                        <div
+                          key={b.id}
+                          className={`p-2.5 rounded-md border text-xs space-y-1.5 ${
+                            isSelected
+                              ? 'border-[#2962FF] bg-[#2962FF]/5'
+                              : 'border-slate-200 dark:border-[#2A2E39] bg-white dark:bg-[#1E222D]'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1.5">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <BrokerBadge broker={b} size="sm" />
+                              <span className="font-semibold text-slate-900 dark:text-white truncate">
+                                {b.name}
+                              </span>
+                            </div>
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[9px] font-mono shrink-0 ${
+                                b.connected
+                                  ? 'bg-[#089981]/15 text-[#089981]'
+                                  : b.executionMode === 'rest_api'
+                                    ? 'bg-[#2962FF]/12 text-[#2962FF]'
+                                    : 'bg-slate-200 dark:bg-[#2A2E39] text-slate-600 dark:text-[#B2B5BE]'
+                              }`}
+                            >
+                              {b.connected
+                                ? b.executionMode === 'data_only'
+                                  ? 'FEED LIVE'
+                                  : 'CONNECTED'
+                                : b.executionMode === 'rest_api'
+                                  ? 'DIRECT API'
+                                  : 'PARTNER'}
+                            </span>
+                          </div>
+                          <div className="text-[10.5px] text-slate-500 dark:text-[#787B86] line-clamp-2">
+                            {b.statusDetail}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1">
+                            {b.supportedInstrumentTypes.slice(0, 4).map((t) => (
+                              <span
+                                key={t}
+                                className={`px-1.5 py-0.2 rounded text-[9px] font-mono uppercase ${
+                                  t === activeAssetClass
+                                    ? 'bg-[#2962FF]/15 text-[#2962FF] font-semibold'
+                                    : 'bg-slate-100 dark:bg-[#2A2E39] text-slate-500 dark:text-[#9598A1]'
+                                }`}
+                              >
+                                {t}
+                              </span>
+                            ))}
+                            {b.regionEligible === false && userRegion !== 'GLOBAL' && (
+                              <span className="px-1.5 py-0.2 rounded text-[9px] font-medium bg-amber-500/12 text-amber-600 dark:text-amber-400">
+                                Non-{userRegion}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center justify-between pt-1 gap-1">
+                            <span className="text-[10px] font-mono text-slate-400 truncate max-w-[100px]">
+                              {b.exchangeCode}
+                            </span>
+                            {b.executionMode === 'rest_api' ? (
+                              b.connected ? (
+                                <div className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      onSelectBroker?.(b.id);
+                                      if (supportsActive && b.id !== 'paper') {
+                                        onSelectSymbol(`${b.exchangeCode}:${shortActiveTicker}`);
+                                      }
+                                    }}
+                                    className="px-2 py-0.5 rounded bg-[#2962FF] text-white text-[10.5px] cursor-pointer"
+                                  >
+                                    {isSelected ? 'Active' : 'Trade'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleBrokerDisconnect(b.id)}
+                                    className="px-1.5 py-0.5 rounded border border-slate-300 dark:border-[#363A45] text-[10.5px] text-slate-500 hover:text-[#F23645] cursor-pointer"
+                                  >
+                                    Disconnect
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setConnectingBroker(b);
+                                    setPartnerInfoBroker(null);
+                                    setBrokerCreds({});
+                                    setBrokerError(null);
+                                  }}
+                                  className="px-2 py-0.5 rounded bg-[#2962FF] hover:bg-[#1E53E5] text-white text-[10.5px] cursor-pointer"
+                                >
+                                  Connect
+                                </button>
+                              )
+                            ) : b.executionMode === 'partner_portal' ? (
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setPartnerInfoBroker(b);
+                                    setConnectingBroker(null);
+                                  }}
+                                  className={`px-2 py-0.5 rounded text-[10.5px] cursor-pointer ${
+                                    isSelected
+                                      ? 'bg-[#2962FF] text-white'
+                                      : 'border border-[#2962FF]/40 bg-[#2962FF]/10 text-[#2962FF] hover:bg-[#2962FF] hover:text-white'
+                                  }`}
+                                >
+                                  {isSelected ? 'Active' : 'Connect / Trade'}
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onSelectBroker?.(b.id);
+                                  if (supportsActive && b.id !== 'paper') {
+                                    onSelectSymbol(`${b.exchangeCode}:${shortActiveTicker}`);
+                                  }
+                                }}
+                                className={`px-2 py-0.5 rounded text-[10.5px] cursor-pointer ${
+                                  isSelected
+                                    ? 'bg-[#2962FF] text-white'
+                                    : 'border border-slate-300 dark:border-[#363A45] text-slate-700 dark:text-[#D1D4DC] hover:border-[#2962FF]'
+                                }`}
+                              >
+                                {isSelected ? 'Active' : 'Select'}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
               ) : (
-                <table className="w-full min-w-[640px] text-left text-xs">
-                  <thead className="sticky top-0 bg-slate-100 dark:bg-[#181C27] text-[10px] font-mono uppercase text-slate-500 dark:text-[#787B86]">
-                    <tr>
-                      <th className="px-3 py-1.5">Symbol</th>
-                      <th className="px-3 py-1.5">Type / Side</th>
-                      <th className="px-3 py-1.5">Qty</th>
-                      <th className="px-3 py-1.5">Entry</th>
-                      <th className="px-3 py-1.5">Mark</th>
-                      <th className="px-3 py-1.5">SL / TP</th>
-                      <th className="px-3 py-1.5">Unrealized</th>
-                      <th className="px-3 py-1.5 text-right">Action</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-200 dark:divide-[#2A2E39] font-mono tabular-nums">
+                <div className="flex-1 overflow-auto">
+                  {openTrades.length === 0 && pendingOrders.length === 0 ? (
+                    <div className="h-full flex items-center justify-center px-4 text-center text-xs text-slate-500 dark:text-[#787B86]">
+                      No open positions or pending orders. Click BUY/SELL on the chart, use the Order Ticket, or convert a Long/Short Position drawing.
+                    </div>
+                  ) : (
+                    <table className="w-full min-w-[640px] text-left text-xs">
+                      <thead className="sticky top-0 bg-slate-100 dark:bg-[#181C27] text-[10px] font-mono uppercase text-slate-500 dark:text-[#787B86]">
+                        <tr>
+                          <th className="px-3 py-1.5">Symbol</th>
+                          <th className="px-3 py-1.5">Type / Side</th>
+                          <th className="px-3 py-1.5">Qty</th>
+                          <th className="px-3 py-1.5">Entry</th>
+                          <th className="px-3 py-1.5">Mark</th>
+                          <th className="px-3 py-1.5">SL / TP</th>
+                          <th className="px-3 py-1.5">Unrealized</th>
+                          <th className="px-3 py-1.5 text-right">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200 dark:divide-[#2A2E39] font-mono tabular-nums">
                     {openTrades.map((t) => {
                       const mark = currentPrices[t.symbol] ?? t.entryPrice;
                       const uPnl = Number(
@@ -704,6 +1353,8 @@ export function BottomTradingDock({
                     })}
                   </tbody>
                 </table>
+                  )}
+                </div>
               )}
             </div>
           )}

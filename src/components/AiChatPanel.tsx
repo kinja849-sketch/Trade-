@@ -1,6 +1,7 @@
 import { CheckCircle2, ChevronDown, ChevronRight, Loader2, Mic, Paperclip, Send, Sparkles, Square, TrendingUp, Volume2, VolumeX, X } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { authFetch } from '../lib/authFetch';
+import { DevelopedDocumentCard } from './DevelopedDocumentCard';
 import type {
   AgentStageNumber,
   ChatMessage,
@@ -26,6 +27,7 @@ interface AiChatPanelProps {
   onOpenKnowledgeBase: () => void;
   onQuickUploadFile: (file: File, onProgress?: (step: string) => void) => Promise<void>;
   onQuickUploadYouTube?: (url: string, extraNotes?: string, onProgress?: (step: string) => void) => Promise<void>;
+  onDevelopDocument?: (instruction: string) => Promise<void>;
   onViewBacktestOnChart?: (symbol: string, timeframe: Timeframe) => void;
   onWatchLiveReplay?: () => void;
   onResumeWorkflow?: (runId: string, fromStage?: AgentStageNumber) => Promise<void>;
@@ -77,6 +79,7 @@ export function AiChatPanel({
   onOpenKnowledgeBase,
   onQuickUploadFile,
   onQuickUploadYouTube,
+  onDevelopDocument,
   onViewBacktestOnChart,
   onWatchLiveReplay,
   onResumeWorkflow,
@@ -700,6 +703,14 @@ export function AiChatPanel({
                   </div>
                 );
               })()}
+
+              {msg.documentAnalysis && (
+                <DevelopedDocumentCard
+                  report={msg.documentAnalysis}
+                  compact
+                  onDevelopCustom={onDevelopDocument}
+                />
+              )}
 
               {msg.backtestSummary && (() => {
                 const bs = msg.backtestSummary;

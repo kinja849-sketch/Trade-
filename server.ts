@@ -25,6 +25,7 @@ import { resolveTraderTimeframeHierarchy } from './src/lib/marketStructureEngine
 import {
   analyzeKnowledgeSource,
   comprehendPineScriptWithGemini,
+  developDocumentFromKnowledgeWithGemini,
   generateOrRectifyPineWithGemini,
   generateStrategyFromMarketAnalysis,
   getGeminiVideoCapabilities,
@@ -33,6 +34,14 @@ import {
   type ExtractedKnowledgeOutput,
 } from './server/geminiService';
 import { optionalClerkAuth, requireClerkAuth, verifyOptionalAnalyzeRequestAuth } from './server/authMiddleware';
+import {
+  initUploadSession,
+  materializeUploadToTempFile,
+  pruneStaleDiskUploads,
+  saveUploadChunk,
+  UploadStoreError,
+  type MaterializedUpload,
+} from './server/uploadStore';
 import {
   cancelIngestionJob,
   createJobRecord,
@@ -63,6 +72,13 @@ import {
   searchSymbolsLive,
 } from './server/marketData';
 import { liveMarketTickHub } from './server/liveTickStream';
+import {
+  connectBrokerForOwner,
+  disconnectBrokerForOwner,
+  listBrokerProfilesForOwner,
+  listBrokersForSymbol,
+} from './server/brokerRegistry';
+import { resolveUserRegion } from './src/lib/brokerCatalog';
 import { runOrchestratedChatTurn, sanitizeAiPlainText } from './server/multiAgentOrchestrator';
 import { assembleCognitiveMemory } from './server/cognitiveMemory';
 import { routeCognitiveIntent } from './server/intentRouter';
@@ -173,144 +189,163 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
-const UPLOAD_DIR = path.join(os.tmpdir(), 'stratview-uploads');
-fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+setInterval(pruneStaleDiskUploads, 15 * 60 * 1000).unref();
 
-interface PendingUploadEntry {
-  ownerId: string;
-  filePath: string;
-  fileName: string;
-  mimeType: string;
-  totalSize: number;
-  receivedBytes: number;
-  nextChunkIndex: number;
-  createdAt: number;
-}
-
-const uploadRegistry = new Map<string, PendingUploadEntry>();
-
-function removeUploadEntry(uploadId: string): void {
-  const entry = uploadRegistry.get(uploadId);
-  if (!entry) return;
-  uploadRegistry.delete(uploadId);
-  fs.unlink(entry.filePath, () => {
-    // ignore cleanup error if already deleted
-  });
-}
-
-function pruneStaleUploads(): void {
-  const cutoff = Date.now() - 60 * 60 * 1000;
-  for (const [id, entry] of uploadRegistry.entries()) {
-    if (entry.createdAt < cutoff) {
-      removeUploadEntry(id);
-    }
-  }
-}
-
-setInterval(pruneStaleUploads, 15 * 60 * 1000).unref();
-
-// Stream raw binary file chunks directly to disk before JSON body parsing runs
-app.post('/api/knowledge/upload/chunk', requireClerkAuth, (req, res) => {
-  const uploadId = String(req.query.uploadId || '').trim();
-  const indexRaw = Number(req.query.index);
-  if (!uploadId || !/^[0-9a-f-]{36}$/i.test(uploadId)) {
-    req.resume();
-    res.status(400).json({ error: 'Invalid uploadId.' });
-    return;
-  }
-  const entry = uploadRegistry.get(uploadId);
-  if (!entry) {
-    req.resume();
-    res.status(404).json({ error: 'Upload session not found or expired.' });
-    return;
-  }
-  if (entry.ownerId !== req.verifiedAuth!.uid) {
-    req.resume();
-    res.status(403).json({ error: 'Forbidden: upload session belongs to another user.' });
-    return;
-  }
-  if (!Number.isInteger(indexRaw) || indexRaw < 0) {
-    req.resume();
-    res.status(400).json({ error: 'Invalid chunk index.' });
-    return;
-  }
-  if (indexRaw !== entry.nextChunkIndex) {
-    req.resume();
-    res.status(409).json({ error: `Unexpected chunk index ${indexRaw}; expected ${entry.nextChunkIndex}.` });
-    return;
-  }
-
-  let chunkBytes = 0;
-  let responded = false;
-  const writeStream = fs.createWriteStream(entry.filePath, { flags: 'a' });
-
-  const fail = (status: number, message: string) => {
-    if (responded) return;
-    responded = true;
-    writeStream.destroy();
-    res.status(status).json({ error: message });
-  };
-
-  req.on('data', (chunk: Buffer) => {
-    chunkBytes += chunk.length;
-  });
-
-  req.on('aborted', () => {
-    fail(499, 'Upload stream aborted by client.');
-  });
-
-  req.on('error', (err) => {
-    fail(500, err.message || 'Upload stream read error.');
-  });
-
-  writeStream.on('error', (err) => {
-    fail(500, err.message || 'Disk write failed for upload chunk.');
-  });
-
-  writeStream.on('finish', () => {
-    if (responded) return;
-    responded = true;
-    entry.receivedBytes += chunkBytes;
-    entry.nextChunkIndex += 1;
-    res.json({ ok: true, receivedBytes: entry.receivedBytes });
-  });
-
-  req.pipe(writeStream);
+const uploadChunkRawParser = express.raw({
+  type: () => true,
+  limit: '16mb',
 });
+
+// Receive binary file chunks into serverless-safe storage (Netlify Blobs on Netlify, disk store locally)
+app.post(
+  '/api/knowledge/upload/chunk',
+  requireClerkAuth,
+  (req, res, next) => {
+    uploadChunkRawParser(req, res, (err) => {
+      if (err) {
+        const status =
+          typeof (err as { status?: unknown }).status === 'number'
+            ? (err as { status: number }).status
+            : 400;
+        res.status(status).json({
+          error:
+            status === 413
+              ? 'Upload chunk exceeds the server per-chunk size limit. Please hard-refresh the page (Ctrl+Shift+R) and try again.'
+              : err instanceof Error
+                ? err.message
+                : 'Failed to read upload chunk body.',
+        });
+        return;
+      }
+      next();
+    });
+  },
+  async (req, res) => {
+    const uploadId = String(req.query.uploadId || '').trim();
+    const indexRaw = Number(req.query.index);
+    const data = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    try {
+      const result = await saveUploadChunk({
+        uploadId,
+        index: indexRaw,
+        ownerId: req.verifiedAuth!.uid,
+        data,
+      });
+      res.json(result);
+    } catch (err) {
+      if (err instanceof UploadStoreError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to store upload chunk.',
+      });
+    }
+  },
+);
 
 app.use(express.json({ limit: '50mb' }));
 
-// Initialize a disk-backed chunked upload session for files of any size
-app.post('/api/knowledge/upload/init', requireClerkAuth, (req, res) => {
-  pruneStaleUploads();
-  const { fileName, mimeType, totalSize } = req.body as {
+// Authorized Multi-Broker & Exchange Connectivity Endpoints (zero fabricated connections)
+app.get('/api/brokers/catalog', optionalClerkAuth, (req, res) => {
+  const ownerId = req.verifiedAuth?.uid || 'guest';
+  const rawRegion = typeof req.query.region === 'string' ? req.query.region.toUpperCase() : '';
+  const countryCode = typeof req.query.countryCode === 'string' ? req.query.countryCode : undefined;
+  const timezone = typeof req.query.timezone === 'string' ? req.query.timezone : undefined;
+  const resolved = (['US', 'UK', 'EU', 'APAC', 'CA', 'GLOBAL'] as const).includes(rawRegion as any)
+    ? { region: rawRegion as import('./src/types/trading').BrokerRegion, label: rawRegion }
+    : resolveUserRegion({ countryCode, timezone });
+  res.json({
+    region: resolved.region,
+    regionLabel: resolved.label,
+    brokers: listBrokerProfilesForOwner(ownerId, resolved.region),
+  });
+});
+
+app.get('/api/brokers/for-symbol', optionalClerkAuth, (req, res) => {
+  const ownerId = req.verifiedAuth?.uid || 'guest';
+  const symbolParam = String(req.query.symbol || 'FX_IDC:EURUSD').trim();
+  const rawRegion = typeof req.query.region === 'string' ? req.query.region.toUpperCase() : '';
+  const countryCode = typeof req.query.countryCode === 'string' ? req.query.countryCode : undefined;
+  const timezone = typeof req.query.timezone === 'string' ? req.query.timezone : undefined;
+  const includeOtherRegions = String(req.query.includeOtherRegions ?? 'true') !== 'false';
+  const resolved = (['US', 'UK', 'EU', 'APAC', 'CA', 'GLOBAL'] as const).includes(rawRegion as any)
+    ? { region: rawRegion as import('./src/types/trading').BrokerRegion, label: rawRegion }
+    : resolveUserRegion({ countryCode, timezone });
+  const meta = findSymbolMeta(symbolParam);
+  const matches = listBrokersForSymbol(ownerId, meta, resolved.region, includeOtherRegions);
+  res.json({
+    symbol: meta.symbol,
+    ticker: meta.name,
+    instrumentType: matches[0]?.instrumentType ?? meta.type,
+    region: resolved.region,
+    regionLabel: resolved.label,
+    brokers: matches,
+  });
+});
+
+app.post('/api/brokers/connect', optionalClerkAuth, async (req, res) => {
+  const ownerId = req.verifiedAuth?.uid || 'guest';
+  const { brokerId, credentials } = (req.body || {}) as {
+    brokerId?: import('./src/types/trading').BrokerProviderId;
+    credentials?: Record<string, string>;
+  };
+  if (!brokerId) {
+    res.status(400).json({ error: 'brokerId is required.' });
+    return;
+  }
+  try {
+    const broker = await connectBrokerForOwner(ownerId, brokerId, credentials || {});
+    res.json({ ok: true, broker, brokers: listBrokerProfilesForOwner(ownerId) });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Broker authorization failed.',
+    });
+  }
+});
+
+app.post('/api/brokers/disconnect', optionalClerkAuth, (req, res) => {
+  const ownerId = req.verifiedAuth?.uid || 'guest';
+  const { brokerId } = (req.body || {}) as {
+    brokerId?: import('./src/types/trading').BrokerProviderId;
+  };
+  if (!brokerId) {
+    res.status(400).json({ error: 'brokerId is required.' });
+    return;
+  }
+  const brokers = disconnectBrokerForOwner(ownerId, brokerId);
+  res.json({ ok: true, brokers });
+});
+
+// Initialize a serverless-safe chunked upload session for files of any size
+app.post('/api/knowledge/upload/init', requireClerkAuth, async (req, res) => {
+  pruneStaleDiskUploads();
+  const { fileName, mimeType, totalSize, totalChunks, chunkSizeBytes } = req.body as {
     fileName?: string;
     mimeType?: string;
     totalSize?: number;
+    totalChunks?: number;
+    chunkSizeBytes?: number;
   };
-  const safeName = path.basename(String(fileName || 'upload.bin')).slice(0, 180) || 'upload.bin';
-  const rawExt = path.extname(safeName).replace(/[^a-zA-Z0-9.]/g, '').slice(0, 12);
-  const uploadId = randomUUID();
-  const filePath = path.join(UPLOAD_DIR, `${uploadId}${rawExt || '.bin'}`);
   try {
-    fs.writeFileSync(filePath, Buffer.alloc(0));
+    const session = await initUploadSession({
+      ownerId: req.verifiedAuth!.uid,
+      fileName,
+      mimeType,
+      totalSize,
+      totalChunks,
+      chunkSizeBytes,
+    });
+    res.json(session);
   } catch (err) {
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to allocate temp file.' });
-    return;
+    if (err instanceof UploadStoreError) {
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Unable to initialize upload session.',
+    });
   }
-
-  uploadRegistry.set(uploadId, {
-    ownerId: req.verifiedAuth!.uid,
-    filePath,
-    fileName: safeName,
-    mimeType: String(mimeType || 'application/octet-stream').slice(0, 120),
-    totalSize: Math.max(0, Number(totalSize || 0)),
-    receivedBytes: 0,
-    nextChunkIndex: 0,
-    createdAt: Date.now(),
-  });
-
-  res.json({ uploadId, fileName: safeName });
 });
 
 // Phase 3A.1.2 / 3A.2: Gemini Video Capabilities & Non-PII Cache Counters
@@ -383,8 +418,8 @@ function serializeCloudJobCheckpoint(job: NonNullable<ReturnType<typeof getInges
   };
 }
 
-// Phase 3A.2: Start an async checkpointed ingestion job (strictly authenticated via verified Firebase ID token)
-app.post('/api/knowledge/jobs', requireClerkAuth, (req, res) => {
+// Phase 3A.2: Start an async checkpointed ingestion job (strictly authenticated via verified Clerk JWT)
+app.post('/api/knowledge/jobs', requireClerkAuth, async (req, res) => {
   const ownerId = req.verifiedAuth!.uid;
   const body = (req.body || {}) as {
     sourceType?: 'pdf' | 'book' | 'youtube' | 'notes';
@@ -407,20 +442,31 @@ app.post('/api/knowledge/jobs', requireClerkAuth, (req, res) => {
     return;
   }
 
+  let materializedUpload: MaterializedUpload | null = null;
   let resolvedFilePath: string | undefined;
   let resolvedSize: number | undefined;
   let resolvedMime: string | undefined;
   let resolvedName: string | undefined;
   if (body.uploadId) {
-    const entry = uploadRegistry.get(String(body.uploadId));
-    if (!entry || !fs.existsSync(entry.filePath)) {
-      res.status(404).json({ error: 'Uploaded file session not found or expired.' });
+    try {
+      materializedUpload = await materializeUploadToTempFile({
+        uploadId: String(body.uploadId),
+        ownerId,
+      });
+      resolvedFilePath = materializedUpload.filePath;
+      resolvedSize = materializedUpload.receivedBytes;
+      resolvedMime = materializedUpload.mimeType;
+      resolvedName = materializedUpload.fileName;
+    } catch (err) {
+      if (err instanceof UploadStoreError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to retrieve uploaded file.',
+      });
       return;
     }
-    resolvedFilePath = entry.filePath;
-    resolvedSize = entry.receivedBytes;
-    resolvedMime = entry.mimeType;
-    resolvedName = entry.fileName;
   }
 
   const { job, deduplicated } = findOrCreateIdempotentJob<ExtractedKnowledgeOutput>({
@@ -433,6 +479,9 @@ app.post('/api/knowledge/jobs', requireClerkAuth, (req, res) => {
   });
 
   if (deduplicated) {
+    if (materializedUpload) {
+      void materializedUpload.cleanup();
+    }
     res.status(200).json({
       jobId: job.id,
       status: job.status,
@@ -479,6 +528,10 @@ app.post('/api/knowledge/jobs', requireClerkAuth, (req, res) => {
         Object.keys(activeJob.checkpoints.completedSegments).length > 0 ? 'partial' : 'failed';
       activeJob.error = err instanceof Error ? err.message : String(err);
       return activeJob;
+    } finally {
+      if (materializedUpload) {
+        await materializedUpload.cleanup();
+      }
     }
   });
 
@@ -1037,7 +1090,7 @@ app.get('/api/location/detect', async (req, res) => {
 
 // 4. Knowledge Extraction (Any Document, Image, Book, YouTube -> Strategy)
 app.post('/api/knowledge/analyze', async (req, res) => {
-  let uploadIdToClean: string | null = null;
+  let materializedUpload: MaterializedUpload | null = null;
   try {
     const authResult = await verifyOptionalAnalyzeRequestAuth(req);
     if (!authResult.ok) {
@@ -1094,16 +1147,22 @@ app.post('/api/knowledge/analyze', async (req, res) => {
     let resolvedName = fileName;
 
     if (uploadId) {
-      const entry = uploadRegistry.get(String(uploadId));
-      if (!entry || !fs.existsSync(entry.filePath)) {
-        res.status(404).json({ error: 'Uploaded file session not found or expired. Please upload again.' });
-        return;
+      try {
+        materializedUpload = await materializeUploadToTempFile({
+          uploadId: String(uploadId),
+          ownerId: verifiedOwnerId,
+        });
+      } catch (err) {
+        if (err instanceof UploadStoreError) {
+          res.status(err.status).json({ error: err.message });
+          return;
+        }
+        throw err;
       }
-      uploadIdToClean = String(uploadId);
-      resolvedFilePath = entry.filePath;
-      resolvedSize = entry.receivedBytes;
-      resolvedMime = resolvedMime || entry.mimeType;
-      resolvedName = resolvedName || entry.fileName;
+      resolvedFilePath = materializedUpload.filePath;
+      resolvedSize = materializedUpload.receivedBytes;
+      resolvedMime = resolvedMime || materializedUpload.mimeType;
+      resolvedName = resolvedName || materializedUpload.fileName;
     }
 
     const activeJob =
@@ -1203,9 +1262,39 @@ app.post('/api/knowledge/analyze', async (req, res) => {
     const message = error instanceof Error ? error.message : 'Knowledge extraction failed.';
     res.status(500).json({ error: message });
   } finally {
-    if (uploadIdToClean) {
-      removeUploadEntry(uploadIdToClean);
+    if (materializedUpload) {
+      await materializedUpload.cleanup();
     }
+  }
+});
+
+// On-demand Document Developer: derives points, reasons, connections & writes a full structured document
+app.post('/api/knowledge/develop-document', optionalClerkAuth, async (req, res) => {
+  try {
+    const body = (req.body || {}) as {
+      sourceTitle?: string;
+      sourceSummary?: string;
+      concepts?: string[];
+      rulesSummary?: string;
+      existingAnalysis?: KnowledgeDocument['documentAnalysis'];
+      strategy?: Partial<TradingStrategy>;
+      instruction?: string;
+    };
+    const sourceTitle = String(body.sourceTitle || body.strategy?.name || 'Uploaded Document').trim();
+    const documentAnalysis = await developDocumentFromKnowledgeWithGemini({
+      sourceTitle,
+      sourceSummary: body.sourceSummary ? String(body.sourceSummary) : undefined,
+      concepts: Array.isArray(body.concepts) ? body.concepts.map(String) : undefined,
+      rulesSummary: body.rulesSummary ? String(body.rulesSummary) : undefined,
+      existingAnalysis: body.existingAnalysis,
+      strategy: body.strategy,
+      instruction: body.instruction ? String(body.instruction) : undefined,
+    });
+    res.json({ ok: true, documentAnalysis });
+  } catch (error) {
+    res.status(500).json({
+      error: error instanceof Error ? error.message : 'Failed to develop document.',
+    });
   }
 });
 
@@ -1496,7 +1585,7 @@ app.post('/api/knowledge/analyze/stream', async (req, res) => {
     }
   };
 
-  let uploadIdToClean: string | null = null;
+  let materializedUpload: MaterializedUpload | null = null;
   let streamJobId = `stream-${randomUUID()}`;
   let lastProgressStep = 'Initializing strategy analysis…';
   const updateStatus = (
@@ -1579,19 +1668,30 @@ app.post('/api/knowledge/analyze/stream', async (req, res) => {
     let resolvedName = fileName;
 
     if (uploadId) {
-      const entry = uploadRegistry.get(String(uploadId));
-      if (!entry || !fs.existsSync(entry.filePath)) {
-        const msg = 'Uploaded file session not found or expired. Please upload again.';
+      updateStatus({
+        status: 'running',
+        step: `Preparing ${resolvedName || title || 'uploaded document'} for analysis…`,
+      });
+      sendEvent({ type: 'progress', step: lastProgressStep });
+      try {
+        materializedUpload = await materializeUploadToTempFile({
+          uploadId: String(uploadId),
+          ownerId: verifiedOwnerId,
+        });
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Uploaded file session not found or expired. Please upload again.';
         updateStatus({ status: 'failed', error: msg });
         sendEvent({ type: 'error', error: msg });
         res.end();
         return;
       }
-      uploadIdToClean = String(uploadId);
-      resolvedFilePath = entry.filePath;
-      resolvedSize = entry.receivedBytes;
-      resolvedMime = resolvedMime || entry.mimeType;
-      resolvedName = resolvedName || entry.fileName;
+      resolvedFilePath = materializedUpload.filePath;
+      resolvedSize = materializedUpload.receivedBytes;
+      resolvedMime = resolvedMime || materializedUpload.mimeType;
+      resolvedName = resolvedName || materializedUpload.fileName;
     }
 
     const activeJob = findOrCreateIdempotentJob<ExtractedKnowledgeOutput>({
@@ -1765,8 +1865,8 @@ app.post('/api/knowledge/analyze/stream', async (req, res) => {
     });
   } finally {
     clearInterval(heartbeatTimer);
-    if (uploadIdToClean) {
-      removeUploadEntry(uploadIdToClean);
+    if (materializedUpload) {
+      await materializedUpload.cleanup();
     }
     if (!res.writableEnded && !res.destroyed) {
       res.end();
@@ -1780,7 +1880,7 @@ async function processChatRequest(
     ownerId?: string;
     idempotencyKey?: string;
     message: string;
-    history: Array<{ role: 'user' | 'assistant'; content: string }>;
+    history: Array<{ role: 'user' | 'assistant'; content: string; strategyId?: string; strategyName?: string }>;
     symbol: string;
     timeframe: Timeframe;
     activeStrategy: TradingStrategy | null;
@@ -1792,6 +1892,7 @@ async function processChatRequest(
     openTradesCount: number;
     behaviorReport?: TraderBehaviorReport;
     latestBacktest?: BacktestResult | null;
+    backtestHistory?: BacktestResult[];
     traderProfile?: Partial<TraderProfile> | null;
     revisionFromStage?: AgentStageNumber;
     previousWorkflowRun?: WorkflowRun;
@@ -1815,6 +1916,7 @@ async function processChatRequest(
     openTradesCount,
     behaviorReport,
     latestBacktest,
+    backtestHistory,
     traderProfile,
     revisionFromStage,
     previousWorkflowRun,
@@ -2137,6 +2239,17 @@ async function processChatRequest(
     recommendedAdjustments: [],
   };
 
+  const ownerPaperSessions = listPaperTradingSessions(ownerId || 'guest').map((s) => ({
+    sessionId: s.id,
+    strategyId: s.strategyId,
+    strategyName: s.strategyName,
+    symbol: s.symbol,
+    timeframe: s.timeframe,
+    status: s.status,
+    realizedPnl: s.realizedPnl,
+    tradesExecuted: s.tradesExecuted,
+  }));
+
   const result = await runOrchestratedChatTurn({
     ownerId,
     idempotencyKey,
@@ -2156,6 +2269,8 @@ async function processChatRequest(
     openTradesCount: Number(openTradesCount || 0),
     behaviorReport: safeBehaviorReport,
     latestBacktest: latestBacktest ?? null,
+    backtestHistory: Array.isArray(backtestHistory) ? backtestHistory : undefined,
+    activePaperSessions: ownerPaperSessions,
     executedBacktest,
     traderProfile: traderProfile ?? null,
     autonomousRequested: autoTradeReq && !btPlan.shouldRun,
@@ -3547,8 +3662,17 @@ async function startServer() {
     app.use('/api', (_req, res) => {
       res.status(404).json({ error: 'API route not found.' });
     });
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        setHeaders: (res, servedPath) => {
+          if (servedPath.endsWith('index.html')) {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          }
+        },
+      }),
+    );
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }

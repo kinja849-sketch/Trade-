@@ -196,8 +196,9 @@ export function assembleCognitiveMemory(
   }));
 
   const matchingBacktest =
+    scopedStrategy &&
     input.latestBacktest &&
-    (!scopedStrategy || input.latestBacktest.strategyId === scopedStrategy.id)
+    input.latestBacktest.strategyId === scopedStrategy.id
       ? {
           symbol: input.latestBacktest.symbol,
           timeframe: input.latestBacktest.timeframe,

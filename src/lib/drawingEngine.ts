@@ -964,9 +964,13 @@ export interface ResolvedPositionMetrics {
   stopTicks: number;
   accountSize: number;
   riskPct: number;
+  riskMode: 'percent' | 'amount';
   riskAmount: number;
   rewardAmount: number;
   quantity: number;
+  lotSize: number;
+  contractSize: number;
+  currency: string;
 }
 
 export function resolvePositionMetrics(
@@ -1021,10 +1025,30 @@ export function resolvePositionMetrics(
   const targetTicks = Math.round(rewardDist / Math.max(1e-9, minMove));
   const stopTicks = Math.round(riskDist / Math.max(1e-9, minMove));
 
-  const accountSize = d.accountSize ?? 10000;
-  const riskPct = d.riskPct ?? 1;
-  const riskAmount = accountSize * (riskPct / 100);
-  const quantity = riskDist > 0 ? riskAmount / riskDist : 0;
+  const accountSize = Math.max(1, d.accountSize ?? 10000);
+  const riskMode: 'percent' | 'amount' = d.riskMode === 'amount' ? 'amount' : 'percent';
+  const contractSize = Math.max(0.0001, d.contractSize ?? 1);
+  const currency = d.currency || 'USD';
+  let riskAmount: number;
+  let riskPct: number;
+  if (riskMode === 'amount' && typeof d.riskAmountInput === 'number' && d.riskAmountInput > 0) {
+    riskAmount = d.riskAmountInput;
+    riskPct = (riskAmount / accountSize) * 100;
+  } else {
+    riskPct = d.riskPct ?? 1;
+    riskAmount = accountSize * (riskPct / 100);
+  }
+  const hasExplicitLots = typeof d.lotSize === 'number' && Number.isFinite(d.lotSize) && d.lotSize > 0;
+  const quantity = hasExplicitLots
+    ? d.lotSize! * contractSize
+    : riskDist > 0
+      ? riskAmount / riskDist
+      : 0;
+  const lotSize = contractSize > 0 ? quantity / contractSize : quantity;
+  if (hasExplicitLots) {
+    riskAmount = quantity * riskDist;
+    riskPct = (riskAmount / accountSize) * 100;
+  }
   const rewardAmount = quantity * rewardDist;
 
   return {
@@ -1042,9 +1066,13 @@ export function resolvePositionMetrics(
     stopTicks,
     accountSize,
     riskPct,
+    riskMode,
     riskAmount,
     rewardAmount,
     quantity,
+    lotSize,
+    contractSize,
+    currency,
   };
 }
 

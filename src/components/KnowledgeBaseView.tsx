@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { formatFileSize } from '../lib/chunkedUpload';
+import { DevelopedDocumentCard } from './DevelopedDocumentCard';
 import type {
   AgentStageNumber,
   ExternalTradingViewVerificationEntry,
@@ -71,6 +72,7 @@ interface KnowledgeBaseViewProps {
   } | null>;
   onDeleteDoc: (docId: string) => Promise<void>;
   onDeleteStrategy: (strategyId: string) => Promise<void>;
+  onDevelopDocument?: (docId: string, instruction?: string) => Promise<void>;
 }
 
 const LEARNING_STAGES: Array<{ id: StrategyLearningStage; num: string; label: string }> = [
@@ -106,6 +108,7 @@ export function KnowledgeBaseView({
   onLoadStrategyHistory,
   onDeleteDoc,
   onDeleteStrategy,
+  onDevelopDocument,
 }: KnowledgeBaseViewProps) {
   const [sourceType, setSourceType] = useState<'pdf' | 'youtube' | 'book'>('pdf');
   const [title, setTitle] = useState('');
@@ -135,6 +138,7 @@ export function KnowledgeBaseView({
   const [tvReportById, setTvReportById] = useState<
     Record<string, ExternalTradingViewVerificationReport>
   >({});
+  const [developingDocId, setDevelopingDocId] = useState<string | null>(null);
   const [revisionDraftById, setRevisionDraftById] = useState<Record<string, string>>({});
   const loadedHistoryIdsRef = useRef<Set<string>>(new Set());
 
@@ -1438,6 +1442,45 @@ export function KnowledgeBaseView({
                       <div className="text-[11px] font-mono text-[#2962FF]">
                         Indicators: {d.indicators.join(' · ')}
                       </div>
+                    )}
+                    {d.documentAnalysis ? (
+                      <div className="pt-1">
+                        <DevelopedDocumentCard
+                          report={d.documentAnalysis}
+                          onDevelopCustom={
+                            onDevelopDocument
+                              ? (instruction) => onDevelopDocument(d.id, instruction)
+                              : undefined
+                          }
+                        />
+                      </div>
+                    ) : (
+                      onDevelopDocument && (
+                        <div className="pt-1">
+                          <button
+                            type="button"
+                            disabled={developingDocId === d.id}
+                            onClick={async () => {
+                              setDevelopingDocId(d.id);
+                              try {
+                                await onDevelopDocument(d.id);
+                              } finally {
+                                setDevelopingDocId(null);
+                              }
+                            }}
+                            className="px-2.5 py-1.5 rounded text-xs font-medium bg-[#2962FF]/10 text-[#2962FF] hover:bg-[#2962FF] hover:text-white disabled:opacity-50 inline-flex items-center gap-1.5 transition-colors"
+                          >
+                            {developingDocId === d.id ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <FileText className="w-3.5 h-3.5" />
+                            )}
+                            {developingDocId === d.id
+                              ? 'Deriving Points, Reasons, Connections & Developing Document…'
+                              : 'Derive Points, Reasons, Connections & Develop Document'}
+                          </button>
+                        </div>
+                      )
                     )}
                   </div>
                 ))}

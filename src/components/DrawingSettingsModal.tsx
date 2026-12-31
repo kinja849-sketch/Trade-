@@ -391,15 +391,15 @@ export function DrawingSettingsModal({
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
           {tab === 'style' && (
             <>
-              {/* Position Tool Inputs & Style */}
+              {/* Position Tool Inputs & Style (TradingView-Equivalent) */}
               {isPos && posMetrics ? (
-                <div className="space-y-4">
+                <div className="space-y-3.5">
                   <div className="grid grid-cols-2 gap-3">
                     <div className="space-y-1">
-                      <label className="text-[11.5px] text-[#787B86]">Account Size ($)</label>
+                      <label className="text-[11.5px] text-[#787B86]">Account Size ({draft.currency || 'USD'})</label>
                       <input
                         type="number"
-                        min={100}
+                        min={1}
                         step={500}
                         value={draft.accountSize ?? 10000}
                         onChange={(e) => {
@@ -410,18 +410,140 @@ export function DrawingSettingsModal({
                       />
                     </div>
                     <div className="space-y-1">
-                      <label className="text-[11.5px] text-[#787B86]">Risk per Trade (%)</label>
+                      <label className="text-[11.5px] text-[#787B86]">Risk Mode</label>
+                      <div className="flex items-center gap-1.5">
+                        <select
+                          value={draft.riskMode || 'percent'}
+                          onChange={(e) =>
+                            commitLive({
+                              ...draft,
+                              riskMode: e.target.value as 'percent' | 'amount',
+                              lotSize: undefined,
+                            })
+                          }
+                          className="w-20 px-1.5 py-1.5 rounded-[5px] border border-[#D1D4DC] dark:border-[#363A45] bg-white dark:bg-[#131722] text-[12px] outline-none focus:border-[#2962FF]"
+                        >
+                          <option value="percent">%</option>
+                          <option value="amount">$</option>
+                        </select>
+                        {(draft.riskMode || 'percent') === 'percent' ? (
+                          <input
+                            type="number"
+                            min={0.05}
+                            max={100}
+                            step={0.25}
+                            value={draft.riskPct ?? 1}
+                            onChange={(e) => {
+                              const v = Math.max(0.05, Math.min(100, Number(e.target.value) || 1));
+                              commitLive({ ...draft, riskMode: 'percent', riskPct: v, lotSize: undefined });
+                            }}
+                            className="flex-1 min-w-0 px-2 py-1.5 rounded-[5px] border border-[#D1D4DC] dark:border-[#363A45] bg-white dark:bg-[#131722] text-[13px] font-mono outline-none focus:border-[#2962FF]"
+                          />
+                        ) : (
+                          <input
+                            type="number"
+                            min={1}
+                            step={25}
+                            value={draft.riskAmountInput ?? Math.round(posMetrics.riskAmount)}
+                            onChange={(e) => {
+                              const v = Math.max(1, Number(e.target.value) || 100);
+                              commitLive({ ...draft, riskMode: 'amount', riskAmountInput: v, lotSize: undefined });
+                            }}
+                            className="flex-1 min-w-0 px-2 py-1.5 rounded-[5px] border border-[#D1D4DC] dark:border-[#363A45] bg-white dark:bg-[#131722] text-[13px] font-mono outline-none focus:border-[#2962FF]"
+                          />
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Direct Entry / Target / Stop Price Inputs + Lot Size */}
+                  <div className="grid grid-cols-3 gap-2">
+                    <div className="space-y-1">
+                      <label className="text-[11px] text-[#787B86]">Entry Price</label>
                       <input
                         type="number"
-                        min={0.1}
-                        max={100}
-                        step={0.25}
-                        value={draft.riskPct ?? 1}
+                        step={minMove}
+                        value={Number(posMetrics.entryPrice.toFixed(precision))}
                         onChange={(e) => {
-                          const v = Math.max(0.05, Math.min(100, Number(e.target.value) || 1));
-                          commitLive({ ...draft, riskPct: v });
+                          const v = Number(e.target.value);
+                          if (Number.isFinite(v) && v > 0) {
+                            commitLive({ ...draft, p1: { ...draft.p1, price: v } });
+                          }
                         }}
-                        className="w-full px-2.5 py-1.5 rounded-[5px] border border-[#D1D4DC] dark:border-[#363A45] bg-white dark:bg-[#131722] text-[13px] font-mono outline-none focus:border-[#2962FF]"
+                        className="w-full px-2 py-1 rounded-[5px] border border-[#D1D4DC] dark:border-[#363A45] bg-white dark:bg-[#131722] text-[12px] font-mono outline-none focus:border-[#2962FF]"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[11px] text-[#089981]">Take Profit</label>
+                      <input
+                        type="number"
+                        step={minMove}
+                        value={Number(posMetrics.targetPrice.toFixed(precision))}
+                        onChange={(e) => {
+                          const v = Number(e.target.value);
+                          if (Number.isFinite(v) && v > 0) {
+                            commitLive({
+                              ...draft,
+                              targetPrice: v,
+                              p2: { time: posMetrics.endTime, price: v },
+                            });
+                          }
+                        }}
+                        className="w-full px-2 py-1 rounded-[5px] border border-[#D1D4DC] dark:border-[#363A45] bg-white dark:bg-[#131722] text-[12px] font-mono outline-none focus:border-[#089981]"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[11px] text-[#F23645]">Stop Loss</label>
+                      <input
+                        type="number"
+                        step={minMove}
+                        value={Number(posMetrics.stopPrice.toFixed(precision))}
+                        onChange={(e) => {
+                          const v = Number(e.target.value);
+                          if (Number.isFinite(v) && v > 0) {
+                            commitLive({
+                              ...draft,
+                              stopPrice: v,
+                              p3: { time: draft.p1.time, price: v },
+                            });
+                          }
+                        }}
+                        className="w-full px-2 py-1 rounded-[5px] border border-[#D1D4DC] dark:border-[#363A45] bg-white dark:bg-[#131722] text-[12px] font-mono outline-none focus:border-[#F23645]"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <label className="text-[11px] text-[#787B86]">Lot / Quantity Override (Optional)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        step={0.01}
+                        placeholder={`Auto (${posMetrics.lotSize.toFixed(2)})`}
+                        value={draft.lotSize ?? ''}
+                        onChange={(e) => {
+                          const raw = e.target.value.trim();
+                          commitLive({
+                            ...draft,
+                            lotSize: raw === '' ? undefined : Math.max(0.0001, Number(raw) || 0.01),
+                          });
+                        }}
+                        className="w-full px-2 py-1 rounded-[5px] border border-[#D1D4DC] dark:border-[#363A45] bg-white dark:bg-[#131722] text-[12px] font-mono outline-none focus:border-[#2962FF]"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[11px] text-[#787B86]">Contract Size (Units / Lot)</label>
+                      <input
+                        type="number"
+                        min={0.0001}
+                        step={1}
+                        value={draft.contractSize ?? 1}
+                        onChange={(e) => {
+                          const v = Math.max(0.0001, Number(e.target.value) || 1);
+                          commitLive({ ...draft, contractSize: v });
+                        }}
+                        className="w-full px-2 py-1 rounded-[5px] border border-[#D1D4DC] dark:border-[#363A45] bg-white dark:bg-[#131722] text-[12px] font-mono outline-none focus:border-[#2962FF]"
                       />
                     </div>
                   </div>
@@ -434,7 +556,7 @@ export function DrawingSettingsModal({
                       </div>
                     </div>
                     <div>
-                      <div className="text-[#787B86]">Position Qty</div>
+                      <div className="text-[#787B86]">Qty ({posMetrics.lotSize.toFixed(2)} lots)</div>
                       <div className="font-semibold text-[#131722] dark:text-white">
                         {posMetrics.quantity >= 100
                           ? Math.round(posMetrics.quantity).toLocaleString()
@@ -449,31 +571,116 @@ export function DrawingSettingsModal({
                     </div>
                   </div>
 
+                  {/* Independent Profit & Stop Colors + Opacity */}
                   <div className="flex items-center justify-between">
-                    <span className="text-[13px]">Profit Zone Color</span>
+                    <span className="text-[13px]">Profit Zone Fill &amp; Opacity</span>
                     {renderColorButton(
                       'profitColor',
                       draft.profitColor ?? '#089981',
                       (hex) => commitLive({ ...draft, profitColor: hex }),
-                      draft.fillOpacity ?? 20,
-                      (op) => commitLive({ ...draft, fillOpacity: op }),
+                      draft.profitOpacity ?? draft.fillOpacity ?? 20,
+                      (op) => commitLive({ ...draft, profitOpacity: op }),
                     )}
                   </div>
                   <div className="flex items-center justify-between">
-                    <span className="text-[13px]">Stop Zone Color</span>
+                    <span className="text-[13px]">Stop Zone Fill &amp; Opacity</span>
                     {renderColorButton(
                       'stopColor',
                       draft.stopColor ?? '#F23645',
                       (hex) => commitLive({ ...draft, stopColor: hex }),
-                      draft.fillOpacity ?? 20,
-                      (op) => commitLive({ ...draft, fillOpacity: op }),
+                      draft.stopOpacity ?? draft.fillOpacity ?? 20,
+                      (op) => commitLive({ ...draft, stopOpacity: op }),
                     )}
                   </div>
-                  {renderCheckbox(
-                    Boolean(draft.compactStats),
-                    (checked) => commitLive({ ...draft, compactStats: checked }),
-                    'Compact stats mode',
-                  )}
+
+                  {/* Entry Divider Line Style */}
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[13px]">Entry Line</span>
+                    <div className="flex items-center gap-1.5">
+                      {renderColorButton(
+                        'entryLineColor',
+                        draft.entryLineColor ?? '#D1D4DC',
+                        (hex) => commitLive({ ...draft, entryLineColor: hex }),
+                      )}
+                      <select
+                        value={draft.entryLineStyle || 'solid'}
+                        onChange={(e) =>
+                          commitLive({
+                            ...draft,
+                            entryLineStyle: e.target.value as 'solid' | 'dashed' | 'dotted',
+                          })
+                        }
+                        className="px-2 py-1 rounded border border-[#D1D4DC] dark:border-[#363A45] bg-white dark:bg-[#131722] text-[11.5px]"
+                      >
+                        <option value="solid">Solid</option>
+                        <option value="dashed">Dashed</option>
+                        <option value="dotted">Dotted</option>
+                      </select>
+                      <select
+                        value={draft.entryLineWidth ?? 1}
+                        onChange={(e) =>
+                          commitLive({
+                            ...draft,
+                            entryLineWidth: Number(e.target.value) as 1 | 2 | 3 | 4,
+                          })
+                        }
+                        className="px-1.5 py-1 rounded border border-[#D1D4DC] dark:border-[#363A45] bg-white dark:bg-[#131722] text-[11.5px]"
+                      >
+                        <option value={1}>1px</option>
+                        <option value={2}>2px</option>
+                        <option value={3}>3px</option>
+                        <option value={4}>4px</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  {/* Label Text Color & Font Size */}
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[13px]">Label Text &amp; Size</span>
+                    <div className="flex items-center gap-1.5">
+                      {renderColorButton(
+                        'labelTextColor',
+                        draft.labelTextColor ?? '#FFFFFF',
+                        (hex) => commitLive({ ...draft, labelTextColor: hex }),
+                      )}
+                      <select
+                        value={draft.labelFontSize ?? 10}
+                        onChange={(e) =>
+                          commitLive({ ...draft, labelFontSize: Number(e.target.value) })
+                        }
+                        className="px-2 py-1 rounded border border-[#D1D4DC] dark:border-[#363A45] bg-white dark:bg-[#131722] text-[11.5px]"
+                      >
+                        {[9, 10, 11, 12, 13, 14].map((sz) => (
+                          <option key={sz} value={sz}>
+                            {sz}px
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2 pt-1">
+                    {renderCheckbox(
+                      draft.showBorders !== false,
+                      (checked) => commitLive({ ...draft, showBorders: checked }),
+                      'Show zone borders',
+                    )}
+                    {renderCheckbox(
+                      draft.showPriceLabel !== false,
+                      (checked) => commitLive({ ...draft, showPriceLabel: checked }),
+                      'Show price labels',
+                    )}
+                    {renderCheckbox(
+                      Boolean(draft.alwaysShowStats),
+                      (checked) => commitLive({ ...draft, alwaysShowStats: checked }),
+                      'Always show stats',
+                    )}
+                    {renderCheckbox(
+                      Boolean(draft.compactStats),
+                      (checked) => commitLive({ ...draft, compactStats: checked }),
+                      'Compact stats mode',
+                    )}
+                  </div>
                 </div>
               ) : (
                 <>

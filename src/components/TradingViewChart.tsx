@@ -47,6 +47,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { SymbolBadge, splitPricePipette } from './SymbolBadge';
+import { AssetBrokersPopover } from './AssetBrokersPopover';
 import { renderDrawingToolIcon } from './DrawingToolbar';
 import { DrawingSvgLayer, type EditHandleMode } from './DrawingSvgLayer';
 import { DrawingContextMenu, DrawingFloatingToolbar } from './DrawingFloatingToolbar';
@@ -405,7 +406,16 @@ interface TradingViewChartProps {
   symbol: string;
   symbolDescription?: string;
   exchange?: string;
+  symbolMarket?: MarketCategory;
+  symbolInstrumentType?: string;
   pricescale?: number;
+  brokers?: import('../types/trading').BrokerProfile[];
+  selectedBrokerId?: import('../types/trading').BrokerProviderId;
+  userRegion?: import('../types/trading').BrokerRegion;
+  userRegionLabel?: string;
+  onSelectBrokerFeed?: (brokerSymbol: string, brokerId: import('../types/trading').BrokerProviderId) => void;
+  onConnectBroker?: (brokerSymbol: string, brokerId: import('../types/trading').BrokerProviderId) => void;
+  onOpenTradingPanel?: () => void;
   timeframe: Timeframe;
   bars: OHLCVBar[];
   htfBars?: OHLCVBar[];
@@ -644,7 +654,16 @@ export function TradingViewChart({
   symbol,
   symbolDescription,
   exchange,
+  symbolMarket,
+  symbolInstrumentType,
   pricescale = 100,
+  brokers,
+  selectedBrokerId = 'paper',
+  userRegion = 'GLOBAL',
+  userRegionLabel = 'Global',
+  onSelectBrokerFeed,
+  onConnectBroker,
+  onOpenTradingPanel,
   timeframe,
   bars,
   htfBars = [],
@@ -1646,18 +1665,33 @@ export function TradingViewChart({
     if (chartMode !== 'strategy' || !containerRef.current) return;
 
     const el = containerRef.current;
-    const bg = darkMode ? '#131722' : '#FFFFFF';
-    const text = darkMode ? '#B2B5BE' : '#131722';
-    const gridColor = darkMode ? 'rgba(42, 46, 57, 0.45)' : 'rgba(42, 46, 57, 0.06)';
+    const defaultBg = darkMode ? '#131722' : '#FFFFFF';
+    const text = appearance.scaleTextColor || (darkMode ? '#B2B5BE' : '#131722');
+    const defaultGridColor = darkMode ? 'rgba(42, 46, 57, 0.48)' : 'rgba(42, 46, 57, 0.08)';
     const showVert = appearance.showVertGrid ?? appearance.showGrid;
     const showHorz = appearance.showHorzGrid ?? appearance.showGrid;
-    const border = darkMode ? '#2A2E39' : '#EBEBEB';
+    const gridStyleNum = appearance.gridStyle === 'dashed' ? 2 : appearance.gridStyle === 'dotted' ? 1 : 0;
+    const crosshairStyleNum =
+      appearance.crosshairStyle === 'solid' ? 0 : appearance.crosshairStyle === 'dotted' ? 1 : 2;
+    const crosshairCol = appearance.crosshairColor || (darkMode ? '#758696' : '#9598A1');
+    const border = appearance.scaleBorderColor || (darkMode ? '#2A2E39' : '#EBEBEB');
+    const bgConfig =
+      appearance.backgroundType === 'gradient'
+        ? {
+            type: ColorType.VerticalGradient as const,
+            topColor: appearance.backgroundTopColor || defaultBg,
+            bottomColor: appearance.backgroundBottomColor || (darkMode ? '#1E222D' : '#F3F4F6'),
+          }
+        : {
+            type: ColorType.Solid as const,
+            color: appearance.backgroundColor || defaultBg,
+          };
 
     const chart = createChart(el, {
       width: el.clientWidth,
       height: el.clientHeight,
       layout: {
-        background: { type: ColorType.Solid, color: bg },
+        background: bgConfig,
         textColor: text,
         fontFamily: "-apple-system, BlinkMacSystemFont, 'Trebuchet MS', Roboto, Ubuntu, sans-serif",
         fontSize: 11,
@@ -1666,27 +1700,27 @@ export function TradingViewChart({
       grid: {
         vertLines: {
           visible: showVert,
-          color: showVert ? gridColor : 'transparent',
-          style: 0,
+          color: showVert ? (appearance.vertGridColor || defaultGridColor) : 'transparent',
+          style: gridStyleNum,
         },
         horzLines: {
           visible: showHorz,
-          color: showHorz ? gridColor : 'transparent',
-          style: 0,
+          color: showHorz ? (appearance.horzGridColor || defaultGridColor) : 'transparent',
+          style: gridStyleNum,
         },
       },
       crosshair: {
         mode: CrosshairMode.Normal,
         vertLine: {
-          color: darkMode ? '#758696' : '#9598A1',
+          color: crosshairCol,
           width: 1,
-          style: 2,
+          style: crosshairStyleNum,
           labelBackgroundColor: darkMode ? '#363A45' : '#131722',
         },
         horzLine: {
-          color: darkMode ? '#758696' : '#9598A1',
+          color: crosshairCol,
           width: 1,
-          style: 2,
+          style: crosshairStyleNum,
           labelBackgroundColor: darkMode ? '#363A45' : '#131722',
         },
       },
@@ -1772,12 +1806,12 @@ export function TradingViewChart({
       mainSeries = chart.addSeries(CandlestickSeries, {
         upColor: isHollow ? 'transparent' : appearance.upColor,
         downColor: appearance.downColor,
-        borderVisible: true,
-        borderUpColor: appearance.upColor,
-        borderDownColor: appearance.downColor,
-        wickVisible: true,
-        wickUpColor: appearance.upColor,
-        wickDownColor: appearance.downColor,
+        borderVisible: appearance.borderVisible !== false,
+        borderUpColor: appearance.borderUpColor || appearance.upColor,
+        borderDownColor: appearance.borderDownColor || appearance.downColor,
+        wickVisible: appearance.wickVisible !== false,
+        wickUpColor: appearance.wickUpColor || appearance.upColor,
+        wickDownColor: appearance.wickDownColor || appearance.downColor,
         priceFormat,
       });
     }
@@ -1914,8 +1948,6 @@ export function TradingViewChart({
     darkMode,
     chartMode,
     appearance.showVolume,
-    appearance.upColor,
-    appearance.downColor,
     precision,
     minMove,
     scheduleOverlaySync,
@@ -1942,33 +1974,114 @@ export function TradingViewChart({
     scheduleOverlaySync();
   }, [chartMode, timezone, timeframe, scheduleOverlaySync]);
 
-  // 1b. LIVE GRID LINE UPDATES (never tears down chart or resets zoom)
+  // 1b. LIVE CANVAS, BACKGROUND GRADIENT, GRID, CROSSHAIR, SCALES & CANDLESTICK UPDATES (never tears down chart or resets zoom)
   useEffect(() => {
     const chart = chartRef.current;
+    const mainSeries = mainSeriesRef.current;
     if (chartMode !== 'strategy' || !chart) return;
+    const defaultBg = darkMode ? '#131722' : '#FFFFFF';
     const showVert = appearance.showVertGrid ?? appearance.showGrid;
     const showHorz = appearance.showHorzGrid ?? appearance.showGrid;
-    const gridColor = darkMode ? 'rgba(42, 46, 57, 0.55)' : 'rgba(224, 227, 235, 0.75)';
+    const defaultGridColor = darkMode ? 'rgba(42, 46, 57, 0.48)' : 'rgba(42, 46, 57, 0.08)';
+    const gridStyleNum = appearance.gridStyle === 'dashed' ? 2 : appearance.gridStyle === 'dotted' ? 1 : 0;
+    const crosshairStyleNum =
+      appearance.crosshairStyle === 'solid' ? 0 : appearance.crosshairStyle === 'dotted' ? 1 : 2;
+    const crosshairCol = appearance.crosshairColor || (darkMode ? '#758696' : '#9598A1');
+    const border = appearance.scaleBorderColor || (darkMode ? '#2A2E39' : '#EBEBEB');
+    const textCol = appearance.scaleTextColor || (darkMode ? '#B2B5BE' : '#131722');
+
     chart.applyOptions({
+      layout: {
+        background:
+          appearance.backgroundType === 'gradient'
+            ? {
+                type: ColorType.VerticalGradient,
+                topColor: appearance.backgroundTopColor || defaultBg,
+                bottomColor: appearance.backgroundBottomColor || (darkMode ? '#1E222D' : '#F3F4F6'),
+              }
+            : {
+                type: ColorType.Solid,
+                color: appearance.backgroundColor || defaultBg,
+              },
+        textColor: textCol,
+      },
       grid: {
         vertLines: {
           visible: showVert,
-          color: showVert ? gridColor : 'transparent',
-          style: 0,
+          color: showVert ? (appearance.vertGridColor || defaultGridColor) : 'transparent',
+          style: gridStyleNum,
         },
         horzLines: {
           visible: showHorz,
-          color: showHorz ? gridColor : 'transparent',
-          style: 0,
+          color: showHorz ? (appearance.horzGridColor || defaultGridColor) : 'transparent',
+          style: gridStyleNum,
         },
       },
+      crosshair: {
+        vertLine: {
+          color: crosshairCol,
+          style: crosshairStyleNum,
+        },
+        horzLine: {
+          color: crosshairCol,
+          style: crosshairStyleNum,
+        },
+      },
+      rightPriceScale: { borderColor: border },
+      timeScale: { borderColor: border },
     });
+
+    if (mainSeries) {
+      if (chartStyle === 'candles' || chartStyle === 'hollow_candles' || chartStyle === 'heikin_ashi') {
+        const isHollow = chartStyle === 'hollow_candles';
+        mainSeries.applyOptions({
+          upColor: isHollow ? 'transparent' : appearance.upColor,
+          downColor: appearance.downColor,
+          borderVisible: appearance.borderVisible !== false,
+          borderUpColor: appearance.borderUpColor || appearance.upColor,
+          borderDownColor: appearance.borderDownColor || appearance.downColor,
+          wickVisible: appearance.wickVisible !== false,
+          wickUpColor: appearance.wickUpColor || appearance.upColor,
+          wickDownColor: appearance.wickDownColor || appearance.downColor,
+        });
+      } else if (chartStyle === 'bars') {
+        mainSeries.applyOptions({
+          upColor: appearance.upColor,
+          downColor: appearance.downColor,
+        });
+      } else if (chartStyle === 'baseline') {
+        mainSeries.applyOptions({
+          topLineColor: appearance.upColor,
+          bottomLineColor: appearance.downColor,
+        });
+      }
+    }
   }, [
     chartMode,
+    chartStyle,
     darkMode,
+    appearance.upColor,
+    appearance.downColor,
+    appearance.borderUpColor,
+    appearance.borderDownColor,
+    appearance.borderVisible,
+    appearance.wickUpColor,
+    appearance.wickDownColor,
+    appearance.wickVisible,
+    appearance.backgroundType,
+    appearance.backgroundColor,
+    appearance.backgroundTopColor,
+    appearance.backgroundBottomColor,
     appearance.showGrid,
     appearance.showVertGrid,
     appearance.showHorzGrid,
+    appearance.vertGridColor,
+    appearance.horzGridColor,
+    appearance.gridStyle,
+    appearance.crosshairColor,
+    appearance.crosshairStyle,
+    appearance.scaleTextColor,
+    appearance.scaleBorderColor,
   ]);
 
   // 2. DATA UPDATE LIFECYCLE
@@ -2000,10 +2113,20 @@ export function TradingViewChart({
             close: b.close,
           };
 
+    const volUpBase = appearance.volumeUpColor || appearance.upColor || '#089981';
+    const volDownBase = appearance.volumeDownColor || appearance.downColor || '#F23645';
+    const hexToVolRgba = (hex: string, fallback: string) => {
+      const m = hex.trim().match(/^#?([0-9a-f]{6})$/i);
+      if (!m) return fallback;
+      const n = parseInt(m[1], 16);
+      return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, 0.28)`;
+    };
+    const volUpRgba = hexToVolRgba(volUpBase, 'rgba(8, 153, 129, 0.24)');
+    const volDownRgba = hexToVolRgba(volDownBase, 'rgba(242, 54, 69, 0.24)');
     const toVol = (b: OHLCVBar) => ({
       time: b.time as UTCTimestamp,
       value: b.volume,
-      color: b.close >= b.open ? 'rgba(8, 153, 129, 0.24)' : 'rgba(242, 54, 69, 0.24)',
+      color: b.close >= b.open ? volUpRgba : volDownRgba,
     });
 
     const setLogicalRangeSafe = (from: number, to: number, pinToLive?: boolean) => {
@@ -2397,8 +2520,14 @@ export function TradingViewChart({
     };
 
     if (activeStrategy?.compilerSpec?.executable_logic) {
-      // Strictly mirror ONLY indicators explicitly extracted from the document/video
+      // Deduplicate against managed `strat-ind-*` studies so hiding/recoloring in legend/settings controls the real plot
+      const managedStratKeys = new Set(
+        activeIndicators
+          .filter((i) => i.id.startsWith('strat-ind-'))
+          .map((i) => `${i.type}:${i.period ?? 0}`),
+      );
       (execInds || []).forEach((ind, idx) => {
+        if (managedStratKeys.has(`${ind.type}:${ind.period || 0}`)) return;
         const col =
           ind.color_hex && /^#[0-9a-f]{3,8}$/i.test(ind.color_hex.trim())
             ? ind.color_hex.trim()
@@ -3900,12 +4029,14 @@ export function TradingViewChart({
         return;
       }
 
-      // Cursor click on empty chart deselects drawing & dismisses temp measure
+      // Cursor click on empty chart deselects drawing & dismisses temp measure (only when pointerdown actually started on empty chart)
       if (activeTool === 'cursor') {
-        const moved = session ? Math.hypot(e.clientX - session.startClientX, e.clientY - session.startClientY) : 0;
-        if (moved < 6) {
-          setSelectedDrawingId(null);
-          setTempMeasureDrawing(null);
+        if (session) {
+          const moved = Math.hypot(e.clientX - session.startClientX, e.clientY - session.startClientY);
+          if (moved < 6) {
+            setSelectedDrawingId(null);
+            setTempMeasureDrawing(null);
+          }
         }
         return;
       }
@@ -4930,14 +5061,20 @@ export function TradingViewChart({
             onContextMenu={handleContextMenu}
             onWheel={scheduleOverlaySync}
           >
-            {/* Optional Subtle Symbol Watermark (Symbol + Timeframe ONLY — no TradingView emblem) */}
+            {/* Optional Subtle Symbol Watermark (Customizable color & opacity) */}
             {appearance.showWatermark && (
-              <div className="pointer-events-none absolute inset-0 z-0 flex flex-col items-center justify-center opacity-[0.05] dark:opacity-[0.06] select-none pr-16 pb-6">
-                <div className="text-5xl sm:text-7xl font-bold tracking-tight text-[#131722] dark:text-white">
+              <div
+                className="pointer-events-none absolute inset-0 z-0 flex flex-col items-center justify-center select-none pr-16 pb-6"
+                style={{
+                  opacity: appearance.watermarkOpacity ?? (darkMode ? 0.06 : 0.05),
+                  color: appearance.watermarkColor || (darkMode ? '#FFFFFF' : '#131722'),
+                }}
+              >
+                <div className="text-5xl sm:text-7xl font-bold tracking-tight">
                   {shortTicker} {TIMEFRAME_SHORT_LABELS[timeframe] || timeframe.toUpperCase()}
                 </div>
                 {symbolDescription && (
-                  <div className="text-lg sm:text-2xl font-medium text-[#131722] dark:text-white mt-1">
+                  <div className="text-lg sm:text-2xl font-medium mt-1">
                     {symbolDescription}
                   </div>
                 )}
@@ -4976,6 +5113,22 @@ export function TradingViewChart({
                       {exchange || activeSessionLabel.replace('_', ' ')}
                     </span>
                   </div>
+
+                  {!compact && (
+                    <AssetBrokersPopover
+                      symbol={symbol}
+                      symbolDescription={symbolDescription}
+                      market={symbolMarket}
+                      instrumentType={symbolInstrumentType}
+                      brokers={brokers}
+                      selectedBrokerId={selectedBrokerId}
+                      userRegion={userRegion}
+                      userRegionLabel={userRegionLabel}
+                      onSelectBrokerFeed={onSelectBrokerFeed}
+                      onConnectBroker={onConnectBroker}
+                      onOpenTradingPanel={onOpenTradingPanel}
+                    />
+                  )}
 
                   {chartStyle === 'heikin_ashi' && (
                     <span className="px-1 py-0.5 rounded bg-[#2962FF]/12 text-[#2962FF] text-[10px] font-semibold">

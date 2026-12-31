@@ -824,6 +824,9 @@ export function serializeStrategyFieldsForFirestore(
   const visualSpecJson = strategy.visualSpec
     ? safeJsonStringify(strategy.visualSpec, VISUAL_SPEC_JSON_MAX)
     : '';
+  const savedChartConfigJson = strategy.savedChartConfig
+    ? safeJsonStringify(strategy.savedChartConfig, VISUAL_SPEC_JSON_MAX)
+    : '';
   const pineScript = clampStr(strategy.pineScript || '', PINE_SCRIPT_MAX);
 
   const cleanSymbols = (strategy.preferredSymbols || [])
@@ -881,6 +884,7 @@ export function serializeStrategyFieldsForFirestore(
     description,
     compilerSpecJson,
     visualSpecJson,
+    savedChartConfigJson,
     pineScript,
     modelVariantId: strategy.modelVariantId ? sanitizeFirestoreId(strategy.modelVariantId, '') : '',
     modelVariantName: clampStr(strategy.modelVariantName || '', 160),
@@ -957,6 +961,16 @@ export function deserializeStrategyFromFirestore(
     description: String(data.description || ''),
     pineScript,
     visualSpec,
+    savedChartConfig:
+      typeof data.savedChartConfigJson === 'string' && data.savedChartConfigJson
+        ? (() => {
+            try {
+              return JSON.parse(data.savedChartConfigJson) as TradingStrategy['savedChartConfig'];
+            } catch {
+              return undefined;
+            }
+          })()
+        : undefined,
     compilerSpec,
     modelVariantId: typeof data.modelVariantId === 'string' && data.modelVariantId ? data.modelVariantId : undefined,
     modelVariantName: typeof data.modelVariantName === 'string' && data.modelVariantName ? data.modelVariantName : undefined,

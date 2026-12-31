@@ -56,6 +56,9 @@ interface BacktesterViewProps {
   lifecycleError?: string | null;
   darkMode: boolean;
   latestResult: BacktestResult | null;
+  backtestHistory?: BacktestResult[];
+  onSelectHistoricalBacktest?: (bt: BacktestResult, showOnChart?: boolean) => void;
+  onDeleteHistoricalBacktest?: (backtestId: string) => void;
   onRunBacktest: (params: {
     strategy: TradingStrategy;
     symbol: string;
@@ -95,6 +98,9 @@ export function BacktesterView({
   lifecycleError = null,
   darkMode,
   latestResult,
+  backtestHistory = [],
+  onSelectHistoricalBacktest,
+  onDeleteHistoricalBacktest,
   onRunBacktest,
   onRetryAutoBacktest,
   onDeployStrategyToWorkspace,
@@ -897,6 +903,117 @@ export function BacktesterView({
           </div>
         </div>
       )}
+
+      {/* Dedicated Backtest History Archive */}
+      <div className="border border-slate-200 dark:border-[#2A2E39] bg-white dark:bg-[#1E222D] rounded-md overflow-hidden">
+        <div className="px-4 py-3 border-b border-slate-200 dark:border-[#2A2E39] flex items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+              Backtest History ({backtestHistory.length})
+            </h2>
+            <p className="text-[11px] text-slate-500 dark:text-[#787B86]">
+              Every completed backtest and replay session is archived here. Overlays only appear on the live chart when explicitly reopened.
+            </p>
+          </div>
+        </div>
+        {backtestHistory.length === 0 ? (
+          <div className="p-6 text-xs text-slate-500 dark:text-[#787B86]">
+            No archived backtest sessions yet. Run a backtest above to record it in history.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[760px] text-left text-xs">
+              <thead className="bg-slate-50 dark:bg-[#181C27] text-[10.5px] font-mono uppercase text-slate-500 dark:text-[#787B86] border-b border-slate-200 dark:border-[#2A2E39]">
+                <tr>
+                  <th className="px-3 py-2">Strategy (Ver)</th>
+                  <th className="px-3 py-2">Symbol / TF</th>
+                  <th className="px-3 py-2">Config</th>
+                  <th className="px-3 py-2 text-right">Return</th>
+                  <th className="px-3 py-2 text-right">Win Rate</th>
+                  <th className="px-3 py-2 text-right">PF</th>
+                  <th className="px-3 py-2 text-right">Trades</th>
+                  <th className="px-3 py-2">Recorded</th>
+                  <th className="px-3 py-2 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200 dark:divide-[#2A2E39] font-mono tabular-nums">
+                {backtestHistory.map((run) => {
+                  const isActiveReview = result?.id === run.id;
+                  return (
+                    <tr
+                      key={run.id}
+                      className={
+                        isActiveReview
+                          ? 'bg-[#2962FF]/8'
+                          : 'hover:bg-slate-50 dark:hover:bg-[#131722]/60'
+                      }
+                    >
+                      <td className="px-3 py-2 font-sans font-medium text-slate-900 dark:text-white">
+                        {run.strategyName}{' '}
+                        <span className="text-[10px] font-mono text-slate-500">
+                          v{run.strategyVersion || 1}
+                        </span>
+                      </td>
+                      <td className="px-3 py-2 text-slate-700 dark:text-[#D1D4DC]">
+                        {run.symbol.split(':')[1] || run.symbol} · {run.timeframe.toUpperCase()}
+                      </td>
+                      <td className="px-3 py-2 text-[11px] text-slate-500 dark:text-[#787B86]">
+                        ${run.initialCapital.toLocaleString()}
+                        {run.configUsed?.riskPerTradePct ? ` · ${run.configUsed.riskPerTradePct}%` : ''}
+                      </td>
+                      <td
+                        className={`px-3 py-2 text-right font-semibold ${
+                          run.totalReturnPct >= 0 ? 'text-[#089981]' : 'text-[#F23645]'
+                        }`}
+                      >
+                        {run.totalReturnPct >= 0 ? '+' : ''}
+                        {run.totalReturnPct}%
+                      </td>
+                      <td className="px-3 py-2 text-right">{run.winRate}%</td>
+                      <td className="px-3 py-2 text-right">{run.profitFactor}</td>
+                      <td className="px-3 py-2 text-right">{run.totalTrades}</td>
+                      <td className="px-3 py-2 text-[11px] text-slate-500">
+                        {run.createdAt ? new Date(run.createdAt).toLocaleString() : '—'}
+                      </td>
+                      <td className="px-3 py-2 text-right whitespace-nowrap space-x-1.5 font-sans">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setResult(run);
+                            onSelectHistoricalBacktest?.(run, false);
+                          }}
+                          className="px-2 py-1 rounded border border-slate-300 dark:border-[#363A45] text-[11px] text-slate-700 dark:text-[#D1D4DC] hover:border-[#2962FF] hover:text-[#2962FF]"
+                        >
+                          Review
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setResult(run);
+                            onSelectHistoricalBacktest?.(run, true);
+                          }}
+                          className="px-2 py-1 rounded bg-[#2962FF] hover:bg-[#1E53E5] text-white text-[11px]"
+                        >
+                          Reopen on Chart
+                        </button>
+                        {onDeleteHistoricalBacktest && (
+                          <button
+                            type="button"
+                            onClick={() => onDeleteHistoricalBacktest(run.id)}
+                            className="px-2 py-1 rounded border border-slate-300 dark:border-[#363A45] text-[11px] text-slate-500 hover:border-[#F23645] hover:text-[#F23645]"
+                          >
+                            Delete
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
     </div>
   );
 }

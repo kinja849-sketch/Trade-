@@ -55,6 +55,7 @@ export default async function handler(req: Request): Promise<Response> {
   headers.delete('host');
   headers.delete('connection');
   headers.delete('content-length');
+  headers.delete('transfer-encoding');
 
   const method = req.method.toUpperCase();
   const hasBody = method !== 'GET' && method !== 'HEAD';

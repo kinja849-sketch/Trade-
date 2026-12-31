@@ -66,8 +66,13 @@ import {
   signOutUser,
   type AppUser as User,
 } from './lib/backend';
-import { uploadFileInChunks } from './lib/chunkedUpload';
+import {
+  canInlineDocumentFile,
+  readFileAsBase64,
+  uploadFileInChunks,
+} from './lib/chunkedUpload';
 import { authFetch } from './lib/authFetch';
+import { resolveUserRegion } from './lib/brokerCatalog';
 import { evaluateCausalReplaySignal } from './lib/liveReplayEngine';
 import {
   applyLiveTickToBarSeries,
@@ -86,6 +91,7 @@ import {
   createBehaviorProposalToFirestore,
   createTradeInFirestore,
   deleteAlertFromFirestore,
+  deleteBacktestFromFirestore,
   deleteKnowledgeDocFromFirestore,
   deleteStrategyFromFirestore,
   deleteWatchlistFromFirestore,
@@ -112,12 +118,15 @@ import {
   saveWatchlistToFirestore,
   saveWorkflowRunToFirestore,
   saveWorkspaceCommandAuditToFirestore,
+  saveWorkspaceVisualsToFirestore,
   subscribeUserCollections,
   syncIngestionJobSegmentToFirestore,
   syncIngestionJobToFirestore,
   syncPaperOrderToFirestore,
   syncPaperTradingSessionToFirestore,
   updateAlertStatusInFirestore,
+  updateKnowledgeDocAnalysisInFirestore,
+  updateStrategyChartConfigInFirestore,
   updateStrategyParamsInFirestore,
   updateStrategyPineInFirestore,
   updateTradeBracketsInFirestore,
@@ -847,7 +856,27 @@ export default function App() {
     }, 3200);
   }, []);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [backtestHistory, setBacktestHistory] = useState<BacktestResult[]>(() => {
+    try {
+      const raw = window.localStorage.getItem('stratview.backtest_history.v1');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed.slice(0, 40);
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return [];
+  });
   const [latestBacktest, setLatestBacktest] = useState<BacktestResult | null>(null);
+  const [selectedBrokerId, setSelectedBrokerId] = useState<import('./types/trading').BrokerProviderId>('paper');
+  const [brokersCatalog, setBrokersCatalog] = useState<import('./types/trading').BrokerProfile[]>([]);
+  const [requestedBrokerConnect, setRequestedBrokerConnect] = useState<{
+    brokerId: import('./types/trading').BrokerProviderId;
+    nonce: number;
+  } | null>(null);
+  const autoTradeSessionStrategyIdRef = useRef<string>('');
+  const visualsHydratedFromCloudRef = useRef<boolean>(false);
   const [overlayBacktestOnChart, setOverlayBacktestOnChart] = useState(false);
   const [backtestLifecycle, setBacktestLifecycle] = useState<BacktestLifecycleState>('idle');
   const [backtestStatusMessage, setBacktestStatusMessage] = useState<string | null>(null);
@@ -929,6 +958,77 @@ export default function App() {
       window.removeEventListener('resize', onResize);
     };
   }, [headerPopover]);
+
+  const resolvedUserRegion = useMemo(
+    () =>
+      resolveUserRegion({
+        countryCode: traderProfile.detectedLocation?.countryCode,
+        timezone: settings.timezone,
+        regionLabel: settings.region,
+      }),
+    [traderProfile.detectedLocation?.countryCode, settings.timezone, settings.region],
+  );
+
+  // Fetch TradingView-style broker catalog filtered for the user's region & auth state
+  useEffect(() => {
+    let cancelled = false;
+    authFetch(`/api/brokers/catalog?region=${encodeURIComponent(resolvedUserRegion.region)}`)
+      .then((r) => r.json())
+      .then((json: { brokers?: import('./types/trading').BrokerProfile[] }) => {
+        if (!cancelled && Array.isArray(json.brokers)) {
+          setBrokersCatalog(json.brokers);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, user?.uid, resolvedUserRegion.region]);
+
+  const handleSelectSymbolWithBroker = useCallback(
+    (nextSymbol: string, brokerId?: import('./types/trading').BrokerProviderId) => {
+      const clean = nextSymbol.trim().toUpperCase();
+      // Ensure dynamically chosen broker-scoped symbols (e.g. FXCM:EURUSD, IBKR:AAPL, TRADOVATE:ES1!) exist in symbols state
+      setSymbols((prev) => {
+        if (prev.some((s) => s.symbol.toUpperCase() === clean)) return prev;
+        const parts = clean.split(':');
+        const exch = parts.length > 1 ? parts[0] : 'MARKET';
+        const rawTicker = parts.length > 1 ? parts[1] : parts[0];
+        const baseMatch = prev.find(
+          (s) => s.name.toUpperCase() === rawTicker || s.name.toUpperCase() === rawTicker.replace(/USDT$/i, 'USD'),
+        );
+        if (baseMatch) {
+          return [
+            ...prev,
+            {
+              ...baseMatch,
+              symbol: clean,
+              ticker: clean,
+              name: rawTicker,
+              exchange: exch,
+              description: `${baseMatch.description} (${exch})`,
+            },
+          ];
+        }
+        return prev;
+      });
+      setActiveSymbol(clean);
+      setOverlayBacktestOnChart(false);
+      if (brokerId) setSelectedBrokerId(brokerId);
+    },
+    [],
+  );
+
+  const handleConnectBrokerForSymbol = useCallback(
+    (nextSymbol: string, brokerId: import('./types/trading').BrokerProviderId) => {
+      handleSelectSymbolWithBroker(nextSymbol, brokerId);
+      setActiveTab('workspace');
+      setBottomDockTab('trading');
+      setBottomDockOpen(true);
+      setRequestedBrokerConnect({ brokerId, nonce: Date.now() });
+    },
+    [handleSelectSymbolWithBroker],
+  );
 
   // Sync dark class
   useEffect(() => {
@@ -1379,9 +1479,10 @@ export default function App() {
           hydrateStrategyPineMeta(normalizeStrategyEngine(s)),
         );
         setStrategies(normalized);
-        setActiveStrategyId((prev) =>
-          normalized.some((s) => s.id === prev) ? prev : normalized[0]?.id ?? '',
-        );
+        setActiveStrategyId((prev) => {
+          if (prev === '') return '';
+          return normalized.some((s) => s.id === prev) ? prev : normalized[0]?.id ?? '';
+        });
       },
       onTrades: (t) => setTrades(t),
       onMessages: (msgs) => {
@@ -1411,12 +1512,58 @@ export default function App() {
       onBehaviorProfile: (p) => setBehaviorProfile(p),
       onProposals: (props) => setProposals(props),
       onWorkflowRuns: (runs) => setWorkflowRuns(runs),
+      onBacktestHistory: (runs) => {
+        setBacktestHistory(runs);
+      },
       onLatestBacktest: (bt) => {
         if (bt) setLatestBacktest((prev) => prev || bt);
+      },
+      onWorkspaceVisuals: (visuals) => {
+        if (visualsHydratedFromCloudRef.current) return;
+        visualsHydratedFromCloudRef.current = true;
+        if (visuals.appearance) {
+          setAppearance((prev) => ({ ...DEFAULT_APPEARANCE, ...prev, ...visuals.appearance }));
+        }
+        if (Array.isArray(visuals.drawings) && visuals.drawings.length > 0) {
+          setDrawings((prev) => (prev.length > 0 ? prev : visuals.drawings!));
+        }
+        if (typeof visuals.activeStrategyId === 'string') {
+          setActiveStrategyId(visuals.activeStrategyId);
+        }
+        if (visuals.selectedBrokerId) {
+          setSelectedBrokerId(visuals.selectedBrokerId as import('./types/trading').BrokerProviderId);
+        }
       },
     });
     return unsub;
   }, [authReady, user?.uid]);
+
+  // Persist Chart Appearance, Drawings, Active Strategy & Broker Selection to Supabase (debounced)
+  useEffect(() => {
+    if (!authReady || !user?.uid) return;
+    const uid = user.uid;
+    const timer = window.setTimeout(() => {
+      void saveWorkspaceVisualsToFirestore(uid, {
+        appearance,
+        drawings,
+        activeStrategyId,
+        selectedBrokerId,
+      }).catch(() => {});
+    }, 1200);
+    return () => window.clearTimeout(timer);
+  }, [authReady, user?.uid, appearance, drawings, activeStrategyId, selectedBrokerId]);
+
+  // Persist guest backtest history locally
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        'stratview.backtest_history.v1',
+        JSON.stringify(backtestHistory.slice(0, 40)),
+      );
+    } catch {
+      // ignore quota errors
+    }
+  }, [backtestHistory]);
 
   // Idempotent legacy v1 -> v2 Firestore strategy migration (sequential, single-attempt per session per doc)
   useEffect(() => {
@@ -1646,6 +1793,7 @@ export default function App() {
           .then((json) => {
             if (json?.session) {
               activePaperSessionIdRef.current = json.session.id;
+              autoTradeSessionStrategyIdRef.current = activeStrategy.id;
               if (user?.uid) void syncPaperTradingSessionToFirestore(user.uid, json.session);
             }
             const trailLabel = trailingStopConfigRef.current.enabled
@@ -1669,6 +1817,7 @@ export default function App() {
             showPositionToast(`Auto-Trade Warning: ${msg}`);
           });
       } else {
+        autoTradeSessionStrategyIdRef.current = '';
         if (activePaperSessionIdRef.current) {
           const sid = activePaperSessionIdRef.current;
           activePaperSessionIdRef.current = null;
@@ -1692,11 +1841,7 @@ export default function App() {
   }, [activeStrategy, activeSymbol, timeframe, settings, traderProfile.fictionalCapital, user?.uid, showPositionToast]);
   void syncPaperOrderToFirestore;
 
-  const syncStrategyIndicatorsToChart = useCallback((strat: TradingStrategy | null) => {
-    if (!strat) {
-      setIndicators((prev) => prev.filter((ind) => !ind.id.startsWith('strat-ind-')));
-      return;
-    }
+  const buildDefaultStrategyIndicators = useCallback((strat: TradingStrategy): ChartIndicatorInstance[] => {
     const exec = strat.compilerSpec?.executable_logic;
     const specIndicators = exec?.indicators ?? [];
     const condTypes = new Set([
@@ -1713,7 +1858,7 @@ export default function App() {
       'supertrend',
       'vwap',
     ]);
-    const palette: Record<ChartIndicatorInstance['type'], string> = {
+    const palette: Partial<Record<ChartIndicatorInstance['type'], string>> = {
       ema: '#2962FF',
       sma: '#F59E0B',
       bb: '#8B5CF6',
@@ -1725,17 +1870,26 @@ export default function App() {
     };
     const mapped: ChartIndicatorInstance[] = [];
     const seen = new Set<string>();
-    const addStudy = (type: ChartIndicatorInstance['type'], period: number, label?: string) => {
+    const addStudy = (
+      type: ChartIndicatorInstance['type'],
+      period: number,
+      label?: string,
+      colorHex?: string,
+    ) => {
       const p = Math.max(2, Math.round(period));
       const key = `${type}:${p}`;
       if (seen.has(key)) return;
       seen.add(key);
+      const validHex =
+        colorHex && /^#[0-9a-f]{3,8}$/i.test(colorHex.trim())
+          ? colorHex.trim()
+          : palette[type] || '#2962FF';
       mapped.push({
-        id: `strat-ind-${type}-${p}`,
+        id: `strat-ind-${strat.id}-${type}-${p}`,
         type,
         label: label || `${type.toUpperCase()}(${p})`,
         period: p,
-        color: palette[type] || '#2962FF',
+        color: validHex,
         visible: true,
       });
     };
@@ -1744,7 +1898,7 @@ export default function App() {
       const t = spec.type as ChartIndicatorInstance['type'];
       if (!supported.has(t)) continue;
       const defaultPeriod = t === 'rsi' ? 14 : t === 'bb' ? 20 : t === 'stoch' ? 14 : t === 'supertrend' ? 10 : 20;
-      addStudy(t, spec.period || defaultPeriod, spec.label);
+      addStudy(t, spec.period || defaultPeriod, spec.label, spec.color_hex);
     }
     if (condTypes.has('price_above_vwap') || condTypes.has('price_below_vwap')) {
       addStudy('vwap', 20, 'VWAP');
@@ -1760,12 +1914,199 @@ export default function App() {
     ) {
       addStudy('stoch', 14, 'Stochastic(14)');
     }
-
-    setIndicators((prev) => {
-      const manual = prev.filter((ind) => !ind.id.startsWith('strat-ind-'));
-      return [...manual, ...mapped];
-    });
+    return mapped;
   }, []);
+
+  const syncStrategyIndicatorsToChart = useCallback(
+    (strat: TradingStrategy | null) => {
+      if (!strat) {
+        setIndicators((prev) => prev.filter((ind) => !ind.id.startsWith('strat-ind-')));
+        return;
+      }
+      // Restore previously customized indicators if saved on the strategy, otherwise derive defaults once
+      const restored =
+        Array.isArray(strat.savedChartConfig?.indicators) && strat.savedChartConfig.indicators.length > 0
+          ? strat.savedChartConfig.indicators
+          : buildDefaultStrategyIndicators(strat);
+
+      setIndicators((prev) => {
+        const manual = prev.filter((ind) => !ind.id.startsWith('strat-ind-'));
+        return [...manual, ...restored];
+      });
+    },
+    [buildDefaultStrategyIndicators],
+  );
+
+  const handleUpdateStrategyChartConfig = useCallback(
+    (strategyId: string, config: import('./types/trading').StrategySavedChartConfig) => {
+      setStrategies((prev) =>
+        prev.map((s) =>
+          s.id === strategyId
+            ? {
+                ...s,
+                savedChartConfig: config,
+                visualSpec: config.visualSpec
+                  ? ({ ...(s.visualSpec || {}), ...config.visualSpec } as StrategyVisualSpec)
+                  : s.visualSpec,
+              }
+            : s,
+        ),
+      );
+      if (strategyId === activeStrategyId && config.timeframe && replayMode === 'idle') {
+        setTimeframe(config.timeframe);
+      }
+      if (user?.uid) {
+        void updateStrategyChartConfigInFirestore(strategyId, config).catch(() => {});
+      }
+    },
+    [activeStrategyId, replayMode, user?.uid],
+  );
+
+  const handleSwitchActiveStrategy = useCallback(
+    (nextStrategyId: string) => {
+      // 1. Snapshot outgoing strategy's current indicator customizations before switching (never delete/modify rules)
+      if (activeStrategyId && activeStrategyId !== nextStrategyId) {
+        const outgoingStrat = strategies.find((s) => s.id === activeStrategyId);
+        const currentStratInds = indicators.filter((ind) => ind.id.startsWith('strat-ind-'));
+        if (outgoingStrat && currentStratInds.length > 0) {
+          const snapshotConfig: import('./types/trading').StrategySavedChartConfig = {
+            ...(outgoingStrat.savedChartConfig || {}),
+            indicators: currentStratInds,
+            updatedAt: new Date().toISOString(),
+          };
+          setStrategies((prev) =>
+            prev.map((s) => (s.id === outgoingStrat.id ? { ...s, savedChartConfig: snapshotConfig } : s)),
+          );
+          if (user?.uid) {
+            void updateStrategyChartConfigInFirestore(outgoingStrat.id, snapshotConfig).catch(() => {});
+          }
+        }
+      }
+
+      // 2. Deactivate stale chart backtest overlays & isolate latestBacktest to the newly selected strategy
+      setOverlayBacktestOnChart(false);
+      setActiveStrategyId(nextStrategyId);
+
+      const nextStrat = nextStrategyId ? strategies.find((s) => s.id === nextStrategyId) ?? null : null;
+      if (nextStrat) {
+        const matchingHistorical = backtestHistory.find((bt) => bt.strategyId === nextStrat.id) ?? null;
+        setLatestBacktest(matchingHistorical);
+        const savedTf = nextStrat.savedChartConfig?.timeframe || nextStrat.timeframe;
+        if (replayMode === 'idle' && savedTf) {
+          setTimeframe(savedTf);
+        }
+      } else {
+        setLatestBacktest(null);
+      }
+    },
+    [activeStrategyId, strategies, indicators, backtestHistory, replayMode, user?.uid],
+  );
+
+  const cleanupTemporaryBacktestAndReplayArtifacts = useCallback(() => {
+    setOverlayBacktestOnChart(false);
+    setReplayPlaying(false);
+    replayPlayingRef.current = false;
+    setReplayMode('idle');
+    setReplayTime(null);
+    setReplayStartTime(null);
+    setReplayTrades([]);
+    setAiFocusedControl(null);
+    setAiOrderPreview(null);
+    setAiReplayStatus(null);
+    setAiNewsAlertBanner(null);
+    setPendingOrders((prev) => prev.filter((o) => o.mode !== 'replay'));
+    // Remove ONLY temporary AI/backtest replay drawings; preserve manual user drawings & active strategy indicator
+    setDrawings((prev) => prev.filter((d) => !d.id.startsWith('ai-pos-') && !d.id.includes('-ctx-')));
+  }, []);
+
+  const archiveBacktestRun = useCallback(
+    (run: BacktestResult) => {
+      setBacktestHistory((prev) => {
+        const deduped = prev.filter((item) => item.id !== run.id);
+        return [run, ...deduped].slice(0, 40);
+      });
+      if (user?.uid) {
+        void saveBacktestToFirestore(user.uid, run).catch(() => {});
+      }
+    },
+    [user?.uid],
+  );
+
+  const handleSelectHistoricalBacktest = useCallback(
+    (bt: BacktestResult, showOnChart = false) => {
+      setLatestBacktest(bt);
+      if (showOnChart) {
+        if (bt.strategyId && bt.strategyId !== activeStrategyId && strategies.some((s) => s.id === bt.strategyId)) {
+          setActiveStrategyId(bt.strategyId);
+        }
+        setPanes((prev) =>
+          prev.map((p, idx) =>
+            idx === activePaneIdx ? { ...p, symbol: bt.symbol, timeframe: bt.timeframe } : p,
+          ),
+        );
+        setOverlayBacktestOnChart(true);
+        setChartMode('strategy');
+        setActiveTab('workspace');
+        if (bt.trades.length > 0) {
+          setFocusTimestamp(bt.trades[bt.trades.length - 1].entryTime);
+        }
+      }
+    },
+    [activePaneIdx, activeStrategyId, strategies],
+  );
+
+  const handleUpdateIndicator = useCallback(
+    (id: string, patch: Partial<ChartIndicatorInstance>) => {
+      setIndicators((prev) => {
+        const next = prev.map((ind) => (ind.id === id ? { ...ind, ...patch } : ind));
+        if (id.startsWith('strat-ind-') && activeStrategy) {
+          const stratInds = next.filter((ind) => ind.id.startsWith('strat-ind-'));
+          handleUpdateStrategyChartConfig(activeStrategy.id, {
+            ...(activeStrategy.savedChartConfig || {}),
+            indicators: stratInds,
+            updatedAt: new Date().toISOString(),
+          });
+        }
+        return next;
+      });
+    },
+    [activeStrategy, handleUpdateStrategyChartConfig],
+  );
+
+  const handleToggleIndicator = useCallback(
+    (id: string) => {
+      setIndicators((prev) => {
+        const next = prev.map((ind) => (ind.id === id ? { ...ind, visible: !ind.visible } : ind));
+        if (id.startsWith('strat-ind-') && activeStrategy) {
+          const stratInds = next.filter((ind) => ind.id.startsWith('strat-ind-'));
+          handleUpdateStrategyChartConfig(activeStrategy.id, {
+            ...(activeStrategy.savedChartConfig || {}),
+            indicators: stratInds,
+            updatedAt: new Date().toISOString(),
+          });
+        }
+        return next;
+      });
+    },
+    [activeStrategy, handleUpdateStrategyChartConfig],
+  );
+
+  const handleDeleteHistoricalBacktest = useCallback(
+    (backtestId: string) => {
+      setBacktestHistory((prev) => prev.filter((bt) => bt.id !== backtestId));
+      setLatestBacktest((prev) => {
+        if (prev?.id === backtestId) {
+          setOverlayBacktestOnChart(false);
+          return null;
+        }
+        return prev;
+      });
+      if (user?.uid) {
+        void deleteBacktestFromFirestore(backtestId).catch(() => {});
+      }
+    },
+    [user?.uid],
+  );
 
   const lastSyncedStratIdRef = useRef<string>('');
   useEffect(() => {
@@ -2710,8 +3051,96 @@ export default function App() {
       };
       setLastReplaySummary(summary);
       setReplaySummaryOpen(true);
+
+      // Archive completed replay/backtest session into dedicated History (Fix #4)
+      if (closed.length > 0 || summary.startTime) {
+        let eqRun = replayStartingCapital;
+        const eqCurve: Array<{ time: number; equity: number }> = [];
+        if (summary.startTime) eqCurve.push({ time: summary.startTime, equity: replayStartingCapital });
+        const btTrades: import('./types/trading').BacktestTrade[] = closed.map((t) => {
+          eqRun = Number((eqRun + t.pnl).toFixed(2));
+          if (t.exitTime) eqCurve.push({ time: t.exitTime, equity: eqRun });
+          return {
+            id: t.id,
+            side: t.side,
+            entryTime: t.entryTime,
+            exitTime: t.exitTime ?? t.entryTime,
+            entryPrice: t.entryPrice,
+            exitPrice: t.exitPrice ?? t.entryPrice,
+            stopLoss: t.stopLoss,
+            takeProfit: t.takeProfit,
+            pnl: t.pnl,
+            pnlPct: replayStartingCapital > 0 ? Number(((t.pnl / replayStartingCapital) * 100).toFixed(2)) : 0,
+            rr: t.stopLoss && Math.abs(t.entryPrice - t.stopLoss) > 0
+              ? Number(
+                  (
+                    ((t.side === 'LONG' ? (t.exitPrice ?? t.entryPrice) - t.entryPrice : t.entryPrice - (t.exitPrice ?? t.entryPrice)) /
+                      Math.abs(t.entryPrice - t.stopLoss))
+                  ).toFixed(2),
+                )
+              : 0,
+            session: 'new_york',
+            exitReason: t.exitReason === 'TP' ? 'TP' : t.exitReason === 'SL' ? 'SL' : 'SIGNAL_EXIT',
+            reason: t.rationale || 'Replay session execution',
+            comprehension: t.comprehension,
+          };
+        });
+        const archivedReplay: BacktestResult = {
+          id: `bt-replay-${summary.id}`,
+          strategyId: activeStrategy?.id || 'manual-replay',
+          strategyVersion: activeStrategy?.strategyVersion ?? 1,
+          strategyName: activeStrategy ? `${activeStrategy.name} (Replay)` : 'Bar Replay Session',
+          symbol: summary.symbol,
+          timeframe,
+          windowStart: summary.startTime ? new Date(summary.startTime * 1000).toISOString().slice(0, 10) : '',
+          windowEnd: summary.endTime ? new Date(summary.endTime * 1000).toISOString().slice(0, 10) : '',
+          initialCapital: summary.startingCapital,
+          finalEquity: summary.endingBalance,
+          totalReturnPct: summary.netPnlPct,
+          winRate: summary.winRate,
+          profitFactor: Number.isFinite(summary.profitFactor) ? summary.profitFactor : 0,
+          maxDrawdownPct: summary.maxDrawdownPct,
+          sharpeRatio: 0,
+          totalTrades: summary.totalTrades,
+          winningTrades: summary.wins,
+          losingTrades: summary.losses,
+          skippedBySession: 0,
+          skippedByDailyCap: 0,
+          sessionRespect: settings.enforceSessionSchedule,
+          sessionBreakdown: [],
+          equityCurve: eqCurve,
+          trades: btTrades,
+          verdict: summary.netPnlPct >= 5 && summary.profitFactor >= 1.3 ? 'PROMISING' : summary.netPnlPct >= 0 ? 'MODERATE' : 'NEEDS_REFINEMENT',
+          verdictReason: `Archived Replay session (${summary.totalTrades} trades, ${summary.winRate}% win rate, ${summary.netPnlPct >= 0 ? '+' : ''}${summary.netPnlPct}% return).`,
+          status: 'COMPLETED',
+          configUsed: {
+            initialCapital: summary.startingCapital,
+            riskPerTradePct: settings.riskPerTradePct || 1,
+            enforceSessionSchedule: settings.enforceSessionSchedule,
+            timezone: settings.timezone,
+            activeSessions: settings.activeSessions,
+            maxTradesPerDay: settings.maxTradesPerDay,
+            sourceOfTruth: 'manual_override',
+          },
+          createdAt: summary.completedAt,
+        };
+        archiveBacktestRun(archivedReplay);
+      }
     },
-    [activeSymbol, replayStartingCapital, replayStartTime, replayTimeframesUsed, timeframe],
+    [
+      activeStrategy,
+      activeSymbol,
+      archiveBacktestRun,
+      replayStartingCapital,
+      replayStartTime,
+      replayTimeframesUsed,
+      settings.activeSessions,
+      settings.enforceSessionSchedule,
+      settings.maxTradesPerDay,
+      settings.riskPerTradePct,
+      settings.timezone,
+      timeframe,
+    ],
   );
 
   const handleFinishReplay = useCallback(() => {
@@ -2733,12 +3162,19 @@ export default function App() {
       };
     });
     const finalEquity = Number((replayEquity + equityDelta).toFixed(2));
-    setReplayTrades(finalizedTrades);
-    setReplayEquity(finalEquity);
-    setReplayMode('idle');
-    setReplayTime(null);
     buildAndOpenReplaySummary(finalizedTrades, finalEquity, bar?.time ?? replayTime);
-  }, [activeBars, buildAndOpenReplaySummary, replayEquity, replayIndex, replayTime, replayTrades]);
+    cleanupTemporaryBacktestAndReplayArtifacts();
+    setReplayEquity(replayStartingCapital);
+  }, [
+    activeBars,
+    buildAndOpenReplaySummary,
+    cleanupTemporaryBacktestAndReplayArtifacts,
+    replayEquity,
+    replayIndex,
+    replayStartingCapital,
+    replayTime,
+    replayTrades,
+  ]);
 
   useEffect(() => {
     if (replayMode !== 'playing' || !replayPlaying || aiReplayStatus) return;
@@ -2771,14 +3207,10 @@ export default function App() {
   useEffect(() => {
     if (prevReplaySymbolRef.current !== activeSymbol) {
       prevReplaySymbolRef.current = activeSymbol;
-      setReplayMode('idle');
-      setReplayPlaying(false);
-      setReplayTime(null);
-      setReplayStartTime(null);
-      setReplayTrades([]);
+      cleanupTemporaryBacktestAndReplayArtifacts();
       setReplayEquity(replayStartingCapital);
     }
-  }, [activeSymbol, replayStartingCapital]);
+  }, [activeSymbol, cleanupTemporaryBacktestAndReplayArtifacts, replayStartingCapital]);
 
   const handleToggleReplayMode = () => {
     setActiveTab('workspace');
@@ -2794,9 +3226,7 @@ export default function App() {
       setReplayTrades([]);
       setReplayTimeframesUsed([timeframe]);
     } else {
-      setReplayMode('idle');
-      setReplayPlaying(false);
-      setReplayTime(null);
+      cleanupTemporaryBacktestAndReplayArtifacts();
     }
   };
 
@@ -3008,13 +3438,9 @@ export default function App() {
 
   const stopLiveAiReplay = useCallback(() => {
     aiReplayTokenRef.current += 1;
-    setAiReplayStatus(null);
-    setAiNewsAlertBanner(null);
-    setAiOrderPreview(null);
-    setAiFocusedControl(null);
     setActiveTool('cursor');
-    setReplayPlaying(false);
-  }, []);
+    cleanupTemporaryBacktestAndReplayArtifacts();
+  }, [cleanupTemporaryBacktestAndReplayArtifacts]);
 
   const startLiveAiReplay = useCallback(
     async (opts: {
@@ -3687,23 +4113,14 @@ export default function App() {
       }
 
       setActiveTool('cursor');
-      setReplayPlaying(false);
-      replayPlayingRef.current = false;
-      setAiFocusedControl(null);
-      setAiOrderPreview(null);
-      setAiReplayStatus(null);
-      setAiNewsAlertBanner(null);
       buildAndOpenReplaySummary(recorded, runningEquity, finalBar?.time ?? startTime);
+      // Automatically clean up temporary replay markers, Long/Short Position drawings, overlays & replay state (Fix #4)
+      cleanupTemporaryBacktestAndReplayArtifacts();
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : 'AI replay encountered an unexpected error.';
         console.error('[AI Replay]', err);
         setActiveTool('cursor');
-        setReplayPlaying(false);
-        replayPlayingRef.current = false;
-        setAiFocusedControl(null);
-        setAiOrderPreview(null);
-        setAiReplayStatus(null);
-        setAiNewsAlertBanner(null);
+        cleanupTemporaryBacktestAndReplayArtifacts();
         showPositionToast(`AI Replay stopped: ${errMsg}`);
       }
     },
@@ -3714,6 +4131,7 @@ export default function App() {
       activeSymbol,
       barsByKey,
       buildAndOpenReplaySummary,
+      cleanupTemporaryBacktestAndReplayArtifacts,
       replayStartingCapital,
       settings.riskPerTradePct,
       showPositionToast,
@@ -4205,14 +4623,26 @@ export default function App() {
       }
 
       if (file) {
-        const uploaded = await uploadFileInChunks(file, onProgress);
-        requestBody = {
-          ...requestBody,
-          uploadId: uploaded.uploadId,
-          fileName: uploaded.fileName,
-          fileMimeType: uploaded.mimeType,
-          fileSizeBytes: uploaded.sizeBytes,
-        };
+        if (canInlineDocumentFile(file)) {
+          onProgress?.(`Reading ${file.name}…`);
+          const fileBase64 = await readFileAsBase64(file);
+          requestBody = {
+            ...requestBody,
+            fileBase64,
+            fileName: file.name,
+            fileMimeType: file.type || 'application/octet-stream',
+            fileSizeBytes: file.size,
+          };
+        } else {
+          const uploaded = await uploadFileInChunks(file, onProgress);
+          requestBody = {
+            ...requestBody,
+            uploadId: uploaded.uploadId,
+            fileName: uploaded.fileName,
+            fileMimeType: uploaded.mimeType,
+            fileSizeBytes: uploaded.sizeBytes,
+          };
+        }
       }
 
       let idTokenHeader: Record<string, string> = {};
@@ -4456,6 +4886,7 @@ export default function App() {
       concepts: data.document.concepts,
       indicators: data.document.indicators,
       rulesSummary: data.document.rulesSummary,
+      documentAnalysis: data.document.documentAnalysis,
       evidenceProfile: data.strategy.compilerSpec?.evidence_profile
         ? {
             ingestionMechanism: data.strategy.compilerSpec.evidence_profile.ingestion_mechanism,
@@ -4484,6 +4915,14 @@ export default function App() {
       compilerSpec: data.strategy.compilerSpec as CompiledStrategySpec | undefined,
     };
 
+    const initialStrategyIndicators = buildDefaultStrategyIndicators(data.strategy as TradingStrategy);
+    const initialSavedChartConfig: import('./types/trading').StrategySavedChartConfig = {
+      timeframe: data.strategy.timeframe,
+      visualSpec: pineMeta.visualSpec,
+      indicators: initialStrategyIndicators,
+      updatedAt: new Date().toISOString(),
+    };
+
     const stratBase = {
       docId: '',
       traderName: inferredTraderName,
@@ -4500,6 +4939,7 @@ export default function App() {
       description: data.strategy.description,
       pineScript: pineMeta.pineScript,
       visualSpec: pineMeta.visualSpec,
+      savedChartConfig: initialSavedChartConfig,
       compilerSpec: pineMeta.compilerSpec,
       isActive: true,
     };
@@ -4617,10 +5057,28 @@ export default function App() {
   const formatStrategyExtractionChatSummary = (label: string, extracted: any): string => {
     const strat = extracted?.strategy;
     const spec = strat?.compilerSpec;
+    const docAnalysis = extracted?.document?.documentAnalysis;
     const tfLabel = (strat?.timeframe || timeframe).toUpperCase();
     const parts: string[] = [
-      `Analyzed ${label} and applied ${strat?.name || 'the extracted strategy'} (${tfLabel}) with its compiled Pine Script v6 indicator.`,
+      `Read and analyzed ${label}, derived its core points, reasons, and connections, developed a standalone document, and applied ${strat?.name || 'the extracted strategy'} (${tfLabel}) with its compiled Pine Script v6 indicator.`,
     ];
+    if (docAnalysis?.keyPoints?.length) {
+      const topPts = docAnalysis.keyPoints
+        .slice(0, 4)
+        .map((kp: { point: string; reason: string }, i: number) => `${i + 1}) ${kp.point} — Reason: ${kp.reason}`)
+        .join(' | ');
+      parts.push(`Key derived points & reasons: ${topPts}`);
+    }
+    if (docAnalysis?.connections?.length) {
+      const topConns = docAnalysis.connections
+        .slice(0, 3)
+        .map(
+          (c: { fromConcept: string; relationship: string; toConcept: string; explanation: string }) =>
+            `${c.fromConcept} (${c.relationship}) ${c.toConcept}: ${c.explanation}`,
+        )
+        .join(' | ');
+      parts.push(`Key connections: ${topConns}`);
+    }
     if (strat?.methodology) {
       parts.push(`Methodology: ${strat.methodology}.`);
     }
@@ -4677,11 +5135,71 @@ export default function App() {
       content: formatStrategyExtractionChatSummary(`"${file.name}"`, extracted),
       symbol: activeSymbol,
       createdAt: new Date().toISOString(),
+      documentAnalysis: extracted?.document?.documentAnalysis,
       intentTier: extracted?.workflowRun?.intentTier,
       workflowRun: extracted?.workflowRun,
     };
     setMessages((prev) => [...prev, notice]);
     if (user?.uid) await saveChatMessageToFirestore(user.uid, notice);
+  };
+
+  const handleDevelopDocument = async (
+    docId?: string,
+    instruction?: string,
+    options?: { postToChat?: boolean },
+  ) => {
+    const targetDoc =
+      (docId ? documents.find((d) => d.id === docId) : undefined) ||
+      (activeStrategy?.docId ? documents.find((d) => d.id === activeStrategy.docId) : undefined) ||
+      documents[0];
+    const targetStrat =
+      (targetDoc ? strategies.find((s) => s.docId === targetDoc.id) : undefined) || activeStrategy;
+
+    const res = await authFetch('/api/knowledge/develop-document', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourceTitle: targetDoc?.title || targetStrat?.name || 'Uploaded Trading Material',
+        sourceSummary: targetDoc?.summary || targetStrat?.description,
+        concepts: targetDoc?.concepts || [],
+        rulesSummary: targetDoc?.rulesSummary || targetStrat?.entryRules?.join('; '),
+        existingAnalysis: targetDoc?.documentAnalysis,
+        strategy: targetStrat || undefined,
+        instruction,
+      }),
+    });
+    const json = (await res.json().catch(() => ({}))) as {
+      documentAnalysis?: KnowledgeDocument['documentAnalysis'];
+      error?: string;
+    };
+    if (!res.ok || !json.documentAnalysis) {
+      throw new Error(json.error || 'Failed to develop document.');
+    }
+
+    const developed = json.documentAnalysis;
+    if (targetDoc) {
+      setDocuments((prev) =>
+        prev.map((d) => (d.id === targetDoc.id ? { ...d, documentAnalysis: developed } : d)),
+      );
+      if (user?.uid) {
+        updateKnowledgeDocAnalysisInFirestore(targetDoc.id, developed).catch((err) => {
+          console.warn('[Firestore] Failed to persist developed document:', err);
+        });
+      }
+    }
+
+    if (options?.postToChat) {
+      const msg: ChatMessage = {
+        id: `msg-doc-${Date.now()}`,
+        role: 'assistant',
+        content: `Developed "${developed.title}" with ${developed.keyPoints.length} reasoned key points and ${developed.connections.length} mapped concept connections. Open, copy, or download the full document below.`,
+        symbol: activeSymbol,
+        createdAt: new Date().toISOString(),
+        documentAnalysis: developed,
+      };
+      setMessages((prev) => [...prev, msg]);
+      if (user?.uid) await saveChatMessageToFirestore(user.uid, msg);
+    }
   };
 
   const handleQuickYouTubeInChat = async (
@@ -4715,6 +5233,7 @@ export default function App() {
       content: formatStrategyExtractionChatSummary('the YouTube video', extracted),
       symbol: activeSymbol,
       createdAt: new Date().toISOString(),
+      documentAnalysis: extracted?.document?.documentAnalysis,
       intentTier: extracted?.workflowRun?.intentTier,
       workflowRun: extracted?.workflowRun,
     };
@@ -4749,11 +5268,22 @@ export default function App() {
       name: stratBase.name,
       methodology: stratBase.methodology,
     });
+    const initialPineIndicators = buildDefaultStrategyIndicators({
+      ...(stratBase as TradingStrategy),
+      visualSpec,
+      compilerSpec,
+    });
     const fullStratBase = {
       ...stratBase,
       traderName: inferredTraderName,
       pineScript: finalPine,
       visualSpec,
+      savedChartConfig: {
+        timeframe: stratBase.timeframe,
+        visualSpec,
+        indicators: initialPineIndicators,
+        updatedAt: new Date().toISOString(),
+      },
       compilerSpec,
     };
     const pineMeta: StrategyPineCacheEntry = {
@@ -4834,16 +5364,39 @@ export default function App() {
       role: 'user',
       content: text,
       symbol: activeSymbol,
+      strategyId: activeStrategy?.id,
+      strategyName: activeStrategy?.name,
       createdAt: new Date().toISOString(),
     };
     setMessages((prev) => [...prev, userMsg]);
     if (user?.uid) await saveChatMessageToFirestore(user.uid, userMsg);
 
+    // Direct document-development intent in chat when user asks to develop/write a document from uploaded material
+    const wantsDevelopedDoc =
+      /\b(develop|write|create|generate|draft|build|compile)\s+(?:me\s+)?(?:a\s+|an\s+|the\s+)?(?:detailed\s+|full\s+|complete\s+|structured\s+|new\s+)?(?:document|report|brief|playbook|study\s+guide|sop|manual|summary\s+doc|whitepaper)\b/i.test(
+        text,
+      );
+    if (wantsDevelopedDoc && (documents.length > 0 || activeStrategy)) {
+      onProgress?.('Deriving points, reasons, and connections to develop your document…');
+      await handleDevelopDocument(undefined, text, { postToChat: true });
+      return;
+    }
+
+    const activeScopedBacktest =
+      latestBacktest && activeStrategy && latestBacktest.strategyId === activeStrategy.id
+        ? latestBacktest
+        : null;
+
     const payloadBody = JSON.stringify({
       ownerId: user?.uid || 'guest',
       idempotencyKey: `chat-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       message: text,
-      history: messages.slice(-8).map((m) => ({ role: m.role, content: m.content })),
+      history: messages.slice(-8).map((m) => ({
+        role: m.role,
+        content: m.content,
+        strategyId: m.strategyId,
+        strategyName: m.strategyName,
+      })),
       symbol: activeSymbol,
       timeframe,
       activeStrategy,
@@ -4854,7 +5407,8 @@ export default function App() {
       tradesTodayCount,
       openTradesCount,
       behaviorReport,
-      latestBacktest,
+      latestBacktest: activeScopedBacktest,
+      backtestHistory: backtestHistory.slice(0, 15),
       traderProfile: {
         ...traderProfile,
         preferredName: traderProfile.preferredName || user?.displayName || '',
@@ -4939,8 +5493,8 @@ export default function App() {
       if (ca.focusTimestamp && Number.isFinite(ca.focusTimestamp)) {
         setFocusTimestamp(ca.focusTimestamp);
       }
-      if (typeof ca.enableAutoTrade === 'boolean') {
-        setAutoTradeEnabled(ca.enableAutoTrade);
+      if (typeof ca.enableAutoTrade === 'boolean' && ca.enableAutoTrade !== autoTradeEnabled) {
+        void handleToggleAutoTradeSession();
       }
       if (ca.trailingStop) {
         setTrailingStopConfig(ca.trailingStop);
@@ -5137,7 +5691,7 @@ export default function App() {
       }
     }
 
-    // If the AI executed a live backtest directly, overlay valid completed trades & summary on the chart
+    // If the AI executed a live backtest directly, archive it in History and keep chart clean unless explicitly requested (Fix #4 & #5)
     let backtestSummary: ChatMessage['backtestSummary'] | undefined;
     if (data.backtestResult) {
       const bt = data.backtestResult as BacktestResult;
@@ -5146,7 +5700,8 @@ export default function App() {
         completedBacktestCacheRef.current.set(bt.executionFingerprint, bt);
       }
       const isCompleted = bt.status !== 'BLOCKED' && bt.status !== 'FAILED' && bt.status !== 'INSUFFICIENT_DATA';
-      setOverlayBacktestOnChart(isCompleted);
+      // Keep chart clean after backtest completes — user can explicitly open overlays from chat card or Strategy Tester -> History
+      setOverlayBacktestOnChart(false);
       setBacktestLifecycle(
         bt.status === 'BLOCKED'
           ? 'blocked'
@@ -5158,8 +5713,9 @@ export default function App() {
       setBacktestError(bt.status === 'FAILED' ? bt.verdictReason : null);
 
       if (isCompleted) {
-        if (bt.strategyId && bt.strategyId !== activeStrategyId && strategies.some((s) => s.id === bt.strategyId)) {
-          setActiveStrategyId(bt.strategyId);
+        archiveBacktestRun(bt);
+        if (!activeStrategyId && bt.strategyId && strategies.some((s) => s.id === bt.strategyId)) {
+          handleSwitchActiveStrategy(bt.strategyId);
         }
         if (bt.symbol && bt.symbol !== activeSymbol) {
           setActiveSymbol(bt.symbol);
@@ -5167,12 +5723,7 @@ export default function App() {
         if (bt.timeframe && bt.timeframe !== timeframe) {
           setTimeframe(bt.timeframe);
         }
-        if (bt.trades.length > 0) {
-          const focusTrade = bt.trades[bt.trades.length - 1];
-          setFocusTimestamp(focusTrade.entryTime);
-        }
       }
-      if (user?.uid) saveBacktestToFirestore(user.uid, bt).catch(() => {});
       backtestSummary = {
         strategyId: bt.strategyId,
         strategyVersion: bt.strategyVersion,
@@ -5263,6 +5814,8 @@ export default function App() {
       role: 'assistant',
       content: data.reply,
       symbol: activeSymbol,
+      strategyId: activeStrategy?.id,
+      strategyName: activeStrategy?.name,
       createdAt: new Date().toISOString(),
       intentTier: data.intentTier,
       workflowRun: data.workflowRun,
@@ -5720,7 +6273,8 @@ export default function App() {
         data.status !== 'BLOCKED' &&
         data.status !== 'FAILED' &&
         data.status !== 'INSUFFICIENT_DATA';
-      setOverlayBacktestOnChart(isCompleted);
+      // Keep live chart clean by default; user explicitly requests overlays via History or Inspect Trade (Fix #4)
+      setOverlayBacktestOnChart(false);
       setBacktestLifecycle(
         data.status === 'BLOCKED'
           ? 'blocked'
@@ -5730,7 +6284,11 @@ export default function App() {
       );
       setBacktestStatusMessage(isCompleted ? null : data.verdictReason);
       setBacktestError(data.status === 'FAILED' ? data.verdictReason : null);
-      if (user?.uid) await saveBacktestToFirestore(user.uid, data);
+      if (isCompleted) {
+        archiveBacktestRun(data);
+      } else if (user?.uid) {
+        await saveBacktestToFirestore(user.uid, data);
+      }
       return data;
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Backtest failed.';
@@ -5760,6 +6318,7 @@ export default function App() {
           `Strategy "${activeStrategy.name}" is blocked from autonomous execution until missing rules are resolved.`,
       );
       if (latestBacktest && latestBacktest.strategyId !== activeStrategy.id) {
+        setLatestBacktest(null);
         setOverlayBacktestOnChart(false);
       }
       return;
@@ -5794,7 +6353,6 @@ export default function App() {
       setLatestBacktest((prev) =>
         prev?.executionFingerprint === executionFingerprint ? prev : cached,
       );
-      setOverlayBacktestOnChart(isCompleted);
       setBacktestLifecycle(
         cached.status === 'BLOCKED'
           ? 'blocked'
@@ -5857,7 +6415,6 @@ export default function App() {
           data.status !== 'FAILED' &&
           data.status !== 'INSUFFICIENT_DATA';
         setLatestBacktest(data);
-        setOverlayBacktestOnChart(isCompleted);
         setBacktestLifecycle(
           data.status === 'BLOCKED'
             ? 'blocked'
@@ -5867,7 +6424,9 @@ export default function App() {
         );
         setBacktestError(data.status === 'FAILED' ? data.verdictReason : null);
         setBacktestStatusMessage(isCompleted ? null : data.verdictReason);
-        if (user?.uid) {
+        if (isCompleted) {
+          archiveBacktestRun(data);
+        } else if (user?.uid) {
           saveBacktestToFirestore(user.uid, data).catch(() => {});
         }
       })
@@ -6380,8 +6939,11 @@ export default function App() {
   }, [trades, currentPrices, barsByKey, timeframe, replayMode, handleCloseTrade, user?.uid, trailingStopConfig, symbols, showPositionToast]);
 
   // Autonomous continuous live strategy execution when Auto-Trade AI is ON
+  // Isolated from chart strategy switches AND deduplicated when a server paper-trading session is already running (Fix #5)
   useEffect(() => {
     if (!autoTradeEnabled || replayMode !== 'idle' || !activeStrategy) return;
+    if (activePaperSessionIdRef.current) return;
+    if (autoTradeSessionStrategyIdRef.current && activeStrategy.id !== autoTradeSessionStrategyIdRef.current) return;
     if (activeBars.length < 35 || openTradesCount > 0) return;
     if (tradesTodayCount >= settings.maxTradesPerDay) return;
     if (autoEnterInFlightRef.current) return;
@@ -7398,7 +7960,7 @@ export default function App() {
                     if (e.target.value === '__upload__') {
                       setActiveTab('knowledge');
                     } else {
-                      setActiveStrategyId(e.target.value);
+                      handleSwitchActiveStrategy(e.target.value);
                     }
                     setHeaderPopover(null);
                   }}
@@ -7717,7 +8279,23 @@ export default function App() {
                             symbol={pane.symbol}
                             symbolDescription={paneMeta?.description || pane.symbol}
                             exchange={paneMeta?.exchange}
+                            symbolMarket={paneMeta?.market}
+                            symbolInstrumentType={paneMeta?.type}
                             pricescale={paneMeta?.pricescale}
+                            brokers={brokersCatalog}
+                            selectedBrokerId={selectedBrokerId}
+                            userRegion={resolvedUserRegion.region}
+                            userRegionLabel={resolvedUserRegion.label}
+                            onSelectBrokerFeed={(brokerSym, brokerId) => {
+                              handleSelectSymbolWithBroker(brokerSym, brokerId);
+                            }}
+                            onConnectBroker={(brokerSym, brokerId) => {
+                              handleConnectBrokerForSymbol(brokerSym, brokerId);
+                            }}
+                            onOpenTradingPanel={() => {
+                              setBottomDockTab('trading');
+                              setBottomDockOpen(true);
+                            }}
                             timeframe={pane.timeframe}
                             bars={displayedBars}
                             htfBars={(() => {
@@ -7795,13 +8373,7 @@ export default function App() {
                             pendingRangeZoom={isFocused ? pendingRangeZoom : null}
                             onClearPendingRangeZoom={() => setPendingRangeZoom(null)}
                             activeIndicators={isFocused ? indicators : []}
-                            onToggleIndicator={(id) =>
-                              setIndicators((prev) =>
-                                prev.map((ind) =>
-                                  ind.id === id ? { ...ind, visible: !ind.visible } : ind,
-                                ),
-                              )
-                            }
+                            onToggleIndicator={handleToggleIndicator}
                             onRemoveIndicator={(id) =>
                               setIndicators((prev) => prev.filter((ind) => ind.id !== id))
                             }
@@ -8041,17 +8613,13 @@ export default function App() {
                     setReplayEquity(replayStartingCapital);
                   }}
                   onFinishReplay={() => {
-                    stopLiveAiReplay();
+                    aiReplayTokenRef.current += 1;
                     setReplayPresetNotice(null);
-                    setPendingOrders((prev) => prev.filter((o) => o.mode !== 'replay'));
                     handleFinishReplay();
                   }}
                   onExitReplay={() => {
                     stopLiveAiReplay();
                     setReplayPresetNotice(null);
-                    setPendingOrders((prev) => prev.filter((o) => o.mode !== 'replay'));
-                    setReplayMode('idle');
-                    setReplayTime(null);
                   }}
                   onOpenTradePanel={() => {
                     setRightDrawer('order');
@@ -8075,6 +8643,23 @@ export default function App() {
                     timeframe={timeframe}
                     activeStrategy={activeStrategy}
                     latestBacktest={latestBacktest}
+                    backtestHistory={backtestHistory}
+                    overlayBacktestOnChart={overlayBacktestOnChart}
+                    onSelectHistoricalBacktest={handleSelectHistoricalBacktest}
+                    onToggleBacktestOverlay={(show, bt) => {
+                      if (bt) setLatestBacktest(bt);
+                      setOverlayBacktestOnChart(show);
+                    }}
+                    onDeleteHistoricalBacktest={handleDeleteHistoricalBacktest}
+                    selectedBrokerId={selectedBrokerId}
+                    onSelectBroker={setSelectedBrokerId}
+                    brokers={brokersCatalog}
+                    onBrokersUpdated={setBrokersCatalog}
+                    activeSymbolMeta={symbolMap.get(activeSymbol) ?? null}
+                    userRegion={resolvedUserRegion.region}
+                    userRegionLabel={resolvedUserRegion.label}
+                    requestedBrokerConnect={requestedBrokerConnect}
+                    onClearRequestedBrokerConnect={() => setRequestedBrokerConnect(null)}
                     trades={trades}
                     pendingOrders={pendingOrders.filter((o) => o.mode === 'live')}
                     startingCapital={traderProfile.fictionalCapital || 200}
@@ -8205,6 +8790,9 @@ export default function App() {
                       onOpenKnowledgeBase={() => setActiveTab('knowledge')}
                       onQuickUploadFile={handleQuickFileInChat}
                       onQuickUploadYouTube={handleQuickYouTubeInChat}
+                      onDevelopDocument={(instruction) =>
+                        handleDevelopDocument(undefined, instruction, { postToChat: true })
+                      }
                       onViewBacktestOnChart={(sym, tf) => {
                         setActiveSymbol(sym);
                         setTimeframe(tf);
@@ -8262,7 +8850,7 @@ export default function App() {
                               <div className="flex items-center justify-between pt-1">
                                 <button
                                   type="button"
-                                  onClick={() => setActiveStrategyId('')}
+                                  onClick={() => handleSwitchActiveStrategy('')}
                                   className="text-[11px] text-[#F23645] hover:underline"
                                 >
                                   Unload from chart
@@ -8448,12 +9036,13 @@ export default function App() {
               activeStrategyId={activeStrategyId}
               activeSymbol={activeSymbol}
               onAnalyzeSource={handleAnalyzeKnowledgeSource}
+              onDevelopDocument={(docId, instruction) => handleDevelopDocument(docId, instruction)}
               onSelectStrategy={(id) => {
-                setActiveStrategyId(id);
+                handleSwitchActiveStrategy(id);
                 setActiveTab('workspace');
               }}
               onSendToBacktest={(id) => {
-                setActiveStrategyId(id);
+                handleSwitchActiveStrategy(id);
                 setActiveTab('backtester');
               }}
               onApproveStrategySpec={async (id) => {
@@ -8683,19 +9272,21 @@ export default function App() {
               lifecycleError={backtestError}
               darkMode={darkMode}
               latestResult={latestBacktest}
+              backtestHistory={backtestHistory}
+              onSelectHistoricalBacktest={handleSelectHistoricalBacktest}
+              onDeleteHistoricalBacktest={handleDeleteHistoricalBacktest}
               onRunBacktest={handleRunBacktest}
               onRetryAutoBacktest={() => {
                 inFlightBacktestFpRef.current = '';
                 setBacktestRetryNonce((n) => n + 1);
               }}
               onDeployStrategyToWorkspace={(stratId, sym, tf) => {
-                setActiveStrategyId(stratId);
+                handleSwitchActiveStrategy(stratId);
                 setPanes((prev) =>
                   prev.map((p, idx) =>
                     idx === activePaneIdx ? { ...p, symbol: sym, timeframe: tf } : p,
                   ),
                 );
-                setOverlayBacktestOnChart(true);
                 setChartMode('strategy');
                 setActiveTab('workspace');
               }}
@@ -8784,20 +9375,24 @@ export default function App() {
         />
       </main>
 
-      {/* TradingView Symbol Search Modal */}
+      {/* TradingView Symbol Search Modal — searches all exchanges & instruments regardless of auto-trade allowedMarkets */}
       <SymbolSearchModal
         isOpen={symbolSearchOpen}
-        symbols={allowedSymbols}
-        allowedMarkets={settings.allowedMarkets}
+        symbols={symbols}
         activeSymbol={activeSymbol}
         activeWatchlistName={allowedWatchlists.find((w) => w.id === activeWatchlistId)?.name}
         watchlistSymbols={
           allowedWatchlists.find((w) => w.id === activeWatchlistId)?.symbols ?? []
         }
+        brokers={brokersCatalog}
+        userRegion={resolvedUserRegion.region}
+        userRegionLabel={resolvedUserRegion.label}
         onClose={() => setSymbolSearchOpen(false)}
-        onSelectSymbol={(sym) => {
-          setActiveSymbol(sym);
-          setOverlayBacktestOnChart(false);
+        onSelectSymbol={(sym, brokerId) => {
+          handleSelectSymbolWithBroker(sym, brokerId);
+        }}
+        onConnectBrokerForSymbol={(sym, brokerId) => {
+          handleConnectBrokerForSymbol(sym, brokerId);
         }}
         onAddToWatchlist={(sym) =>
           handleMutateWatchlist(activeWatchlistId, (wl) => ({
@@ -8827,18 +9422,16 @@ export default function App() {
         initialTab={indicatorsModalTab}
         indicators={indicators}
         appearance={appearance}
+        strategies={strategies}
+        activeStrategyId={activeStrategyId}
+        onActivateStrategy={handleSwitchActiveStrategy}
+        onDeactivateStrategy={() => handleSwitchActiveStrategy('')}
+        onUpdateStrategyChartConfig={handleUpdateStrategyChartConfig}
+        onDeleteStrategy={handleDeleteStrategy}
         onClose={() => setIndicatorsModalOpen(false)}
         onAddIndicator={(ind) => setIndicators((prev) => [...prev, ind])}
-        onUpdateIndicator={(id, patch) =>
-          setIndicators((prev) =>
-            prev.map((ind) => (ind.id === id ? { ...ind, ...patch } : ind)),
-          )
-        }
-        onToggleIndicator={(id) =>
-          setIndicators((prev) =>
-            prev.map((ind) => (ind.id === id ? { ...ind, visible: !ind.visible } : ind)),
-          )
-        }
+        onUpdateIndicator={handleUpdateIndicator}
+        onToggleIndicator={handleToggleIndicator}
         onRemoveIndicator={(id) =>
           setIndicators((prev) => prev.filter((ind) => ind.id !== id))
         }
@@ -8857,11 +9450,7 @@ export default function App() {
       <IndicatorSettingsModal
         indicator={indicators.find((ind) => ind.id === editingIndicatorId) ?? null}
         onClose={() => setEditingIndicatorId(null)}
-        onSave={(id, patch) =>
-          setIndicators((prev) =>
-            prev.map((ind) => (ind.id === id ? { ...ind, ...patch } : ind)),
-          )
-        }
+        onSave={handleUpdateIndicator}
       />
 
       {/* Custom StratView Auth Modal (Clerk headless hooks — no Clerk branding/badge) */}
@@ -8897,7 +9486,10 @@ export default function App() {
           setPendingOrders((prev) => prev.filter((o) => o.mode !== 'replay'));
           setReplayEquity(replayStartingCapital);
         }}
-        onClose={() => setReplaySummaryOpen(false)}
+        onClose={() => {
+          setReplaySummaryOpen(false);
+          cleanupTemporaryBacktestAndReplayArtifacts();
+        }}
       />
 
       {/* Non-blocking TradingView Position / Order Execution Toast */}

@@ -156,9 +156,86 @@ export type ChartStyle =
 export type MarketDataProvider =
   | 'TwelveData'
   | 'Binance'
+  | 'Coinbase Exchange'
+  | 'Kraken Public'
+  | 'Bybit Public'
+  | 'OKX Public'
   | 'Yahoo Finance'
   | 'Yahoo + ECB'
   | 'Historical Model';
+
+export type BrokerRegion = 'US' | 'UK' | 'EU' | 'APAC' | 'CA' | 'GLOBAL';
+
+export type BrokerInstrumentType =
+  | 'stock'
+  | 'etf'
+  | 'options'
+  | 'forex'
+  | 'metals'
+  | 'futures'
+  | 'crypto'
+  | 'index';
+
+export type BrokerProviderId =
+  | 'paper'
+  | 'oanda'
+  | 'fxcm'
+  | 'forexcom'
+  | 'pepperstone'
+  | 'ibkr'
+  | 'tradestation'
+  | 'moomoo'
+  | 'webull'
+  | 'tradovate'
+  | 'ninjatrader'
+  | 'coinbase'
+  | 'kraken'
+  | 'binance'
+  | 'okx'
+  | 'bybit'
+  | 'alpaca'
+  | 'tradier'
+  | 'schwab'
+  | 'vantage'
+  | 'tickmill'
+  | 'cmc_markets'
+  | 'eightcap'
+  | 'ic_markets'
+  | 'ig'
+  | 'saxo'
+  | 'capitalcom'
+  | 'amp_futures'
+  | 'ironbeam';
+
+export interface BrokerProfile {
+  id: BrokerProviderId;
+  name: string;
+  shortName: string;
+  exchangeCode: string;
+  brandColor: string;
+  brandBg: string;
+  monogram: string;
+  category: 'paper' | 'multi_asset' | 'forex' | 'stocks' | 'futures' | 'crypto';
+  supportedAssetClasses: Array<'stocks' | 'forex' | 'crypto' | 'futures' | 'metals'>;
+  supportedInstrumentTypes: BrokerInstrumentType[];
+  exchanges: string[];
+  regions: BrokerRegion[];
+  excludedRegions?: BrokerRegion[];
+  regionEligible?: boolean;
+  marketDataStatus: 'live_public' | 'api_key_optional' | 'api_key_required' | 'partner_feed';
+  executionMode: 'simulated' | 'rest_api' | 'data_only' | 'partner_portal';
+  connected: boolean;
+  environment?: 'paper' | 'practice' | 'live' | 'public_feed';
+  accountLabel?: string;
+  balance?: number;
+  equity?: number;
+  buyingPower?: number;
+  currency?: string;
+  statusDetail: string;
+  docsUrl: string;
+  tradeUrl?: string;
+  requiresCredentials?: Array<{ key: string; label: string; secret?: boolean; placeholder?: string }>;
+}
 
 export interface MarketDataProvenance {
   dataSource: 'live_feed' | 'historical_model';
@@ -573,8 +650,22 @@ export interface ChartDrawing {
   targetPrice?: number;
   accountSize?: number;
   riskPct?: number;
+  riskMode?: 'percent' | 'amount';
+  riskAmountInput?: number;
+  lotSize?: number;
+  contractSize?: number;
+  currency?: string;
   profitColor?: string;
   stopColor?: string;
+  profitOpacity?: number;
+  stopOpacity?: number;
+  entryLineColor?: string;
+  entryLineWidth?: 1 | 2 | 3 | 4;
+  entryLineStyle?: 'solid' | 'dashed' | 'dotted';
+  labelTextColor?: string;
+  labelFontSize?: number;
+  showBorders?: boolean;
+  alwaysShowStats?: boolean;
   compactStats?: boolean;
   markerIcon?: DrawingMarkerIcon;
   locked?: boolean;
@@ -586,9 +677,30 @@ export interface ChartDrawing {
 export interface ChartAppearanceConfig {
   upColor: string;
   downColor: string;
+  borderUpColor?: string;
+  borderDownColor?: string;
+  borderVisible?: boolean;
+  wickUpColor?: string;
+  wickDownColor?: string;
+  wickVisible?: boolean;
+  volumeUpColor?: string;
+  volumeDownColor?: string;
+  backgroundType?: 'solid' | 'gradient';
+  backgroundColor?: string;
+  backgroundTopColor?: string;
+  backgroundBottomColor?: string;
   showGrid: boolean;
   showVertGrid?: boolean;
   showHorzGrid?: boolean;
+  vertGridColor?: string;
+  horzGridColor?: string;
+  gridStyle?: 'solid' | 'dashed' | 'dotted';
+  crosshairColor?: string;
+  crosshairStyle?: 'solid' | 'dashed' | 'dotted';
+  scaleTextColor?: string;
+  scaleBorderColor?: string;
+  watermarkColor?: string;
+  watermarkOpacity?: number;
   showVolume: boolean;
   showSessionMarkers: boolean;
   showWatermark: boolean;
@@ -643,6 +755,37 @@ export interface TradingSettings {
   riskPerTradePct: number;
 }
 
+export interface DerivedDocumentPoint {
+  id: string;
+  point: string;
+  reason: string;
+  sourceCitation: string;
+}
+
+export interface DocumentConceptConnection {
+  fromConcept: string;
+  relationship: string;
+  toConcept: string;
+  explanation: string;
+  sourceCitation?: string;
+}
+
+export interface DevelopedDocumentSection {
+  heading: string;
+  body: string;
+}
+
+export interface DevelopedDocumentReport {
+  title: string;
+  subtitle?: string;
+  executiveSummary: string;
+  keyPoints: DerivedDocumentPoint[];
+  connections: DocumentConceptConnection[];
+  sections?: DevelopedDocumentSection[];
+  developedMarkdown: string;
+  generatedAt: string;
+}
+
 export interface KnowledgeDocument {
   id: string;
   ownerId?: string;
@@ -653,6 +796,7 @@ export interface KnowledgeDocument {
   concepts: string[];
   indicators: string[];
   rulesSummary: string;
+  documentAnalysis?: DevelopedDocumentReport;
   normalizedSourceKey?: string;
   idempotencyKey?: string;
   evidenceProfile?: {
@@ -1645,6 +1789,13 @@ export interface StrategyValidationEntry {
   createdAt: string;
 }
 
+export interface StrategySavedChartConfig {
+  timeframe?: Timeframe;
+  indicators?: ChartIndicatorInstance[];
+  visualSpec?: Partial<StrategyVisualSpec>;
+  updatedAt?: string;
+}
+
 export interface TradingStrategy {
   id: string;
   ownerId?: string;
@@ -1672,6 +1823,7 @@ export interface TradingStrategy {
   isActive: boolean;
   pineScript?: string;
   visualSpec?: StrategyVisualSpec;
+  savedChartConfig?: StrategySavedChartConfig;
   compilerSpec?: CompiledStrategySpec;
   modelVariantId?: string;
   modelVariantName?: string;
@@ -1864,7 +2016,7 @@ export interface TradingViewSymbolMeta {
   description: string;
   exchange: string;
   market: MarketCategory;
-  type: 'stock' | 'crypto' | 'forex' | 'metals' | 'futures' | 'index';
+  type: 'stock' | 'etf' | 'options' | 'crypto' | 'forex' | 'metals' | 'futures' | 'index';
   session: string;
   timezone: string;
   pricescale: number;
@@ -2439,7 +2591,10 @@ export interface ChatMessage {
   role: 'user' | 'assistant';
   content: string;
   symbol: string;
+  strategyId?: string;
+  strategyName?: string;
   createdAt: string;
+  documentAnalysis?: DevelopedDocumentReport;
   intentTier?: WorkflowIntentTier;
   workflowRun?: WorkflowRun;
   agentTrace?: AgentTraceStep[];

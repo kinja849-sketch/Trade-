@@ -37,6 +37,7 @@ import {
   executeSequentialWorkflowPipeline,
   runSimpleConversationalTurn,
   runTraderMethodologyQaTurn,
+  type AiContextIsolationBundle,
 } from './workflowManager';
 
 export function sanitizeAiPlainText(input: string): string {
@@ -47,7 +48,7 @@ export interface OrchestratedChatInput {
   ownerId?: string;
   idempotencyKey?: string;
   message: string;
-  history: Array<{ role: 'user' | 'assistant'; content: string }>;
+  history: Array<{ role: 'user' | 'assistant'; content: string; strategyId?: string; strategyName?: string }>;
   symbol: string;
   timeframe: Timeframe;
   marketAnalysis: MarketAnalysisReport;
@@ -62,6 +63,17 @@ export interface OrchestratedChatInput {
   openTradesCount: number;
   behaviorReport: TraderBehaviorReport;
   latestBacktest: BacktestResult | null;
+  backtestHistory?: BacktestResult[];
+  activePaperSessions?: Array<{
+    sessionId: string;
+    strategyId: string;
+    strategyName: string;
+    symbol: string;
+    timeframe: string;
+    status: string;
+    realizedPnl?: number;
+    tradesExecuted?: number;
+  }>;
   executedBacktest?: BacktestResult | null;
   traderProfile?: Partial<TraderProfile> | null;
   autonomousRequested?: boolean;
@@ -306,6 +318,110 @@ export async function runOrchestratedChatTurn(
     (cognitivePlan.targetStrategyId && input.strategies?.find((s) => s.id === cognitivePlan.targetStrategyId)) ||
     input.activeStrategy;
 
+  // Build strict, isolated context bundle separating active strategy, other library strategies,
+  // strategy-scoped historical backtests, other historical backtests, and live paper sessions.
+  const allHistoryRuns: BacktestResult[] = [];
+  const seenBtIds = new Set<string>();
+  for (const run of [
+    ...(input.executedBacktest ? [input.executedBacktest] : []),
+    ...(Array.isArray(input.backtestHistory) ? input.backtestHistory : []),
+    ...(input.latestBacktest ? [input.latestBacktest] : []),
+  ]) {
+    if (run && run.id && !seenBtIds.has(run.id)) {
+      seenBtIds.add(run.id);
+      allHistoryRuns.push(run);
+    }
+  }
+  const activeStratId = resolvedStrategyForTurn?.id || '';
+  const activeSpec = resolvedStrategyForTurn?.compilerSpec;
+  const aiContextBundle: AiContextIsolationBundle = {
+    activeStrategyContext: resolvedStrategyForTurn
+      ? {
+          id: resolvedStrategyForTurn.id,
+          name: resolvedStrategyForTurn.name,
+          version: resolvedStrategyForTurn.strategyVersion ?? 1,
+          approvalStatus: resolvedStrategyForTurn.approvalStatus || 'DRAFT_PENDING_APPROVAL',
+          methodology: resolvedStrategyForTurn.methodology,
+          timeframe: resolvedStrategyForTurn.savedChartConfig?.timeframe || resolvedStrategyForTurn.timeframe,
+          preferredSymbols: resolvedStrategyForTurn.preferredSymbols || [],
+          preferredSessions: resolvedStrategyForTurn.preferredSessions || [],
+          engineType: resolvedStrategyForTurn.engineType,
+          riskRewardRatio: activeSpec?.risk_reward_ratio,
+          entryRules: resolvedStrategyForTurn.entryRules || [],
+          exitRules: resolvedStrategyForTurn.exitRules || [],
+          explicitEntryRules: (activeSpec?.explicit_entry_rules || []).slice(0, 10).map((r) => ({
+            description: r.description,
+            source_citation: r.source_citation,
+          })),
+          explicitExitRules: (activeSpec?.explicit_exit_rules || []).slice(0, 8).map((r) => ({
+            description: r.description,
+            source_citation: r.source_citation,
+          })),
+          riskManagementRules: (activeSpec?.risk_management_rules || []).slice(0, 8).map((r) => ({
+            description: r.description,
+            source_citation: r.source_citation,
+          })),
+          avoidConditions: (activeSpec?.avoid_conditions || []).slice(0, 8).map((r) => ({
+            description: r.description,
+            source_citation: r.source_citation,
+          })),
+          preEntryChecklist: (activeSpec?.pre_entry_checklist || []).slice(0, 10),
+          operationalDefinitions: (activeSpec?.operational_definitions || []).slice(0, 10).map((d) => ({
+            concept: d.concept || d.term,
+            operational_definition: d.operational_definition,
+            required_sequence_step: d.required_sequence_step,
+          })),
+          unresolvedGaps: (
+            activeSpec?.implementation_spec?.unresolved_gaps ||
+            activeSpec?.unspecified_rules ||
+            []
+          ).slice(0, 8),
+        }
+      : null,
+    otherLibraryStrategies: (input.strategies || [])
+      .filter((s) => s.id !== activeStratId)
+      .slice(0, 12)
+      .map((s) => ({
+        id: s.id,
+        name: s.name,
+        methodology: s.methodology,
+        timeframe: s.savedChartConfig?.timeframe || s.timeframe,
+        approvalStatus: s.approvalStatus || 'DRAFT_PENDING_APPROVAL',
+      })),
+    activeStrategyBacktests: activeStratId
+      ? allHistoryRuns
+          .filter((bt) => bt.strategyId === activeStratId)
+          .slice(0, 5)
+          .map((bt) => ({
+            id: bt.id,
+            strategyVersion: bt.strategyVersion,
+            symbol: bt.symbol,
+            timeframe: bt.timeframe,
+            totalTrades: bt.totalTrades,
+            winRate: bt.winRate,
+            profitFactor: bt.profitFactor,
+            totalReturnPct: bt.totalReturnPct,
+            verdict: bt.verdict,
+            createdAt: bt.createdAt,
+          }))
+      : [],
+    otherHistoricalBacktests: allHistoryRuns
+      .filter((bt) => !activeStratId || bt.strategyId !== activeStratId)
+      .slice(0, 5)
+      .map((bt) => ({
+        id: bt.id,
+        strategyName: bt.strategyName,
+        strategyVersion: bt.strategyVersion,
+        symbol: bt.symbol,
+        timeframe: bt.timeframe,
+        totalTrades: bt.totalTrades,
+        winRate: bt.winRate,
+        totalReturnPct: bt.totalReturnPct,
+        verdict: bt.verdict,
+      })),
+    activePaperTradingSessions: (input.activePaperSessions || []).slice(0, 8),
+  };
+
   const memoryContext = assembleCognitiveMemory({
     query: input.message,
     targetTraderId: cognitivePlan.targetTraderId,
@@ -317,7 +433,11 @@ export async function runOrchestratedChatTurn(
     symbol: input.symbol,
     timeframe: input.timeframe,
     marketAnalysis: input.marketAnalysis,
-    latestBacktest: input.executedBacktest || input.latestBacktest,
+    latestBacktest:
+      (input.executedBacktest && (!activeStratId || input.executedBacktest.strategyId === activeStratId)
+        ? input.executedBacktest
+        : null) ||
+      (activeStratId && input.latestBacktest?.strategyId === activeStratId ? input.latestBacktest : null),
   });
 
   const intent = classifyRequestIntent({
@@ -407,6 +527,7 @@ export async function runOrchestratedChatTurn(
       timeframe: input.timeframe,
       marketSummary: `${input.marketAnalysis.symbol} ${input.marketAnalysis.timeframe.toUpperCase()} price=${input.marketAnalysis.currentPrice}, trend=${input.marketAnalysis.trend} (${input.marketAnalysis.trendStrength}), 2M_change=${input.marketAnalysis.periodChangePct}%, RSI(14)=${input.marketAnalysis.rsi14}, ATR(14)=${input.marketAnalysis.atr14} (${input.marketAnalysis.atrPct}%), range=${input.marketAnalysis.periodLow}-${input.marketAnalysis.periodHigh}, support=${input.marketAnalysis.supportLevels.slice(0, 2).join('/')}, resistance=${input.marketAnalysis.resistanceLevels.slice(0, 2).join('/')} | Memory: ${memoryContext.summary}`,
       activeStrategy: resolvedStrategyForTurn,
+      contextBundle: aiContextBundle,
       traderProfile: input.traderProfile,
       sessionSummary: `Location: ${locationSummary}, Local time: ${input.sessionStatus.localTimeFormatted}, ${activeMeta.market.toUpperCase()} market state: ${activeMarketStatus?.state || 'Unknown'} (${activeMarketStatus?.reason || ''})`,
       adapter: input.adapter,
@@ -440,6 +561,7 @@ export async function runOrchestratedChatTurn(
       timeframe: input.timeframe,
       activeStrategy: resolvedStrategyForTurn,
       traders: input.traders,
+      contextBundle: aiContextBundle,
       adapter: input.adapter,
     });
 

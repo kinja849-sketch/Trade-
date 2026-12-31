@@ -822,14 +822,33 @@ export const DrawingSvgLayer: React.FC<DrawingSvgLayerProps> = ({
       const boxW = Math.max(48, rightX - x1);
       const profitColor = d.profitColor ?? '#089981';
       const stopColor = d.stopColor ?? '#F23645';
-      const fillOp = d.fillOpacity ?? 20;
+      const profitOp = d.profitOpacity ?? d.fillOpacity ?? 20;
+      const stopOp = d.stopOpacity ?? d.fillOpacity ?? 20;
+      const showBorders = d.showBorders !== false;
+      const entryLineColor = d.entryLineColor || (darkMode ? '#D1D4DC' : '#434651');
+      const entryLineWidth = d.entryLineWidth ?? 1.25;
+      const entryDash =
+        d.entryLineStyle === 'dashed'
+          ? '6 4'
+          : d.entryLineStyle === 'dotted'
+            ? '2 3'
+            : undefined;
+      const labelTextColor = d.labelTextColor || '#FFFFFF';
+      const labelFontSize = Math.max(8, Math.min(15, d.labelFontSize ?? 10));
+      const bannerH = Math.max(16, Math.round(labelFontSize * 1.8));
+      const showPriceLabels = d.showPriceLabel !== false;
 
       const tpTop = Math.min(y1, tpY);
       const tpHeight = Math.max(4, Math.abs(tpY - y1));
       const slTop = Math.min(y1, slY);
       const slHeight = Math.max(4, Math.abs(slY - y1));
 
-      const showBanners = isSelected || isHovered || !d.compactStats;
+      const showBanners =
+        d.alwaysShowStats === true
+          ? true
+          : d.compactStats
+            ? isSelected || isHovered
+            : isSelected || isHovered || showPriceLabels;
 
       // Active P&L highlight when candles have triggered the entry inside the position box
       const trigXRaw = sim.triggerTime != null ? timeToX(sim.triggerTime) : null;
@@ -865,7 +884,7 @@ export const DrawingSvgLayer: React.FC<DrawingSvgLayerProps> = ({
             ? profitColor
             : stopColor;
 
-      const calcBannerW = (txt: string) => Math.max(boxW - 8, txt.length * 6.05 + 16);
+      const calcBannerW = (txt: string) => Math.max(boxW - 8, txt.length * (labelFontSize * 0.62) + 16);
       const targetBannerW = calcBannerW(targetBannerText);
       const midBannerW = calcBannerW(midBannerText);
       const stopBannerW = calcBannerW(stopBannerText);
@@ -878,9 +897,9 @@ export const DrawingSvgLayer: React.FC<DrawingSvgLayerProps> = ({
             y={tpTop}
             width={boxW}
             height={tpHeight}
-            fill={colorWithAlpha(profitColor, sim.triggered ? Math.max(10, fillOp * 0.65) : fillOp)}
-            stroke={profitColor}
-            strokeWidth={isSelected ? 1.4 : 1}
+            fill={colorWithAlpha(profitColor, sim.triggered ? Math.max(8, profitOp * 0.65) : profitOp)}
+            stroke={showBorders ? profitColor : 'none'}
+            strokeWidth={showBorders ? (isSelected ? 1.4 : 1) : 0}
           />
           {/* Base Stop loss zone */}
           <rect
@@ -888,9 +907,9 @@ export const DrawingSvgLayer: React.FC<DrawingSvgLayerProps> = ({
             y={slTop}
             width={boxW}
             height={slHeight}
-            fill={colorWithAlpha(stopColor, sim.triggered ? Math.max(10, fillOp * 0.65) : fillOp)}
-            stroke={stopColor}
-            strokeWidth={isSelected ? 1.4 : 1}
+            fill={colorWithAlpha(stopColor, sim.triggered ? Math.max(8, stopOp * 0.65) : stopOp)}
+            stroke={showBorders ? stopColor : 'none'}
+            strokeWidth={showBorders ? (isSelected ? 1.4 : 1) : 0}
           />
 
           {/* Triggered Active / Realized P&L Fill Region (TradingView live/historical reflection) */}
@@ -901,7 +920,7 @@ export const DrawingSvgLayer: React.FC<DrawingSvgLayerProps> = ({
                 y={Math.min(y1, curY)}
                 width={Math.max(4, activeEndX - trigX)}
                 height={Math.max(2, Math.abs(curY - y1))}
-                fill={colorWithAlpha(activeFillColor, Math.min(48, fillOp + 18))}
+                fill={colorWithAlpha(activeFillColor, Math.min(55, (sim.isProfit ? profitOp : stopOp) + 18))}
               />
               {/* Horizontal live/exit price line inside the triggered span */}
               <line
@@ -975,8 +994,9 @@ export const DrawingSvgLayer: React.FC<DrawingSvgLayerProps> = ({
             y1={y1}
             x2={rightX}
             y2={y1}
-            stroke={darkMode ? '#D1D4DC' : '#434651'}
-            strokeWidth={1.25}
+            stroke={entryLineColor}
+            strokeWidth={entryLineWidth}
+            strokeDasharray={entryDash}
           />
 
           {/* TradingView Target / Entry (Open or Closed P&L) / Stop Banners */}
@@ -986,17 +1006,17 @@ export const DrawingSvgLayer: React.FC<DrawingSvgLayerProps> = ({
               <g>
                 <rect
                   x={x1 + 4}
-                  y={m.isLong ? tpTop - 21 : tpTop + tpHeight + 3}
+                  y={m.isLong ? tpTop - (bannerH + 3) : tpTop + tpHeight + 3}
                   width={targetBannerW}
-                  height={18}
+                  height={bannerH}
                   rx={3}
                   fill={profitColor}
                 />
                 <text
                   x={x1 + 10}
-                  y={(m.isLong ? tpTop - 21 : tpTop + tpHeight + 3) + 12.5}
-                  fill="#FFFFFF"
-                  fontSize="10"
+                  y={(m.isLong ? tpTop - (bannerH + 3) : tpTop + tpHeight + 3) + bannerH * 0.7}
+                  fill={labelTextColor}
+                  fontSize={labelFontSize}
                   fontWeight="600"
                   fontFamily="monospace"
                 >
@@ -1008,17 +1028,17 @@ export const DrawingSvgLayer: React.FC<DrawingSvgLayerProps> = ({
               <g>
                 <rect
                   x={x1 + 4}
-                  y={y1 - 9}
+                  y={y1 - bannerH / 2}
                   width={midBannerW}
-                  height={18}
+                  height={bannerH}
                   rx={3}
                   fill={midBannerBg}
                 />
                 <text
                   x={x1 + 10}
-                  y={y1 + 3.5}
-                  fill="#FFFFFF"
-                  fontSize="10"
+                  y={y1 + labelFontSize * 0.35}
+                  fill={labelTextColor}
+                  fontSize={labelFontSize}
                   fontWeight="600"
                   fontFamily="monospace"
                 >
@@ -1030,17 +1050,17 @@ export const DrawingSvgLayer: React.FC<DrawingSvgLayerProps> = ({
               <g>
                 <rect
                   x={x1 + 4}
-                  y={m.isLong ? slTop + slHeight + 3 : slTop - 21}
+                  y={m.isLong ? slTop + slHeight + 3 : slTop - (bannerH + 3)}
                   width={stopBannerW}
-                  height={18}
+                  height={bannerH}
                   rx={3}
                   fill={stopColor}
                 />
                 <text
                   x={x1 + 10}
-                  y={(m.isLong ? slTop + slHeight + 3 : slTop - 21) + 12.5}
-                  fill="#FFFFFF"
-                  fontSize="10"
+                  y={(m.isLong ? slTop + slHeight + 3 : slTop - (bannerH + 3)) + bannerH * 0.7}
+                  fill={labelTextColor}
+                  fontSize={labelFontSize}
                   fontWeight="600"
                   fontFamily="monospace"
                 >

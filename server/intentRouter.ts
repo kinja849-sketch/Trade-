@@ -52,15 +52,20 @@ function detectExplicitTimeframe(message: string): Timeframe | undefined {
   return undefined;
 }
 
+function matchesWholePhrase(message: string, phrase: string): boolean {
+  const clean = phrase.trim();
+  if (clean.length < 4) return false;
+  const escaped = clean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`\\b${escaped}\\b`, 'i').test(message);
+}
+
 function resolveMentionedTrader(
   message: string,
   traders: TraderMethodologyProfile[],
   activeStrategy?: TradingStrategy | null,
 ): { trader?: TraderMethodologyProfile; strategy?: TradingStrategy } {
-  const lower = message.toLowerCase();
   for (const t of traders) {
-    const name = t.displayName.toLowerCase().trim();
-    if (name.length >= 2 && lower.includes(name)) {
+    if (matchesWholePhrase(message, t.displayName)) {
       return { trader: t };
     }
   }
@@ -77,14 +82,15 @@ function resolveMentionedStrategy(
   activeStrategy?: TradingStrategy | null,
   matchedTrader?: TraderMethodologyProfile,
 ): TradingStrategy | undefined {
-  const lower = message.toLowerCase();
   const pool = matchedTrader
     ? strategies.filter((s) => s.traderId === matchedTrader.id)
     : strategies;
 
   for (const s of pool) {
-    const name = s.name.toLowerCase().trim();
-    if (name.length >= 3 && lower.includes(name)) return s;
+    if (matchesWholePhrase(message, s.name)) return s;
+  }
+  if (matchedTrader && activeStrategy && activeStrategy.traderId === matchedTrader.id) {
+    return activeStrategy;
   }
   if (matchedTrader && pool.length > 0) {
     return pool.find((s) => s.isActive) || pool[0];

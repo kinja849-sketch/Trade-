@@ -116,9 +116,30 @@ export const DEFAULT_CHART_INDICATORS: ChartIndicatorInstance[] = [];
 export const DEFAULT_APPEARANCE: ChartAppearanceConfig = {
   upColor: '#089981',
   downColor: '#F23645',
+  borderUpColor: '#089981',
+  borderDownColor: '#F23645',
+  borderVisible: true,
+  wickUpColor: '#089981',
+  wickDownColor: '#F23645',
+  wickVisible: true,
+  volumeUpColor: '#089981',
+  volumeDownColor: '#F23645',
+  backgroundType: 'solid',
+  backgroundColor: '',
+  backgroundTopColor: '#131722',
+  backgroundBottomColor: '#1E222D',
   showGrid: true,
   showVertGrid: true,
   showHorzGrid: true,
+  vertGridColor: '',
+  horzGridColor: '',
+  gridStyle: 'solid',
+  crosshairColor: '',
+  crosshairStyle: 'dashed',
+  scaleTextColor: '',
+  scaleBorderColor: '',
+  watermarkColor: '',
+  watermarkOpacity: 0.06,
   showVolume: true,
   showSessionMarkers: false,
   showWatermark: false,
@@ -370,6 +391,7 @@ export async function saveKnowledgeDocToFirestore(
       ),
       idempotencyKey: clampString(options?.idempotencyKey || docData.idempotencyKey || '', 160),
       evidenceProfileJson: docData.evidenceProfile ? safeJsonStringify(docData.evidenceProfile, 16_000) : '',
+      documentAnalysisJson: docData.documentAnalysis ? safeJsonStringify(docData.documentAnalysis, 80_000) : '',
       artifactRefId: docData.artifactRefId ? sanitizeFirestoreId(docData.artifactRefId, '') : '',
       evidenceCacheKey: docData.evidenceCacheKey ? sanitizeFirestoreId(docData.evidenceCacheKey, '') : '',
       storageState: docData.storageState || 'COMPLETE',
@@ -387,6 +409,20 @@ export async function deleteKnowledgeDocFromFirestore(id: string): Promise<void>
     await deleteDoc(doc(db, 'knowledgeDocs', id));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function updateKnowledgeDocAnalysisInFirestore(
+  id: string,
+  documentAnalysis: NonNullable<KnowledgeDocument['documentAnalysis']>,
+): Promise<void> {
+  const path = `knowledgeDocs/${id}`;
+  try {
+    await updateDoc(doc(db, 'knowledgeDocs', id), {
+      documentAnalysisJson: safeJsonStringify(documentAnalysis, 80_000),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 
@@ -2312,6 +2348,18 @@ export function buildBacktestFirestorePayload(
     diagnosticsSummary: clampString(bt.diagnostics?.summary || '', 800),
     requestedWindowJson: bt.requestedWindow ? safeJsonStringify(bt.requestedWindow, 800) : '',
     timeframeHierarchyJson: bt.timeframeHierarchy ? safeJsonStringify(bt.timeframeHierarchy, 400) : '',
+    sharpeRatio: Number.isFinite(Number(bt.sharpeRatio)) ? Number(bt.sharpeRatio) : 0,
+    skippedBySession: Math.max(0, Math.round(Number(bt.skippedBySession || 0))),
+    skippedByDailyCap: Math.max(0, Math.round(Number(bt.skippedByDailyCap || 0))),
+    sessionBreakdownJson: bt.sessionBreakdown ? safeJsonStringify(bt.sessionBreakdown, 1200) : '',
+    equityCurveJson: Array.isArray(bt.equityCurve) && bt.equityCurve.length > 0
+      ? (() => {
+          const pts = bt.equityCurve;
+          const step = pts.length > 180 ? Math.ceil(pts.length / 180) : 1;
+          const sampled = pts.filter((_, idx) => idx % step === 0 || idx === pts.length - 1);
+          return safeJsonStringify(sampled, 12_000);
+        })()
+      : '',
     tradesPreview: (bt.trades || []).slice(0, 100).map((t) => ({
       id: t.id,
       side: t.side,
@@ -2353,6 +2401,12 @@ export function hydrateBacktestFromFirestoreDoc(
   const parsedHierarchy = safeJsonParse<BacktestResult['timeframeHierarchy']>(
     typeof data.timeframeHierarchyJson === 'string' ? data.timeframeHierarchyJson : '',
   );
+  const parsedSessionBreakdown = safeJsonParse<BacktestResult['sessionBreakdown']>(
+    typeof data.sessionBreakdownJson === 'string' ? data.sessionBreakdownJson : '',
+  );
+  const parsedEquityCurve = safeJsonParse<BacktestResult['equityCurve']>(
+    typeof data.equityCurveJson === 'string' ? data.equityCurveJson : '',
+  );
   const initialCapital = Number(data.initialCapital || 10000);
   const finalEquity = Number(data.finalEquity ?? initialCapital);
   const barsEvaluated = typeof data.barsEvaluated === 'number' ? data.barsEvaluated : undefined;
@@ -2373,7 +2427,7 @@ export function hydrateBacktestFromFirestoreDoc(
     winRate: Number(data.winRate || 0),
     profitFactor: Number(data.profitFactor || 0),
     maxDrawdownPct: Number(data.maxDrawdownPct || 0),
-    sharpeRatio: 0,
+    sharpeRatio: Number.isFinite(Number(data.sharpeRatio)) ? Number(data.sharpeRatio) : 0,
     expectancyDollar:
       totalTrades > 0
         ? Number(((finalEquity - initialCapital) / totalTrades).toFixed(2))
@@ -2385,15 +2439,15 @@ export function hydrateBacktestFromFirestoreDoc(
     verdictReason: String(data.summary || ''),
     sessionRespect: Boolean(data.sessionRespect),
     maxTradesPerDay: Number(data.maxTradesPerDay || 5),
-    skippedBySession: 0,
-    skippedByDailyCap: 0,
-    sessionBreakdown: {
+    skippedBySession: Math.max(0, Math.round(Number(data.skippedBySession || 0))),
+    skippedByDailyCap: Math.max(0, Math.round(Number(data.skippedByDailyCap || 0))),
+    sessionBreakdown: parsedSessionBreakdown || {
       asian: { trades: 0, winRate: 0, pnl: 0 },
       london: { trades: 0, winRate: 0, pnl: 0 },
       new_york: { trades: 0, winRate: 0, pnl: 0 },
       off_hours: { trades: 0, winRate: 0, pnl: 0 },
     },
-    equityCurve: [],
+    equityCurve: Array.isArray(parsedEquityCurve) ? parsedEquityCurve : [],
     trades,
     windowStart: data.windowStart ? String(data.windowStart) : undefined,
     windowEnd: data.windowEnd ? String(data.windowEnd) : undefined,
@@ -2441,13 +2495,72 @@ export function hydrateBacktestFromFirestoreDoc(
 }
 
 export async function saveBacktestToFirestore(uid: string, bt: BacktestResult): Promise<string> {
-  const id = makeDocId('bt');
+  const id = bt.id && /^[a-zA-Z0-9_-]{4,120}$/.test(bt.id) ? bt.id : makeDocId('bt');
   const path = `backtests/${id}`;
   try {
     await setDoc(doc(db, 'backtests', id), buildBacktestFirestorePayload(uid, bt));
     return id;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function deleteBacktestFromFirestore(id: string): Promise<void> {
+  const path = `backtests/${id}`;
+  try {
+    await deleteDoc(doc(db, 'backtests', id));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function updateStrategyChartConfigInFirestore(
+  strategyId: string,
+  savedChartConfig: NonNullable<TradingStrategy['savedChartConfig']>,
+): Promise<void> {
+  const path = `strategies/${strategyId}`;
+  try {
+    await updateDoc(doc(db, 'strategies', strategyId), {
+      savedChartConfigJson: safeJsonStringify(savedChartConfig, 32_000),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function saveWorkspaceVisualsToFirestore(
+  uid: string,
+  visuals: {
+    appearance?: ChartAppearanceConfig;
+    drawings?: import('../types/trading').ChartDrawing[];
+    activeStrategyId?: string;
+    selectedBrokerId?: string;
+  },
+): Promise<void> {
+  const path = `users/${uid}/settings/workspace_visuals`;
+  try {
+    const cleanDrawings = Array.isArray(visuals.drawings)
+      ? visuals.drawings.filter((d) => !d.id.startsWith('ai-pos-') && !d.id.includes('-ctx-')).slice(-120)
+      : undefined;
+    await setDoc(
+      doc(db, 'users', uid, 'settings', 'workspace_visuals'),
+      {
+        ownerId: uid,
+        ...(visuals.appearance ? { appearanceJson: safeJsonStringify(visuals.appearance, 8_000) } : {}),
+        ...(cleanDrawings ? { drawingsJson: safeJsonStringify(cleanDrawings, 120_000) } : {}),
+        ...(visuals.activeStrategyId !== undefined
+          ? { activeStrategyId: clampString(visuals.activeStrategyId, 140) }
+          : {}),
+        ...(visuals.selectedBrokerId !== undefined
+          ? { selectedBrokerId: clampString(visuals.selectedBrokerId, 40) }
+          : {}),
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true },
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 
@@ -2463,6 +2576,11 @@ export async function saveChatMessageToFirestore(
       role: msg.role,
       content: clampString(msg.content, FIELD_LIMITS.chatContentMax),
       symbol: clampString(msg.symbol, FIELD_LIMITS.symbolMax),
+      ...(msg.strategyId ? { strategyId: clampString(msg.strategyId, 140) } : {}),
+      ...(msg.strategyName ? { strategyName: clampString(msg.strategyName, 140) } : {}),
+      ...(msg.documentAnalysis
+        ? { documentAnalysisJson: safeJsonStringify(msg.documentAnalysis, 80_000) }
+        : {}),
       createdAt: serverTimestamp(),
     });
     return id;
@@ -2647,6 +2765,13 @@ export function subscribeUserCollections(
     onProposals?: (props: BehaviorProposal[]) => void;
     onWorkflowRuns?: (runs: WorkflowRun[]) => void;
     onLatestBacktest?: (bt: BacktestResult | null) => void;
+    onBacktestHistory?: (runs: BacktestResult[]) => void;
+    onWorkspaceVisuals?: (visuals: {
+      appearance?: ChartAppearanceConfig;
+      drawings?: import('../types/trading').ChartDrawing[];
+      activeStrategyId?: string;
+      selectedBrokerId?: string;
+    }) => void;
   },
 ): () => void {
   const unsubs: Array<() => void> = [];
@@ -2664,6 +2789,33 @@ export function subscribeUserCollections(
       (err) => handleFirestoreError(err, OperationType.GET, `users/${uid}/settings/trading`),
     ),
   );
+
+  // Persisted Workspace Visuals (Chart Appearance, Drawings, Active Strategy, Selected Broker)
+  if (callbacks.onWorkspaceVisuals) {
+    const visualsRef = doc(db, 'users', uid, 'settings', 'workspace_visuals');
+    unsubs.push(
+      onSnapshot(
+        visualsRef,
+        (snap) => {
+          if (!snap.exists()) return;
+          const d = snap.data() as Record<string, unknown>;
+          callbacks.onWorkspaceVisuals!({
+            appearance: safeJsonParse<ChartAppearanceConfig>(
+              typeof d.appearanceJson === 'string' ? d.appearanceJson : '',
+            ) || undefined,
+            drawings: safeJsonParse<import('../types/trading').ChartDrawing[]>(
+              typeof d.drawingsJson === 'string' ? d.drawingsJson : '',
+            ) || undefined,
+            activeStrategyId: typeof d.activeStrategyId === 'string' ? d.activeStrategyId : undefined,
+            selectedBrokerId: typeof d.selectedBrokerId === 'string' ? d.selectedBrokerId : undefined,
+          });
+        },
+        () => {
+          // Non-fatal if workspace_visuals has not been created yet
+        },
+      ),
+    );
+  }
 
   // Behavior Profile
   if (callbacks.onBehaviorProfile) {
@@ -2717,6 +2869,7 @@ export function subscribeUserCollections(
               normalizedSourceKey: data.normalizedSourceKey ? String(data.normalizedSourceKey) : undefined,
               idempotencyKey: data.idempotencyKey ? String(data.idempotencyKey) : undefined,
               evidenceProfile: safeJsonParse<KnowledgeDocument['evidenceProfile']>(data.evidenceProfileJson),
+              documentAnalysis: safeJsonParse<KnowledgeDocument['documentAnalysis']>(data.documentAnalysisJson),
               artifactRefId: data.artifactRefId ? String(data.artifactRefId) : undefined,
               evidenceCacheKey: data.evidenceCacheKey ? String(data.evidenceCacheKey) : undefined,
               storageState:
@@ -2831,6 +2984,9 @@ export function subscribeUserCollections(
               role: data.role,
               content: data.content,
               symbol: data.symbol,
+              strategyId: typeof data.strategyId === 'string' ? data.strategyId : undefined,
+              strategyName: typeof data.strategyName === 'string' ? data.strategyName : undefined,
+              documentAnalysis: safeJsonParse<ChatMessage['documentAnalysis']>(data.documentAnalysisJson),
               createdAt: timestampToIso(data.createdAt),
             } as ChatMessage;
           }),
@@ -3003,27 +3159,24 @@ export function subscribeUserCollections(
     );
   }
 
-  // Latest Historical Backtest Run (hydrates metrics & trade markers across page refresh)
-  if (callbacks.onLatestBacktest) {
+  // Historical Backtest Archive (up to 40 runs; hydrates history list + latest run)
+  if (callbacks.onLatestBacktest || callbacks.onBacktestHistory) {
     const btQ = query(
       collection(db, 'backtests'),
       where('ownerId', '==', uid),
       orderBy('createdAt', 'desc'),
-      limit(1),
+      limit(40),
     );
     unsubs.push(
       onSnapshot(
         btQ,
         (snap) => {
-          const d = snap.docs[0];
-          if (!d) {
-            callbacks.onLatestBacktest!(null);
-            return;
-          }
-          const data = d.data() as Record<string, unknown>;
-          callbacks.onLatestBacktest!(
-            hydrateBacktestFromFirestoreDoc(d.id, data, timestampToIso(data.createdAt)),
-          );
+          const runs = snap.docs.map((d) => {
+            const data = d.data() as Record<string, unknown>;
+            return hydrateBacktestFromFirestoreDoc(d.id, data, timestampToIso(data.createdAt));
+          });
+          callbacks.onBacktestHistory?.(runs);
+          callbacks.onLatestBacktest?.(runs[0] ?? null);
         },
         (err) => handleFirestoreError(err, OperationType.LIST, 'backtests'),
       ),

@@ -486,6 +486,16 @@ export function classifyRequestIntent(params: {
     msg.match(/\b(?:this\s+trader(?:'s)?|active\s+strategy(?:'s)?|trader(?:\s+[A-Za-z0-9_-]+)?(?:'s)?)\s+(?:definition|meaning|rule|glossary)\s+(?:of|for)\s+["']?([A-Za-z0-9\s/_-]{2,40})["']?/i) ||
     msg.match(/\bdefine\s+["']?([A-Z0-9]{2,12}|[a-z\s]{3,30})["']?\s+(?:for|in)\s+(?:this\s+trader|this\s+strategy|trader\s+[A-Za-z0-9_-]+)/i);
 
+  const rawTerm = traderMethodMatch?.[1]?.trim();
+  const GENERIC_NON_GLOSSARY_TERMS = new Set([
+    'trade', 'trades', 'trading', 'enter', 'entry', 'entries', 'exit', 'exits',
+    'risk', 'rules', 'rule', 'setup', 'setups', 'strategy', 'strategies',
+    'positions', 'position', 'backtest', 'backtests', 'session', 'sessions',
+    'money', 'capital', 'orders', 'order', 'stops', 'targets',
+  ]);
+  const cleanedRequestedTerm =
+    rawTerm && !GENERIC_NON_GLOSSARY_TERMS.has(rawTerm.toLowerCase()) ? rawTerm : undefined;
+
   if (
     traderMethodMatch ||
     (params.hasActiveStrategy &&
@@ -497,7 +507,7 @@ export function classifyRequestIntent(params: {
       tier: 'TRADER_METHODOLOGY_QA',
       reason: 'Trader-specific methodology or glossary question isolated to active trader scope.',
       targetStartStage: '02',
-      requestedTerm: traderMethodMatch?.[1]?.trim(),
+      requestedTerm: cleanedRequestedTerm,
       explicitBacktestRequested: false,
       explicitCompilationRequested: false,
     };

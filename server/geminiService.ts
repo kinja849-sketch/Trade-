@@ -6,6 +6,10 @@ import { inflateRawSync } from 'node:zlib';
 import { GoogleGenAI } from '@google/genai';
 import type {
   CompiledStrategySpec,
+  DerivedDocumentPoint,
+  DevelopedDocumentReport,
+  DevelopedDocumentSection,
+  DocumentConceptConnection,
   EvidenceAccessLevel,
   EvidenceCompletenessGate,
   ExecutableConditionType,
@@ -963,13 +967,59 @@ export interface AnalyzeKnowledgeInput {
   overlapSec?: number;
 }
 
-const INLINE_BINARY_MAX_BYTES = 10 * 1024 * 1024; // 10 MB inline fast-path; larger files use Gemini Files API
-const INLINE_TEXT_MAX_CHARS = 180_000; // ~180k chars inline; larger books upload as text/plain via Files API
+const INLINE_BINARY_MAX_BYTES = 4 * 1024 * 1024; // 4 MB inline fast-path; larger files stream via Gemini Files API (up to 2 GB)
+const INLINE_TEXT_MAX_CHARS = 180_000; // ~180k chars inline; larger books stream as text/plain via Files API
+const MAX_IN_MEMORY_OFFICE_UNPACK_BYTES = 35 * 1024 * 1024; // Larger Office/archive files stream directly via Files API
 
 interface GeminiUploadedFileRef {
   name: string;
   uri: string;
   mimeType: string;
+}
+
+async function runLargeDocInteraction(
+  ai: GoogleGenAI,
+  params: {
+    model: string;
+    system_instruction?: string;
+    input: string | Array<Record<string, unknown>>;
+    generation_config?: Record<string, unknown>;
+    response_format?: Record<string, unknown>;
+  },
+  opts?: {
+    onProgress?: (step: string) => void;
+    progressLabel?: string;
+    signal?: AbortSignal;
+  },
+): Promise<{ output_text?: string }> {
+  opts?.onProgress?.(opts.progressLabel || 'Deeply reading full document, deriving points, reasons, and connections…');
+  try {
+    const bgRes = await createBackgroundInteractionWithPolling(
+      ai,
+      {
+        model: params.model,
+        system_instruction: params.system_instruction,
+        input: params.input,
+        generation_config: params.generation_config,
+        response_format: params.response_format,
+      },
+      {
+        useBackground: true,
+        timeoutMs: 300_000,
+        maxRetries: 2,
+        signal: opts?.signal,
+        fallbackModel: 'gemini-3.5-flash-lite',
+      },
+    );
+    return { output_text: bgRes.output_text };
+  } catch (err) {
+    // Fallback to standard interaction if background mode is unavailable for this payload/key
+    if (isAbortError(err)) throw err;
+    return createInteractionWithRetry(ai, {
+      ...params,
+      store: false,
+    });
+  }
 }
 
 async function uploadAndWaitForGeminiFile(
@@ -979,7 +1029,12 @@ async function uploadAndWaitForGeminiFile(
   displayName: string,
   onProgress?: (step: string) => void,
 ): Promise<GeminiUploadedFileRef> {
-  onProgress?.(`Uploading ${displayName} for full-document analysis...`);
+  const fileSizeBytes = fs.existsSync(filePath) ? fs.statSync(filePath).size : 0;
+  const sizeLabel =
+    fileSizeBytes >= 1024 * 1024
+      ? `${(fileSizeBytes / (1024 * 1024)).toFixed(1)} MB`
+      : `${Math.max(1, Math.round(fileSizeBytes / 1024))} KB`;
+  onProgress?.(`Uploading ${displayName} (${sizeLabel}) to Gemini Files API for full-document analysis…`);
   const uploaded = await ai.files.upload({
     file: filePath,
     config: {
@@ -992,13 +1047,14 @@ async function uploadAndWaitForGeminiFile(
   }
 
   let current = uploaded;
-  const maxWaitMs = 5 * 60 * 1000;
+  const maxWaitMs = 15 * 60 * 1000; // Up to 15 minutes for very large books, PDFs, or videos
   const startedAt = Date.now();
   while (current.state === 'PROCESSING') {
+    const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
     if (Date.now() - startedAt > maxWaitMs) {
       throw new Error(`Timed out waiting for "${displayName}" to finish processing.`);
     }
-    onProgress?.(`Processing ${displayName} for deep reading...`);
+    onProgress?.(`Processing ${displayName} for deep reading (${elapsedSec}s)…`);
     await new Promise((r) => setTimeout(r, 2500));
     current = await ai.files.get({ name: uploaded.name });
   }
@@ -1062,30 +1118,36 @@ Familiarize yourself thoroughly with the entire document first. Extract the EXAC
   try {
     fs.writeFileSync(tempTxtPath, fullText, 'utf8');
     uploadedRef = await uploadAndWaitForGeminiFile(ai, tempTxtPath, 'text/plain', `${fileLabel}.txt`, onProgress);
-    const interaction = await createInteractionWithRetry(ai, {
-      model: 'gemini-helium',
-      system_instruction: systemInstruction,
-      input: [
-        {
-          type: 'document',
-          mime_type: 'text/plain',
-          uri: uploadedRef.uri,
+    const interaction = await runLargeDocInteraction(
+      ai,
+      {
+        model: 'gemini-helium',
+        system_instruction: systemInstruction,
+        input: [
+          {
+            type: 'document',
+            mime_type: 'text/plain',
+            uri: uploadedRef.uri,
+          },
+          {
+            type: 'text',
+            text: `Read this entire document (${fileLabel}, ${fullText.length.toLocaleString()} characters) thoroughly. Derive its core key points with explicit reasons/evidence, map the logical/causal connections between concepts, develop a structured standalone document synthesizing the material, and extract any trading concepts, rules, confluences, SL/TP, sessions, and timeframes verbatim into structured JSON with exact source citations.`,
+          },
+        ],
+        generation_config: {
+          thinking_level: 'high',
         },
-        {
+        response_format: {
           type: 'text',
-          text: `Read this entire trading document (${fileLabel}, ${fullText.length.toLocaleString()} characters) thoroughly. Extract its EXACT trading concepts, step-by-step entry/exit sequence, confluences, invalidation/SL, TP/RR, sessions, and timeframes verbatim into structured JSON with exact source citations. Do NOT invent moving averages or indicators not present in the document.`,
+          mime_type: 'application/json',
+          schema: KNOWLEDGE_EXTRACTION_SCHEMA as unknown as Record<string, unknown>,
         },
-      ],
-      generation_config: {
-        thinking_level: 'high',
       },
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: KNOWLEDGE_EXTRACTION_SCHEMA as unknown as Record<string, unknown>,
+      {
+        onProgress,
+        progressLabel: `Reading full text of "${fileLabel}" & synthesizing points, reasons, connections, and document…`,
       },
-      store: false,
-    });
+    );
     const parsed = parseJsonResponse<ExtractedKnowledgeOutput>(interaction.output_text);
     const accessLevel = mimeLabel === 'notes' ? 'text_notes' : 'document_full';
     return sanitizeExtractedOutput(parsed, fileLabel, undefined, {
@@ -1227,6 +1289,15 @@ export interface ExtractedKnowledgeOutput {
     concepts: string[];
     indicators: string[];
     rulesSummary: string;
+    keyPoints?: DerivedDocumentPoint[];
+    connections?: DocumentConceptConnection[];
+    developedDocument?: {
+      title: string;
+      subtitle?: string;
+      executiveSummary: string;
+      sections: DevelopedDocumentSection[];
+    };
+    documentAnalysis?: DevelopedDocumentReport;
   };
   strategy: {
     name: string;
@@ -1253,7 +1324,17 @@ export interface ExtractedKnowledgeOutput {
   };
 }
 
-const KNOWLEDGE_EXTRACTION_SCHEMA = {
+/**
+ * Partition 1A — Compact, low-state-count structured extraction schema for Gemini.
+ * Zero optional properties and zero bloated inline enums prevent Gemini's constrained-decoding
+ * CFG compiler from hitting HTTP 400 "too many states for serving".
+ * All condition types, timeframes, sessions, indicator types, SL/TP modes, and numeric params
+ * (passed inside `params_json`) are strictly validated server-side in `sanitizeExecutableLogic`
+ * and `sanitizeExtractedOutput` with full rule-preservation ledger tracking.
+ * Deep document synthesis (keyPoints + reasons, connections, developedDocument) runs in
+ * Partition 1B (`DEVELOP_DOCUMENT_SCHEMA`) as an independently validated structured pass.
+ */
+export const KNOWLEDGE_EXTRACTION_SCHEMA = {
   type: 'object',
   properties: {
     document: {
@@ -1272,27 +1353,10 @@ const KNOWLEDGE_EXTRACTION_SCHEMA = {
       properties: {
         name: { type: 'string' },
         methodology: { type: 'string' },
-        timeframe: {
-          type: 'string',
-          enum: ['1m', '2m', '3m', '5m', '15m', '30m', '45m', '1h', '2h', '3h', '4h', '1d', '1w', '1M', '3M', '6M', '12M'],
-        },
+        timeframe: { type: 'string' },
         preferredSymbols: { type: 'array', items: { type: 'string' } },
-        preferredSessions: {
-          type: 'array',
-          items: { type: 'string', enum: ['asian', 'london', 'new_york'] },
-        },
-        engineType: {
-          type: 'string',
-          enum: [
-            'price_action',
-            'ema_crossover',
-            'rsi_reversion',
-            'macd_trend',
-            'bollinger_breakout',
-            'vwap_pullback',
-            'session_breakout',
-          ],
-        },
+        preferredSessions: { type: 'array', items: { type: 'string' } },
+        engineType: { type: 'string' },
         params: {
           type: 'object',
           properties: {
@@ -1330,7 +1394,7 @@ const KNOWLEDGE_EXTRACTION_SCHEMA = {
                   id: { type: 'string' },
                   description: { type: 'string' },
                   source_citation: { type: 'string' },
-                  status: { type: 'string', enum: ['EXPLICIT', 'UNSPECIFIED_EXPLICIT_RULE'] },
+                  status: { type: 'string' },
                 },
                 required: ['id', 'description', 'source_citation', 'status'],
               },
@@ -1343,7 +1407,7 @@ const KNOWLEDGE_EXTRACTION_SCHEMA = {
                   id: { type: 'string' },
                   description: { type: 'string' },
                   source_citation: { type: 'string' },
-                  status: { type: 'string', enum: ['EXPLICIT', 'UNSPECIFIED_EXPLICIT_RULE'] },
+                  status: { type: 'string' },
                 },
                 required: ['id', 'description', 'source_citation', 'status'],
               },
@@ -1356,7 +1420,7 @@ const KNOWLEDGE_EXTRACTION_SCHEMA = {
                   id: { type: 'string' },
                   description: { type: 'string' },
                   source_citation: { type: 'string' },
-                  status: { type: 'string', enum: ['EXPLICIT', 'UNSPECIFIED_EXPLICIT_RULE'] },
+                  status: { type: 'string' },
                 },
                 required: ['id', 'description', 'source_citation', 'status'],
               },
@@ -1369,7 +1433,7 @@ const KNOWLEDGE_EXTRACTION_SCHEMA = {
                   id: { type: 'string' },
                   description: { type: 'string' },
                   source_citation: { type: 'string' },
-                  status: { type: 'string', enum: ['EXPLICIT', 'UNSPECIFIED_EXPLICIT_RULE'] },
+                  status: { type: 'string' },
                 },
                 required: ['id', 'description', 'source_citation', 'status'],
               },
@@ -1388,12 +1452,10 @@ const KNOWLEDGE_EXTRACTION_SCHEMA = {
                   entry_price: { type: 'string' },
                   stop_loss: { type: 'string' },
                   take_profit: { type: 'string' },
-                  zone_high: { type: 'string' },
-                  zone_low: { type: 'string' },
                   notes: { type: 'string' },
                   source_citation: { type: 'string' },
                 },
-                required: ['pair', 'timeframe', 'date', 'notes', 'source_citation'],
+                required: ['pair', 'timeframe', 'date', 'entry_price', 'stop_loss', 'take_profit', 'notes', 'source_citation'],
               },
             },
             visual_style: {
@@ -1404,7 +1466,7 @@ const KNOWLEDGE_EXTRACTION_SCHEMA = {
                   element: { type: 'string' },
                   label: { type: 'string' },
                   color_hex: { type: 'string' },
-                  line_style: { type: 'string', enum: ['solid', 'dashed', 'dotted'] },
+                  line_style: { type: 'string' },
                   marker_shape: { type: 'string' },
                   source_citation: { type: 'string' },
                 },
@@ -1414,25 +1476,22 @@ const KNOWLEDGE_EXTRACTION_SCHEMA = {
             executable_logic: {
               type: 'object',
               properties: {
-                direction: { type: 'string', enum: ['both', 'long_only', 'short_only'] },
-                execution_mode: { type: 'string', enum: ['all_conditions', 'ordered_sequence'] },
-                session_filter: {
-                  type: 'array',
-                  items: { type: 'string', enum: ['asian', 'london', 'new_york'] },
-                },
-                htf_timeframe: { type: 'string', enum: ['1h', '4h', '1d', '1w'] },
+                direction: { type: 'string' },
+                execution_mode: { type: 'string' },
+                session_filter: { type: 'array', items: { type: 'string' } },
+                htf_timeframe: { type: 'string' },
                 indicators: {
                   type: 'array',
                   items: {
                     type: 'object',
                     properties: {
-                      type: { type: 'string', enum: ['ema', 'sma', 'bb', 'rsi', 'macd', 'vwap', 'stoch', 'supertrend', 'atr'] },
+                      type: { type: 'string' },
                       period: { type: 'integer' },
                       label: { type: 'string' },
                       color_hex: { type: 'string' },
                       source_citation: { type: 'string' },
                     },
-                    required: ['type', 'period', 'source_citation'],
+                    required: ['type', 'period', 'label', 'color_hex', 'source_citation'],
                   },
                 },
                 long_conditions: {
@@ -1440,60 +1499,12 @@ const KNOWLEDGE_EXTRACTION_SCHEMA = {
                   items: {
                     type: 'object',
                     properties: {
-                      type: {
-                        type: 'string',
-                        enum: [
-                          'liquidity_sweep_low', 'liquidity_sweep_high',
-                          'bos_bull', 'bos_bear', 'choch_bull', 'choch_bear',
-                          'fvg_retest_bull', 'fvg_retest_bear',
-                          'order_block_retest_bull', 'order_block_retest_bear',
-                          'supply_zone_touch', 'demand_zone_touch',
-                          'sr_level_bounce_bull', 'sr_level_bounce_bear',
-                          'fib_retracement_bull', 'fib_retracement_bear',
-                          'trendline_bounce_bull', 'trendline_bounce_bear',
-                          'trendline_break_up', 'trendline_break_down',
-                          'engulfing_bull', 'engulfing_bear',
-                          'pin_bar_bull', 'pin_bar_bear',
-                          'inside_bar_break_up', 'inside_bar_break_down',
-                          'displacement_candle_bull', 'displacement_candle_bear',
-                          'trend_structure_bull', 'trend_structure_bear',
-                          'ema_cross_up', 'ema_cross_down', 'price_above_ema', 'price_below_ema',
-                          'sma_cross_up', 'sma_cross_down', 'price_above_sma', 'price_below_sma',
-                          'price_above_vwap', 'price_below_vwap',
-                          'rsi_cross_above', 'rsi_cross_below', 'rsi_above', 'rsi_below',
-                          'macd_cross_up', 'macd_cross_down',
-                          'stoch_cross_up', 'stoch_cross_down', 'stoch_oversold', 'stoch_overbought',
-                          'supertrend_bull', 'supertrend_bear',
-                          'bb_break_up', 'bb_break_down', 'bb_touch_low', 'bb_touch_high',
-                          'session_range_break_up', 'session_range_break_down',
-                          'session_high_sweep', 'session_low_sweep',
-                          'volume_spike',
-                        ],
-                      },
+                      type: { type: 'string' },
                       label: { type: 'string' },
                       source_citation: { type: 'string' },
-                      lookback: { type: 'integer' },
-                      recent_window: { type: 'integer' },
-                      period: { type: 'integer' },
-                      fast: { type: 'integer' },
-                      slow: { type: 'integer' },
-                      signal: { type: 'integer' },
-                      level: { type: 'number' },
-                      std: { type: 'number' },
-                      min_body_pct: { type: 'number' },
-                      wick_ratio: { type: 'number' },
-                      entry_pct: { type: 'number' },
-                      tf: { type: 'string', enum: ['current', '1h', '4h', '1d', '1w'] },
-                      session: { type: 'string', enum: ['asian', 'london', 'new_york'] },
-                      zone_source: { type: 'string', enum: ['pivot_base', 'order_block', 'fvg'] },
-                      zone_buffer_atr: { type: 'number' },
-                      impulse_atr_mult: { type: 'number' },
-                      pivot_len: { type: 'integer' },
-                      session_window: { type: 'string' },
-                      session_tz: { type: 'string' },
-                      touch_tolerance_atr: { type: 'number' },
+                      params_json: { type: 'string' },
                     },
-                    required: ['type', 'label', 'source_citation'],
+                    required: ['type', 'label', 'source_citation', 'params_json'],
                   },
                 },
                 short_conditions: {
@@ -1501,103 +1512,44 @@ const KNOWLEDGE_EXTRACTION_SCHEMA = {
                   items: {
                     type: 'object',
                     properties: {
-                      type: {
-                        type: 'string',
-                        enum: [
-                          'liquidity_sweep_low', 'liquidity_sweep_high',
-                          'bos_bull', 'bos_bear', 'choch_bull', 'choch_bear',
-                          'fvg_retest_bull', 'fvg_retest_bear',
-                          'order_block_retest_bull', 'order_block_retest_bear',
-                          'supply_zone_touch', 'demand_zone_touch',
-                          'sr_level_bounce_bull', 'sr_level_bounce_bear',
-                          'fib_retracement_bull', 'fib_retracement_bear',
-                          'trendline_bounce_bull', 'trendline_bounce_bear',
-                          'trendline_break_up', 'trendline_break_down',
-                          'engulfing_bull', 'engulfing_bear',
-                          'pin_bar_bull', 'pin_bar_bear',
-                          'inside_bar_break_up', 'inside_bar_break_down',
-                          'displacement_candle_bull', 'displacement_candle_bear',
-                          'trend_structure_bull', 'trend_structure_bear',
-                          'ema_cross_up', 'ema_cross_down', 'price_above_ema', 'price_below_ema',
-                          'sma_cross_up', 'sma_cross_down', 'price_above_sma', 'price_below_sma',
-                          'price_above_vwap', 'price_below_vwap',
-                          'rsi_cross_above', 'rsi_cross_below', 'rsi_above', 'rsi_below',
-                          'macd_cross_up', 'macd_cross_down',
-                          'stoch_cross_up', 'stoch_cross_down', 'stoch_oversold', 'stoch_overbought',
-                          'supertrend_bull', 'supertrend_bear',
-                          'bb_break_up', 'bb_break_down', 'bb_touch_low', 'bb_touch_high',
-                          'session_range_break_up', 'session_range_break_down',
-                          'session_high_sweep', 'session_low_sweep',
-                          'volume_spike',
-                        ],
-                      },
+                      type: { type: 'string' },
                       label: { type: 'string' },
                       source_citation: { type: 'string' },
-                      lookback: { type: 'integer' },
-                      recent_window: { type: 'integer' },
-                      period: { type: 'integer' },
-                      fast: { type: 'integer' },
-                      slow: { type: 'integer' },
-                      signal: { type: 'integer' },
-                      level: { type: 'number' },
-                      std: { type: 'number' },
-                      min_body_pct: { type: 'number' },
-                      wick_ratio: { type: 'number' },
-                      entry_pct: { type: 'number' },
-                      tf: { type: 'string', enum: ['current', '1h', '4h', '1d', '1w'] },
-                      session: { type: 'string', enum: ['asian', 'london', 'new_york'] },
-                      zone_source: { type: 'string', enum: ['pivot_base', 'order_block', 'fvg'] },
-                      zone_buffer_atr: { type: 'number' },
-                      impulse_atr_mult: { type: 'number' },
-                      pivot_len: { type: 'integer' },
-                      session_window: { type: 'string' },
-                      session_tz: { type: 'string' },
-                      touch_tolerance_atr: { type: 'number' },
+                      params_json: { type: 'string' },
                     },
-                    required: ['type', 'label', 'source_citation'],
+                    required: ['type', 'label', 'source_citation', 'params_json'],
                   },
                 },
                 stop_loss_rule: {
                   type: 'object',
                   properties: {
-                    mode: {
-                      type: 'string',
-                      enum: ['sweep_wick', 'swing_low_high', 'zone_edge', 'prev_candle', 'atr_multiple', 'fixed_pct'],
-                    },
+                    mode: { type: 'string' },
                     value: { type: 'number' },
-                    lookback: { type: 'integer' },
-                    zone_source: { type: 'string', enum: ['pivot_base', 'order_block', 'fvg'] },
-                    zone_buffer_atr: { type: 'number' },
                     description: { type: 'string' },
                     source_citation: { type: 'string' },
+                    params_json: { type: 'string' },
                   },
-                  required: ['mode', 'value', 'description', 'source_citation'],
+                  required: ['mode', 'value', 'description', 'source_citation', 'params_json'],
                 },
                 take_profit_rule: {
                   type: 'object',
                   properties: {
-                    mode: {
-                      type: 'string',
-                      enum: ['fixed_rr', 'opposing_swing', 'opposing_zone', 'session_extreme', 'atr_multiple', 'fixed_pct'],
-                    },
+                    mode: { type: 'string' },
                     value: { type: 'number' },
-                    zone_source: { type: 'string', enum: ['pivot_base', 'order_block', 'fvg'] },
-                    session_window: { type: 'string' },
-                    session_tz: { type: 'string' },
                     description: { type: 'string' },
                     source_citation: { type: 'string' },
+                    params_json: { type: 'string' },
                   },
-                  required: ['mode', 'value', 'description', 'source_citation'],
+                  required: ['mode', 'value', 'description', 'source_citation', 'params_json'],
                 },
-                fidelity_status: {
-                  type: 'string',
-                  enum: ['EXACT_COMPILED', 'PARTIAL_RULES_NEED_CLARIFICATION'],
-                },
+                fidelity_status: { type: 'string' },
                 missing_details: { type: 'array', items: { type: 'string' } },
               },
               required: [
                 'direction',
+                'execution_mode',
                 'session_filter',
+                'htf_timeframe',
                 'indicators',
                 'long_conditions',
                 'short_conditions',
@@ -1616,9 +1568,9 @@ const KNOWLEDGE_EXTRACTION_SCHEMA = {
                   operational_definition: { type: 'string' },
                   required_sequence_step: { type: 'integer' },
                   source_citation: { type: 'string' },
-                  status: { type: 'string', enum: ['DEFINED', 'GAP_UNSPECIFIED'] },
+                  status: { type: 'string' },
                 },
-                required: ['concept', 'operational_definition', 'source_citation', 'status'],
+                required: ['concept', 'operational_definition', 'required_sequence_step', 'source_citation', 'status'],
               },
             },
             implementation_spec: {
@@ -1655,28 +1607,13 @@ const KNOWLEDGE_EXTRACTION_SCHEMA = {
               items: {
                 type: 'object',
                 properties: {
-                  tool: {
-                    type: 'string',
-                    enum: [
-                      'fibonacci',
-                      'trendline',
-                      'channel',
-                      'supply_demand',
-                      'order_block',
-                      'fvg',
-                      'liquidity_sweep',
-                      'bos_choch',
-                      'support_resistance',
-                      'session_box',
-                      'long_short_position',
-                    ],
-                  },
+                  tool: { type: 'string' },
                   role: { type: 'string' },
                   levels: { type: 'array', items: { type: 'number' } },
                   color_hex: { type: 'string' },
                   source_citation: { type: 'string' },
                 },
-                required: ['tool', 'role', 'source_citation'],
+                required: ['tool', 'role', 'levels', 'color_hex', 'source_citation'],
               },
             },
           },
@@ -1693,6 +1630,7 @@ const KNOWLEDGE_EXTRACTION_SCHEMA = {
             'executable_logic',
             'operational_definitions',
             'implementation_spec',
+            'trading_tools',
           ],
         },
       },
@@ -2121,6 +2059,23 @@ export function sanitizeExecutableLogic(
     return undefined;
   };
 
+  const mergeParamsJson = <T extends Record<string, unknown>>(obj: T | undefined): T | undefined => {
+    if (!obj || typeof obj !== 'object') return obj;
+    const rawJson = (obj as { params_json?: unknown }).params_json;
+    if (typeof rawJson !== 'string' || !rawJson.trim() || rawJson.trim() === '{}') {
+      return obj;
+    }
+    try {
+      const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return { ...parsed, ...obj };
+      }
+    } catch {
+      // Ignore malformed optional params_json; strict validators below flag any missing required params
+    }
+    return obj;
+  };
+
   const cleanConds = (
     list: ExecutableEntryCondition[] | undefined,
     side: 'long' | 'short',
@@ -2129,7 +2084,8 @@ export function sanitizeExecutableLogic(
     const results: ExecutableEntryCondition[] = [];
     const category = side === 'long' ? 'long_condition' : 'short_condition';
 
-    arr.forEach((c, idx) => {
+    arr.forEach((rawItem, idx) => {
+      const c = mergeParamsJson(rawItem as unknown as Record<string, unknown>) as unknown as ExecutableEntryCondition;
       const ruleId = `${side}_cond[${idx}]`;
       const rawCite = String(c?.source_citation || 'UNSPECIFIED_EXPLICIT_RULE').slice(0, 120);
       if (!c || typeof c !== 'object') {
@@ -2166,7 +2122,7 @@ export function sanitizeExecutableLogic(
 
       // Timeframe override validation (now supports '1w' + strict alias/unsupported handling)
       let tf: ExecutableEntryCondition['tf'] = undefined;
-      if (c.tf !== undefined && c.tf !== null) {
+      if (c.tf !== undefined && c.tf !== null && String(c.tf).trim() !== '') {
         if (typeof c.tf === 'string' && VALID_COND_TFS.has(c.tf as 'current' | '1h' | '4h' | '1d' | '1w')) {
           tf = c.tf as ExecutableEntryCondition['tf'];
           pushLedger({ ruleId: `${condId}.tf`, category: 'condition_parameter', sourceRef: rawCite, originalValue: c.tf, sanitizedValue: tf, status: 'preserved', required: true });
@@ -2194,7 +2150,7 @@ export function sanitizeExecutableLogic(
 
       // Session filter validation
       let session: TradingSessionId | undefined = undefined;
-      if (c.session !== undefined && c.session !== null) {
+      if (c.session !== undefined && c.session !== null && String(c.session).trim() !== '') {
         if (validSessions.includes(c.session)) {
           session = c.session;
           pushLedger({ ruleId: `${condId}.session`, category: 'condition_parameter', sourceRef: rawCite, originalValue: c.session, sanitizedValue: session, status: 'preserved', required: true });
@@ -2206,12 +2162,12 @@ export function sanitizeExecutableLogic(
       }
 
       // Preserve & validate all Phase 2B.1 operational fields
-      const zone_source = validateZoneSource(`${condId}.zone_source`, c.zone_source, rawCite);
+      const zone_source = validateZoneSource(`${condId}.zone_source`, c.zone_source === '' ? undefined : c.zone_source, rawCite);
       const zone_buffer_atr = validateNumericParam(`${condId}.zone_buffer_atr`, 'zone_buffer_atr', c.zone_buffer_atr, rawCite, { min: 0, roundDecimals: 4 });
       const impulse_atr_mult = validateNumericParam(`${condId}.impulse_atr_mult`, 'impulse_atr_mult', c.impulse_atr_mult, rawCite, { min: 0, exclusiveMin: true, roundDecimals: 4 });
       const pivot_len = validateNumericParam(`${condId}.pivot_len`, 'pivot_len', c.pivot_len, rawCite, { min: 2, max: 30, integer: true });
-      const session_window = validateSessionWindow(`${condId}.session_window`, c.session_window, rawCite);
-      const session_tz = validateSessionTz(`${condId}.session_tz`, c.session_tz, rawCite);
+      const session_window = validateSessionWindow(`${condId}.session_window`, c.session_window === '' ? undefined : c.session_window, rawCite);
+      const session_tz = validateSessionTz(`${condId}.session_tz`, c.session_tz === '' ? undefined : c.session_tz, rawCite);
       const touch_tolerance_atr = validateNumericParam(`${condId}.touch_tolerance_atr`, 'touch_tolerance_atr', c.touch_tolerance_atr, rawCite, { min: 0, roundDecimals: 4 });
 
       // Check missing required source-derived evidence (distinguished from invalid/unsupported)
@@ -2368,7 +2324,7 @@ export function sanitizeExecutableLogic(
 
   // Top-level HTF timeframe validation
   let htfTimeframe: ExecutableStrategyLogic['htf_timeframe'] = undefined;
-  if (raw.htf_timeframe !== undefined && raw.htf_timeframe !== null) {
+  if (raw.htf_timeframe !== undefined && raw.htf_timeframe !== null && String(raw.htf_timeframe).trim() !== '') {
     if (raw.htf_timeframe === '1h' || raw.htf_timeframe === '4h' || raw.htf_timeframe === '1d' || raw.htf_timeframe === '1w') {
       htfTimeframe = raw.htf_timeframe;
       pushLedger({ ruleId: 'htf_timeframe', category: 'htf_timeframe', originalValue: raw.htf_timeframe, sanitizedValue: htfTimeframe, status: 'preserved', required: true });
@@ -2388,8 +2344,8 @@ export function sanitizeExecutableLogic(
   const longConditions = cleanConds(raw.long_conditions, 'long');
   const shortConditions = cleanConds(raw.short_conditions, 'short');
 
-  // Stop-loss validation & Phase 2B.1 parameter preservation
-  const rawSl = raw.stop_loss_rule;
+  // Stop-loss validation & Phase 2B.1 parameter preservation (supports partitioned params_json)
+  const rawSl = mergeParamsJson(raw.stop_loss_rule as unknown as Record<string, unknown>) as unknown as ExecutableStrategyLogic['stop_loss_rule'] | undefined;
   const slCite = String(rawSl?.source_citation || 'UNSPECIFIED_EXPLICIT_RULE').slice(0, 120);
   const rawSlMode = rawSl?.mode;
   const slModeValid = typeof rawSlMode === 'string' && VALID_SL_MODES.has(rawSlMode);
@@ -2397,7 +2353,7 @@ export function sanitizeExecutableLogic(
     ? (rawSlMode as ExecutableStrategyLogic['stop_loss_rule']['mode'])
     : 'swing_low_high';
 
-  const slZoneSource = validateZoneSource('stop_loss_rule.zone_source', rawSl?.zone_source, slCite);
+  const slZoneSource = validateZoneSource('stop_loss_rule.zone_source', rawSl?.zone_source === ('' as unknown) ? undefined : rawSl?.zone_source, slCite);
   const slZoneBufferAtr = validateNumericParam('stop_loss_rule.zone_buffer_atr', 'zone_buffer_atr', rawSl?.zone_buffer_atr, slCite, { min: 0, roundDecimals: 4 });
 
   let slValueValid = true;
@@ -2447,8 +2403,8 @@ export function sanitizeExecutableLogic(
     }
   }
 
-  // Take-profit validation & Phase 2B.1 parameter preservation
-  const rawTp = raw.take_profit_rule;
+  // Take-profit validation & Phase 2B.1 parameter preservation (supports partitioned params_json)
+  const rawTp = mergeParamsJson(raw.take_profit_rule as unknown as Record<string, unknown>) as unknown as ExecutableStrategyLogic['take_profit_rule'] | undefined;
   const tpCite = String(rawTp?.source_citation || 'UNSPECIFIED_EXPLICIT_RULE').slice(0, 120);
   const rawTpMode = rawTp?.mode;
   const tpModeValid = typeof rawTpMode === 'string' && VALID_TP_MODES.has(rawTpMode);
@@ -2456,9 +2412,9 @@ export function sanitizeExecutableLogic(
     ? (rawTpMode as ExecutableStrategyLogic['take_profit_rule']['mode'])
     : 'fixed_rr';
 
-  const tpZoneSource = validateZoneSource('take_profit_rule.zone_source', rawTp?.zone_source, tpCite);
-  const tpSessionWindow = validateSessionWindow('take_profit_rule.session_window', rawTp?.session_window, tpCite);
-  const tpSessionTz = validateSessionTz('take_profit_rule.session_tz', rawTp?.session_tz, tpCite);
+  const tpZoneSource = validateZoneSource('take_profit_rule.zone_source', rawTp?.zone_source === ('' as unknown) ? undefined : rawTp?.zone_source, tpCite);
+  const tpSessionWindow = validateSessionWindow('take_profit_rule.session_window', rawTp?.session_window === '' ? undefined : rawTp?.session_window, tpCite);
+  const tpSessionTz = validateSessionTz('take_profit_rule.session_tz', rawTp?.session_tz === '' ? undefined : rawTp?.session_tz, tpCite);
 
   let tpValueValid = true;
   const rawTpVal = rawTp?.value;
@@ -2576,6 +2532,243 @@ export function sanitizeExecutableLogic(
         ? 'EXACT_COMPILED'
         : 'PARTIAL_RULES_NEED_CLARIFICATION',
     missing_details: missingDetails.slice(0, 24),
+  };
+}
+
+function assembleDevelopedMarkdown(report: {
+  title: string;
+  subtitle?: string;
+  executiveSummary: string;
+  keyPoints: DerivedDocumentPoint[];
+  connections: DocumentConceptConnection[];
+  sections: DevelopedDocumentSection[];
+  entryRules?: string[];
+  exitRules?: string[];
+  checklist?: string[];
+}): string {
+  const lines: string[] = [];
+  lines.push(`# ${report.title}`);
+  if (report.subtitle) {
+    lines.push(`*${report.subtitle}*`);
+  }
+  lines.push('');
+  lines.push('## Executive Overview');
+  lines.push(report.executiveSummary);
+  lines.push('');
+
+  if (report.keyPoints.length > 0) {
+    lines.push('## Key Derived Points & Reasoning');
+    report.keyPoints.forEach((kp, idx) => {
+      const cite = kp.sourceCitation && !/UNSPECIFIED/i.test(kp.sourceCitation) ? ` *(Source: ${kp.sourceCitation})*` : '';
+      lines.push(`${idx + 1}. **${kp.point}**${cite}`);
+      lines.push(`   - **Reason / Evidence:** ${kp.reason}`);
+    });
+    lines.push('');
+  }
+
+  if (report.connections.length > 0) {
+    lines.push('## Connections & Concept Relationships');
+    report.connections.forEach((conn) => {
+      const cite = conn.sourceCitation && !/UNSPECIFIED/i.test(conn.sourceCitation) ? ` *(Source: ${conn.sourceCitation})*` : '';
+      lines.push(`- **${conn.fromConcept}** → *${conn.relationship}* → **${conn.toConcept}**${cite}`);
+      lines.push(`  - ${conn.explanation}`);
+    });
+    lines.push('');
+  }
+
+  if (report.sections.length > 0) {
+    for (const sec of report.sections) {
+      lines.push(`## ${sec.heading}`);
+      lines.push(sec.body);
+      lines.push('');
+    }
+  }
+
+  if (report.entryRules && report.entryRules.length > 0) {
+    lines.push('## Actionable Rules & Execution Blueprint');
+    lines.push('### Entry Criteria');
+    report.entryRules.forEach((r, i) => lines.push(`${i + 1}. ${r}`));
+    if (report.exitRules && report.exitRules.length > 0) {
+      lines.push('');
+      lines.push('### Exit & Risk Management');
+      report.exitRules.forEach((r, i) => lines.push(`${i + 1}. ${r}`));
+    }
+    if (report.checklist && report.checklist.length > 0) {
+      lines.push('');
+      lines.push('### Pre-Execution Checklist');
+      report.checklist.forEach((c) => lines.push(`- [ ] ${c}`));
+    }
+    lines.push('');
+  }
+
+  return lines.join('\n').trim();
+}
+
+function buildDevelopedDocumentReport(
+  raw: ExtractedKnowledgeOutput,
+  fallbackTitle: string,
+  safeEntryRules: string[],
+  safeExitRules: string[],
+): DevelopedDocumentReport {
+  const docTitle = (raw.document?.developedDocument?.title || raw.document?.title || fallbackTitle).slice(0, 190);
+  const subtitle = raw.document?.developedDocument?.subtitle
+    ? String(raw.document.developedDocument.subtitle).slice(0, 220)
+    : raw.strategy?.methodology
+      ? `Structured Synthesis & Playbook — ${String(raw.strategy.methodology).slice(0, 160)}`
+      : undefined;
+  const executiveSummary = (
+    raw.document?.developedDocument?.executiveSummary ||
+    raw.document?.summary ||
+    raw.strategy?.description ||
+    'Comprehensive synthesis derived from the uploaded document.'
+  ).slice(0, 3200);
+
+  // 1. Key Points with Reasons
+  const rawPoints = Array.isArray(raw.document?.keyPoints) ? raw.document.keyPoints : [];
+  let keyPoints: DerivedDocumentPoint[] = rawPoints
+    .filter((p) => p && typeof p.point === 'string' && p.point.trim().length > 0)
+    .slice(0, 16)
+    .map((p, idx) => ({
+      id: `pt-${idx + 1}`,
+      point: String(p.point).trim().slice(0, 360),
+      reason: String(p.reason || 'Derived directly from the source methodology and supporting logic.').trim().slice(0, 600),
+      sourceCitation: String(p.sourceCitation || 'Source Document').trim().slice(0, 120),
+    }));
+
+  // Deterministic fallback if model returned sparse keyPoints
+  if (keyPoints.length === 0) {
+    const opDefs = Array.isArray(raw.strategy?.compilerSpec?.operational_definitions)
+      ? raw.strategy.compilerSpec!.operational_definitions!
+      : [];
+    const expEntries = Array.isArray(raw.strategy?.compilerSpec?.explicit_entry_rules)
+      ? raw.strategy.compilerSpec!.explicit_entry_rules
+      : [];
+    const riskRules = Array.isArray(raw.strategy?.compilerSpec?.risk_management_rules)
+      ? raw.strategy.compilerSpec!.risk_management_rules
+      : [];
+
+    for (const def of opDefs.slice(0, 5)) {
+      if (!def?.term || !def?.operational_definition) continue;
+      keyPoints.push({
+        id: `pt-${keyPoints.length + 1}`,
+        point: `${def.term}: ${def.operational_definition}`.slice(0, 360),
+        reason: `Core operational principle defined in the source to standardize identification and avoid discretionary errors.`,
+        sourceCitation: String(def.source_citation || 'Source Document').slice(0, 120),
+      });
+    }
+    for (const rule of [...expEntries.slice(0, 4), ...riskRules.slice(0, 3)]) {
+      if (!rule?.description) continue;
+      keyPoints.push({
+        id: `pt-${keyPoints.length + 1}`,
+        point: String(rule.description).slice(0, 360),
+        reason: 'Explicit rule required by the source framework to maintain edge and protect capital.',
+        sourceCitation: String(rule.source_citation || 'Source Document').slice(0, 120),
+      });
+    }
+    if (keyPoints.length === 0) {
+      for (const concept of (raw.document?.concepts || []).slice(0, 6)) {
+        keyPoints.push({
+          id: `pt-${keyPoints.length + 1}`,
+          point: String(concept).slice(0, 360),
+          reason: 'Highlighted as a foundational pillar within the uploaded document.',
+          sourceCitation: 'Source Document',
+        });
+      }
+    }
+  }
+
+  // 2. Concept Connections
+  const rawConnections = Array.isArray(raw.document?.connections) ? raw.document.connections : [];
+  let connections: DocumentConceptConnection[] = rawConnections
+    .filter(
+      (c) =>
+        c &&
+        typeof c.fromConcept === 'string' &&
+        c.fromConcept.trim().length > 0 &&
+        typeof c.toConcept === 'string' &&
+        c.toConcept.trim().length > 0,
+    )
+    .slice(0, 14)
+    .map((c) => ({
+      fromConcept: String(c.fromConcept).trim().slice(0, 160),
+      relationship: String(c.relationship || 'connects to').trim().slice(0, 80),
+      toConcept: String(c.toConcept).trim().slice(0, 160),
+      explanation: String(c.explanation || 'Connected sequentially or logically in the source framework.').trim().slice(0, 520),
+      sourceCitation: c.sourceCitation ? String(c.sourceCitation).trim().slice(0, 120) : undefined,
+    }));
+
+  if (connections.length === 0) {
+    const sequencedDefs = (raw.strategy?.compilerSpec?.operational_definitions || [])
+      .filter((d) => typeof d.required_sequence_step === 'number' && d.required_sequence_step > 0)
+      .sort((a, b) => (a.required_sequence_step || 0) - (b.required_sequence_step || 0));
+    for (let i = 0; i < sequencedDefs.length - 1; i++) {
+      const curr = sequencedDefs[i];
+      const next = sequencedDefs[i + 1];
+      connections.push({
+        fromConcept: curr.term,
+        relationship: 'precedes & validates',
+        toConcept: next.term,
+        explanation: `Step ${curr.required_sequence_step} (${curr.term}) establishes the prerequisite condition before Step ${next.required_sequence_step} (${next.term}) can trigger.`,
+        sourceCitation: next.source_citation || curr.source_citation,
+      });
+    }
+    if (connections.length === 0 && (raw.document?.concepts?.length || 0) >= 2) {
+      const concepts = raw.document.concepts;
+      for (let i = 0; i < Math.min(concepts.length - 1, 5); i++) {
+        connections.push({
+          fromConcept: String(concepts[i]).slice(0, 140),
+          relationship: 'supports & leads into',
+          toConcept: String(concepts[i + 1]).slice(0, 140),
+          explanation: `Within "${docTitle}", ${concepts[i]} provides context and confirmation that directly informs ${concepts[i + 1]}.`,
+        });
+      }
+    }
+  }
+
+  // 3. Developed Document Sections
+  const rawSections = Array.isArray(raw.document?.developedDocument?.sections)
+    ? raw.document!.developedDocument!.sections
+    : [];
+  const sections: DevelopedDocumentSection[] = rawSections
+    .filter((s) => s && typeof s.heading === 'string' && typeof s.body === 'string' && s.body.trim().length > 0)
+    .slice(0, 12)
+    .map((s) => ({
+      heading: String(s.heading).trim().slice(0, 180),
+      body: String(s.body).trim().slice(0, 4500),
+    }));
+
+  if (sections.length === 0 && raw.document?.rulesSummary) {
+    sections.push({
+      heading: 'Synthesized Methodology & Core Principles',
+      body: String(raw.document.rulesSummary).slice(0, 4000),
+    });
+  }
+
+  const checklist = Array.isArray(raw.strategy?.compilerSpec?.pre_entry_checklist)
+    ? raw.strategy!.compilerSpec!.pre_entry_checklist.slice(0, 12)
+    : [];
+
+  const developedMarkdown = assembleDevelopedMarkdown({
+    title: docTitle,
+    subtitle,
+    executiveSummary,
+    keyPoints,
+    connections,
+    sections,
+    entryRules: safeEntryRules,
+    exitRules: safeExitRules,
+    checklist,
+  });
+
+  return {
+    title: docTitle,
+    subtitle,
+    executiveSummary,
+    keyPoints,
+    connections,
+    sections,
+    developedMarkdown,
+    generatedAt: new Date().toISOString(),
   };
 }
 
@@ -2750,6 +2943,18 @@ export function sanitizeExtractedOutput(
       };
     });
 
+  const safeExitRules =
+    raw.strategy.exitRules?.length > 0
+      ? raw.strategy.exitRules.slice(0, 12).map((s) => String(s).slice(0, 320))
+      : ['Place stop-loss at structural invalidation and manage target according to source R:R.'];
+
+  const developedReport = buildDevelopedDocumentReport(
+    raw,
+    fallbackTitle,
+    safeEntryRules,
+    safeExitRules,
+  );
+
   return {
     document: {
       title: (raw.document.title || fallbackTitle).slice(0, 190),
@@ -2757,6 +2962,9 @@ export function sanitizeExtractedOutput(
       concepts: (raw.document.concepts || []).slice(0, 15).map((s) => String(s).slice(0, 280)),
       indicators: cleanIndicators,
       rulesSummary: (raw.document.rulesSummary || raw.strategy.description || 'Structured entry and exit rules.').slice(0, 3800),
+      keyPoints: developedReport.keyPoints,
+      connections: developedReport.connections,
+      documentAnalysis: developedReport,
     },
     strategy: {
       name: (raw.strategy.name || fallbackTitle).slice(0, 150),
@@ -3009,6 +3217,43 @@ export function sanitizeExtractedOutput(
 }
 
 export async function analyzeKnowledgeSource(input: AnalyzeKnowledgeInput): Promise<ExtractedKnowledgeOutput> {
+  const extracted = await analyzeKnowledgeSourceCore(input);
+  // Partition 1B: Independently validated structured document synthesis (key points + reasons + connections + developed document).
+  // Kept separate from Partition 1A's strategy schema so neither schema ever exceeds Gemini's FSM state budget.
+  try {
+    input.onProgress?.('Synthesizing derived points, reasons, connections & developed document…');
+    const developed = await developDocumentFromKnowledgeWithGemini({
+      sourceTitle: extracted.document.title || input.title || input.sourceRef,
+      sourceSummary: extracted.document.summary,
+      concepts: extracted.document.concepts,
+      rulesSummary: extracted.document.rulesSummary,
+      existingAnalysis: extracted.document.documentAnalysis,
+      strategy: {
+        name: extracted.strategy.name,
+        methodology: extracted.strategy.methodology,
+        timeframe: extracted.strategy.timeframe,
+        entryRules: extracted.strategy.entryRules,
+        exitRules: extracted.strategy.exitRules,
+        compilerSpec: extracted.strategy.compilerSpec,
+      },
+    });
+    return {
+      ...extracted,
+      document: {
+        ...extracted.document,
+        keyPoints: developed.keyPoints,
+        connections: developed.connections,
+        documentAnalysis: developed,
+      },
+    };
+  } catch (err) {
+    // Non-fatal: deterministic fallback documentAnalysis from sanitizeExtractedOutput is already populated
+    console.warn('[geminiService] Partition 1B document synthesis fell back to deterministic builder:', err instanceof Error ? err.message : err);
+    return extracted;
+  }
+}
+
+async function analyzeKnowledgeSourceCore(input: AnalyzeKnowledgeInput): Promise<ExtractedKnowledgeOutput> {
   const ai = getGeminiClient();
 
   const systemInstruction = `ROLE:
@@ -3062,6 +3307,11 @@ STAGE 04 - CITATIONS, AVOID RULES, PRE-ENTRY CHECKLIST, RISK:REWARD & EXACT VISU
 - Extract exact labels, colors (hex codes), line styles (solid, dashed, dotted), and marker shapes into compilerSpec.visual_style.
 - For YouTube videos without accessible transcripts or frames, NEVER claim to have watched unaccessible content; explicitly list what could not be accessed in unresolved_gaps.
 - Output ONLY valid JSON adhering strictly to the provided schema.
+
+STAGE 05 - COMPACT PARAMETER ENCODING (PARAMS_JSON):
+- For every item in executable_logic.long_conditions, executable_logic.short_conditions, stop_loss_rule, and take_profit_rule, serialize any extra numeric or categorical parameters into params_json as a valid compact JSON string (e.g. '{"zone_source":"pivot_base","pivot_len":4,"impulse_atr_mult":1.2,"tf":"4h"}' or '{"zone_source":"pivot_base","zone_buffer_atr":0.15}', or '{}' when none apply).
+- For optional string fields (htf_timeframe, entry_price, stop_loss, take_profit, color_hex, label), use "" when not stated in the source; for required_sequence_step, use 0 when unordered; for levels, use [] when not applicable.
+- Valid timeframe values: 1m, 2m, 3m, 5m, 15m, 30m, 45m, 1h, 2h, 3h, 4h, 1d, 1w, 1M, 3M, 6M, 12M. Valid preferredSessions / session_filter: asian, london, new_york. Valid stop_loss_rule.mode: sweep_wick, swing_low_high, zone_edge, prev_candle, atr_multiple, fixed_pct. Valid take_profit_rule.mode: fixed_rr, opposing_swing, opposing_zone, session_extreme, atr_multiple, fixed_pct. Valid direction: both, long_only, short_only. Valid execution_mode: all_conditions, ordered_sequence. Valid fidelity_status: EXACT_COMPILED, PARTIAL_RULES_NEED_CLARIFICATION.
 
 ENGINE SELECTION:
 - price_action (DEFAULT for pure price action, market structure, BOS/CHoCH, OB, FVG, liquidity sweeps, S&R, supply/demand, chart/candlestick patterns with no moving averages)
@@ -3343,24 +3593,31 @@ ENGINE SELECTION:
         let uploadedRef: GeminiUploadedFileRef | null = null;
         try {
           uploadedRef = await uploadAndWaitForGeminiFile(ai, input.filePath, 'application/pdf', fileLabel, input.onProgress);
-          const interaction = await createInteractionWithRetry(ai, {
-            model: 'gemini-helium',
-            system_instruction: systemInstruction,
-            input: [
-              { type: 'document', mime_type: 'application/pdf', uri: uploadedRef.uri },
-              {
+          const interaction = await runLargeDocInteraction(
+            ai,
+            {
+              model: 'gemini-helium',
+              system_instruction: systemInstruction,
+              input: [
+                { type: 'document', mime_type: 'application/pdf', uri: uploadedRef.uri },
+                {
+                  type: 'text',
+                  text: `Deeply read EVERY page, diagram, and rule in this PDF (${fileLabel}). ${input.textContent ? `Additional notes: ${input.textContent}\n` : ''}Familiarize yourself completely with the entire document first. Derive all key points with explicit reasons/evidence, map all conceptual/causal connections between them, develop a comprehensive standalone reference document synthesizing the full work, and extract its EXACT verbatim trading rules, entry sequence, confluences, invalidation/SL, TP/RR, sessions, and timeframes into structured JSON without paraphrasing away critical conditions or adding unrequested moving averages.`,
+                },
+              ],
+              generation_config: { thinking_level: 'high' },
+              response_format: {
                 type: 'text',
-                text: `Deeply read EVERY page, diagram, and rule in this trading PDF (${fileLabel}). ${input.textContent ? `Additional notes: ${input.textContent}\n` : ''}Familiarize yourself completely with the exact methodology before extracting anything. Extract its EXACT verbatim trading concepts, step-by-step entry sequence, confluences, invalidation/SL, TP/RR, sessions, and timeframes into structured JSON without paraphrasing away critical conditions or adding moving averages.`,
+                mime_type: 'application/json',
+                schema: KNOWLEDGE_EXTRACTION_SCHEMA as unknown as Record<string, unknown>,
               },
-            ],
-            generation_config: { thinking_level: 'high' },
-            response_format: {
-              type: 'text',
-              mime_type: 'application/json',
-              schema: KNOWLEDGE_EXTRACTION_SCHEMA as unknown as Record<string, unknown>,
             },
-            store: false,
-          });
+            {
+              onProgress: input.onProgress,
+              progressLabel: `Deep-reading full PDF "${fileLabel}" — deriving points, reasons, connections & developing document…`,
+              signal: input.signal,
+            },
+          );
           const parsed = parseJsonResponse<ExtractedKnowledgeOutput>(interaction.output_text);
           return sanitizeExtractedOutput(parsed, fileLabel);
         } finally {
@@ -3375,7 +3632,7 @@ ENGINE SELECTION:
           { type: 'document', mime_type: 'application/pdf', data },
           {
             type: 'text',
-            text: `Deeply read EVERY page, diagram, and rule in this trading PDF (${fileLabel}). ${input.textContent ? `Additional notes: ${input.textContent}\n` : ''}Familiarize yourself completely with the exact methodology before extracting anything. Extract its EXACT verbatim trading concepts, step-by-step entry sequence, confluences, invalidation/SL, TP/RR, sessions, and timeframes into structured JSON without paraphrasing away critical conditions or adding moving averages.`,
+            text: `Deeply read EVERY page, diagram, and rule in this PDF (${fileLabel}). ${input.textContent ? `Additional notes: ${input.textContent}\n` : ''}Derive all key points with explicit reasons/evidence, map the connections between concepts, develop a structured standalone reference document, and extract its EXACT verbatim trading concepts, step-by-step entry sequence, confluences, invalidation/SL, TP/RR, sessions, and timeframes into structured JSON without adding unrequested moving averages.`,
           },
         ],
         generation_config: { thinking_level: 'high' },
@@ -3391,6 +3648,45 @@ ENGINE SELECTION:
     }
 
     if (isTextLike) {
+      // Stream very large text documents directly to Gemini Files API without loading them fully into Node RAM
+      if (sizeBytes > INLINE_TEXT_MAX_CHARS) {
+        let uploadedRef: GeminiUploadedFileRef | null = null;
+        try {
+          uploadedRef = await uploadAndWaitForGeminiFile(ai, input.filePath, 'text/plain', fileLabel, input.onProgress);
+          const interaction = await runLargeDocInteraction(
+            ai,
+            {
+              model: 'gemini-helium',
+              system_instruction: systemInstruction,
+              input: [
+                { type: 'document', mime_type: 'text/plain', uri: uploadedRef.uri },
+                {
+                  type: 'text',
+                  text: `Read this entire large text document (${fileLabel}, ${(sizeBytes / (1024 * 1024)).toFixed(2)} MB) thoroughly. ${input.textContent ? `Additional notes: ${input.textContent}\n` : ''}Derive key points with explicit reasons, map connections between concepts, develop a complete structured standalone document, and extract all explicit trading rules and citations into structured JSON.`,
+                },
+              ],
+              generation_config: { thinking_level: 'high' },
+              response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema: KNOWLEDGE_EXTRACTION_SCHEMA as unknown as Record<string, unknown>,
+              },
+            },
+            {
+              onProgress: input.onProgress,
+              progressLabel: `Deep-reading full text document "${fileLabel}" — deriving points, reasons & developing document…`,
+              signal: input.signal,
+            },
+          );
+          const parsed = parseJsonResponse<ExtractedKnowledgeOutput>(interaction.output_text);
+          return sanitizeExtractedOutput(parsed, fileLabel, undefined, {
+            accessLevel: 'document_full',
+            sourceChars: sizeBytes,
+          });
+        } finally {
+          await deleteGeminiFileQuietly(ai, uploadedRef?.name ?? null);
+        }
+      }
       const textData = fs.readFileSync(input.filePath, 'utf8');
       const combined = `${textData}\n${input.textContent || ''}`.trim();
       if (combined.length < 15) {
@@ -3407,10 +3703,13 @@ ENGINE SELECTION:
     }
 
     // Binary / Office / Book documents (.docx, .pptx, .xlsx, .epub, .odt, .doc)
-    const buf = fs.readFileSync(input.filePath);
-    const extractedText = `${input.textContent || ''}\n${extractReadableTextFromBuffer(buf)}`.trim();
+    let extractedText = '';
+    if (sizeBytes <= MAX_IN_MEMORY_OFFICE_UNPACK_BYTES) {
+      const buf = fs.readFileSync(input.filePath);
+      extractedText = `${input.textContent || ''}\n${extractReadableTextFromBuffer(buf)}`.trim();
+    }
     if (extractedText.length < 20) {
-      // Fallback: attempt direct Gemini Files API upload for unrecognized binary formats
+      // Stream directly via Gemini Files API for very large or unrecognized binary formats
       let uploadedRef: GeminiUploadedFileRef | null = null;
       try {
         uploadedRef = await uploadAndWaitForGeminiFile(
@@ -3420,24 +3719,31 @@ ENGINE SELECTION:
           fileLabel,
           input.onProgress,
         );
-        const interaction = await createInteractionWithRetry(ai, {
-          model: 'gemini-helium',
-          system_instruction: systemInstruction,
-          input: [
-            { type: 'document', mime_type: uploadedRef.mimeType, uri: uploadedRef.uri },
-            {
+        const interaction = await runLargeDocInteraction(
+          ai,
+          {
+            model: 'gemini-helium',
+            system_instruction: systemInstruction,
+            input: [
+              { type: 'document', mime_type: uploadedRef.mimeType, uri: uploadedRef.uri },
+              {
+                type: 'text',
+                text: `Read this entire uploaded document (${fileLabel}). ${input.textContent ? `Additional notes: ${input.textContent}\n` : ''}Derive its key points with explicit reasons/evidence, map connections between concepts, develop a structured standalone document, and extract its exact trading rules, conditions, risk management rules, golden examples, and visual styling into structured JSON with exact source citations.`,
+              },
+            ],
+            generation_config: { thinking_level: 'high' },
+            response_format: {
               type: 'text',
-              text: `Read this entire uploaded trading document (${fileLabel}). ${input.textContent ? `Additional notes: ${input.textContent}\n` : ''}Extract its exact trading rules, conditions, risk management rules, golden examples, and visual styling into structured JSON with exact source citations.`,
+              mime_type: 'application/json',
+              schema: KNOWLEDGE_EXTRACTION_SCHEMA as unknown as Record<string, unknown>,
             },
-          ],
-          generation_config: { thinking_level: 'high' },
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: KNOWLEDGE_EXTRACTION_SCHEMA as unknown as Record<string, unknown>,
           },
-          store: false,
-        });
+          {
+            onProgress: input.onProgress,
+            progressLabel: `Deep-reading "${fileLabel}" — deriving points, reasons, connections & developing document…`,
+            signal: input.signal,
+          },
+        );
         const parsed = parseJsonResponse<ExtractedKnowledgeOutput>(interaction.output_text);
         return sanitizeExtractedOutput(parsed, fileLabel);
       } catch {
@@ -4747,4 +5053,183 @@ export function getGeminiVideoCapabilities(): VideoCapabilitiesReport {
     ai = null;
   }
   return probeGeminiVideoCapabilities(ai);
+}
+
+export const DEVELOP_DOCUMENT_SCHEMA = {
+  type: 'object',
+  properties: {
+    title: { type: 'string' },
+    subtitle: { type: 'string' },
+    executiveSummary: { type: 'string' },
+    keyPoints: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          point: { type: 'string' },
+          reason: { type: 'string' },
+          sourceCitation: { type: 'string' },
+        },
+        required: ['point', 'reason', 'sourceCitation'],
+      },
+    },
+    connections: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          fromConcept: { type: 'string' },
+          relationship: { type: 'string' },
+          toConcept: { type: 'string' },
+          explanation: { type: 'string' },
+          sourceCitation: { type: 'string' },
+        },
+        required: ['fromConcept', 'relationship', 'toConcept', 'explanation', 'sourceCitation'],
+      },
+    },
+    sections: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          heading: { type: 'string' },
+          body: { type: 'string' },
+        },
+        required: ['heading', 'body'],
+      },
+    },
+  },
+  required: ['title', 'subtitle', 'executiveSummary', 'keyPoints', 'connections', 'sections'],
+} as const;
+
+/**
+ * On-demand document developer: reads the stored source document, strategy rules, and optional
+ * user instructions (e.g., "develop a comprehensive trading SOP", "write a study guide",
+ * "explain the connections in depth") and produces a complete, reasoned DevelopedDocumentReport.
+ */
+export async function developDocumentFromKnowledgeWithGemini(input: {
+  sourceTitle: string;
+  sourceSummary?: string;
+  concepts?: string[];
+  rulesSummary?: string;
+  existingAnalysis?: DevelopedDocumentReport;
+  strategy?: Partial<TradingStrategy>;
+  instruction?: string;
+}): Promise<DevelopedDocumentReport> {
+  const ai = getGeminiClient();
+  const instruction =
+    input.instruction?.trim() ||
+    'Develop a comprehensive, deeply reasoned standalone reference document deriving all key points, explicit reasons/evidence, concept connections, and actionable playbook sections.';
+
+  const contextBlocks: string[] = [
+    `Source Title: ${input.sourceTitle}`,
+    input.sourceSummary ? `Source Summary:\n${input.sourceSummary}` : '',
+    input.concepts?.length ? `Key Concepts: ${input.concepts.join(', ')}` : '',
+    input.rulesSummary ? `Rules Summary:\n${input.rulesSummary}` : '',
+    input.strategy?.name
+      ? `Associated Strategy: ${input.strategy.name} (${input.strategy.methodology || ''}, TF: ${input.strategy.timeframe || ''})`
+      : '',
+    input.strategy?.entryRules?.length
+      ? `Entry Rules:\n- ${input.strategy.entryRules.join('\n- ')}`
+      : '',
+    input.strategy?.exitRules?.length
+      ? `Exit & Risk Rules:\n- ${input.strategy.exitRules.join('\n- ')}`
+      : '',
+    input.existingAnalysis?.keyPoints?.length
+      ? `Prior Derived Points:\n${input.existingAnalysis.keyPoints.map((k) => `- ${k.point} (Reason: ${k.reason}) [${k.sourceCitation}]`).join('\n')}`
+      : '',
+    input.existingAnalysis?.connections?.length
+      ? `Prior Connections:\n${input.existingAnalysis.connections.map((c) => `- ${c.fromConcept} -> ${c.relationship} -> ${c.toConcept}: ${c.explanation}`).join('\n')}`
+      : '',
+  ].filter(Boolean);
+
+  const interaction = await createInteractionWithRetry(ai, {
+    model: 'gemini-helium',
+    system_instruction: `You are an expert research analyst, technical writer, and trading strategist.
+Your job is to synthesize source material into a clear, deeply reasoned, publication-grade standalone document.
+Requirements:
+1. Derive concrete KEY POINTS and state the exact REASON / EVIDENCE behind every point.
+2. Explicitly map the CONNECTIONS between concepts/points (fromConcept -> relationship -> toConcept) with a thorough explanation of how and why they link together.
+3. Develop rich, well-organized DOCUMENT SECTIONS fulfilling the user's specific focus/request while staying 100% faithful to the source facts (never invent indicators or claims not grounded in the source).
+4. Return ONLY valid JSON matching the schema.`,
+    input: `${contextBlocks.join('\n\n')}\n\nUSER DOCUMENT DEVELOPMENT REQUEST:\n${instruction}`,
+    generation_config: { thinking_level: 'high' },
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: DEVELOP_DOCUMENT_SCHEMA as unknown as Record<string, unknown>,
+    },
+    store: false,
+  });
+
+  const parsed = parseJsonResponse<{
+    title: string;
+    subtitle?: string;
+    executiveSummary: string;
+    keyPoints: Array<{ point: string; reason: string; sourceCitation: string }>;
+    connections: Array<{
+      fromConcept: string;
+      relationship: string;
+      toConcept: string;
+      explanation: string;
+      sourceCitation?: string;
+    }>;
+    sections: DevelopedDocumentSection[];
+  }>(interaction.output_text);
+
+  const keyPoints: DerivedDocumentPoint[] = (parsed.keyPoints || [])
+    .filter((p) => p?.point)
+    .slice(0, 18)
+    .map((p, idx) => ({
+      id: `pt-${idx + 1}`,
+      point: String(p.point).trim().slice(0, 380),
+      reason: String(p.reason || 'Grounded in source methodology.').trim().slice(0, 700),
+      sourceCitation: String(p.sourceCitation || input.sourceTitle).trim().slice(0, 140),
+    }));
+
+  const connections: DocumentConceptConnection[] = (parsed.connections || [])
+    .filter((c) => c?.fromConcept && c?.toConcept)
+    .slice(0, 16)
+    .map((c) => ({
+      fromConcept: String(c.fromConcept).trim().slice(0, 180),
+      relationship: String(c.relationship || 'connects to').trim().slice(0, 90),
+      toConcept: String(c.toConcept).trim().slice(0, 180),
+      explanation: String(c.explanation || '').trim().slice(0, 600),
+      sourceCitation: c.sourceCitation ? String(c.sourceCitation).trim().slice(0, 140) : undefined,
+    }));
+
+  const sections: DevelopedDocumentSection[] = (parsed.sections || [])
+    .filter((s) => s?.heading && s?.body)
+    .slice(0, 12)
+    .map((s) => ({
+      heading: String(s.heading).trim().slice(0, 200),
+      body: String(s.body).trim().slice(0, 6000),
+    }));
+
+  const title = (parsed.title || `${input.sourceTitle} — Developed Document`).slice(0, 200);
+  const subtitle = parsed.subtitle ? String(parsed.subtitle).slice(0, 240) : undefined;
+  const executiveSummary = (parsed.executiveSummary || input.sourceSummary || '').slice(0, 3600);
+
+  const developedMarkdown = assembleDevelopedMarkdown({
+    title,
+    subtitle,
+    executiveSummary,
+    keyPoints,
+    connections,
+    sections,
+    entryRules: input.strategy?.entryRules,
+    exitRules: input.strategy?.exitRules,
+    checklist: input.strategy?.compilerSpec?.pre_entry_checklist,
+  });
+
+  return {
+    title,
+    subtitle,
+    executiveSummary,
+    keyPoints,
+    connections,
+    sections,
+    developedMarkdown,
+    generatedAt: new Date().toISOString(),
+  };
 }

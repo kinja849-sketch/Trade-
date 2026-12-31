@@ -343,6 +343,7 @@ export async function executeAtomicExtractionPersistence(
               normalizedSourceKey: clampStr(d.normalizedSourceKey || normalizeSourceKey(d.sourceType, d.sourceRef), 256),
               idempotencyKey: clampStr(payload.idempotencyKey, 160),
               evidenceProfileJson: buildEvidenceProfileJson(d, payload.stratBase),
+              documentAnalysisJson: d.documentAnalysis ? safeJson(d.documentAnalysis, 80_000) : '',
               artifactRefId: primaryArtifactId,
               evidenceCacheKey: d.evidenceCacheKey ? sanitizeFirestoreId(d.evidenceCacheKey, '') : '',
               storageState,

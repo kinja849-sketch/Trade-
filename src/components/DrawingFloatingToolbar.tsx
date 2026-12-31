@@ -133,8 +133,11 @@ export const DrawingFloatingToolbar: React.FC<DrawingFloatingToolbarProps> = ({
       ref={barRef}
       style={{ left: pos.x, top: pos.y }}
       onPointerDown={(e) => e.stopPropagation()}
+      onPointerUp={(e) => e.stopPropagation()}
       onMouseDown={(e) => e.stopPropagation()}
+      onMouseUp={(e) => e.stopPropagation()}
       onClick={(e) => e.stopPropagation()}
+      onDoubleClick={(e) => e.stopPropagation()}
       className="absolute z-40 flex items-center gap-0.5 rounded-[7px] border border-[#E0E3EB] dark:border-[#2A2E39] bg-white/98 dark:bg-[#1E222D]/98 px-1 py-1 shadow-[0_4px_16px_rgba(19,23,34,0.18)] text-[#131722] dark:text-[#D1D4DC] select-none"
     >
       {/* Draggable Grip */}
@@ -147,6 +150,36 @@ export const DrawingFloatingToolbar: React.FC<DrawingFloatingToolbarProps> = ({
       >
         <GripVertical className="w-3.5 h-3.5" />
       </div>
+
+      {/* Quick Profit & Stop Color Swatches for Long/Short Position Tools */}
+      {isPos && (
+        <div className="flex items-center gap-1 px-1">
+          <label
+            title="Profit Zone Color"
+            className="w-5 h-5 rounded border border-[#D1D4DC] dark:border-[#363A45] overflow-hidden cursor-pointer flex items-center justify-center"
+            style={{ backgroundColor: drawing.profitColor ?? '#089981' }}
+          >
+            <input
+              type="color"
+              value={drawing.profitColor ?? '#089981'}
+              onChange={(e) => onUpdate({ ...drawing, profitColor: e.target.value })}
+              className="opacity-0 w-full h-full cursor-pointer"
+            />
+          </label>
+          <label
+            title="Stop Zone Color"
+            className="w-5 h-5 rounded border border-[#D1D4DC] dark:border-[#363A45] overflow-hidden cursor-pointer flex items-center justify-center"
+            style={{ backgroundColor: drawing.stopColor ?? '#F23645' }}
+          >
+            <input
+              type="color"
+              value={drawing.stopColor ?? '#F23645'}
+              onChange={(e) => onUpdate({ ...drawing, stopColor: e.target.value })}
+              className="opacity-0 w-full h-full cursor-pointer"
+            />
+          </label>
+        </div>
+      )}
 
       {/* Stroke / Primary Color Swatch */}
       {!isPos && (
@@ -464,8 +497,11 @@ export const DrawingContextMenu: React.FC<DrawingContextMenuProps> = ({
     <div
       style={{ left: x, top: y }}
       onPointerDown={(e) => e.stopPropagation()}
+      onPointerUp={(e) => e.stopPropagation()}
       onMouseDown={(e) => e.stopPropagation()}
+      onMouseUp={(e) => e.stopPropagation()}
       onClick={(e) => e.stopPropagation()}
+      onDoubleClick={(e) => e.stopPropagation()}
       className="absolute z-50 w-56 rounded-md border border-[#E0E3EB] dark:border-[#2A2E39] bg-white dark:bg-[#1E222D] shadow-2xl py-1.5 text-xs text-[#131722] dark:text-[#D1D4DC]"
     >
       <div className="px-3 py-1 text-[10.5px] font-semibold uppercase tracking-wider text-[#787B86] border-b border-[#EBEBEB] dark:border-[#2A2E39] mb-1">

@@ -125,7 +125,7 @@ export const TRADINGVIEW_SYMBOLS: TradingViewSymbolMeta[] = [
     description: 'SPDR S&P 500 ETF Trust',
     exchange: 'AMEX',
     market: 'stocks',
-    type: 'stock',
+    type: 'etf',
     session: '0930-1600',
     timezone: 'America/New_York',
     pricescale: 100,
@@ -139,10 +139,10 @@ export const TRADINGVIEW_SYMBOLS: TradingViewSymbolMeta[] = [
     symbol: 'NASDAQ:QQQ',
     ticker: 'NASDAQ:QQQ',
     name: 'QQQ',
-    description: 'Invesco QQQ Trust (Nasdaq 100)',
+    description: 'Invesco QQQ Trust (Nasdaq 100 ETF)',
     exchange: 'NASDAQ',
     market: 'stocks',
-    type: 'stock',
+    type: 'etf',
     session: '0930-1600',
     timezone: 'America/New_York',
     pricescale: 100,
@@ -151,6 +151,108 @@ export const TRADINGVIEW_SYMBOLS: TradingViewSymbolMeta[] = [
     has_intraday: true,
     data_status: 'streaming',
     basePrice: 540.0,
+  },
+  {
+    symbol: 'AMEX:IWM',
+    ticker: 'AMEX:IWM',
+    name: 'IWM',
+    description: 'iShares Russell 2000 ETF',
+    exchange: 'AMEX',
+    market: 'stocks',
+    type: 'etf',
+    session: '0930-1600',
+    timezone: 'America/New_York',
+    pricescale: 100,
+    minmov: 1,
+    supported_resolutions: ['15', '60', '240', '1D'],
+    has_intraday: true,
+    data_status: 'streaming',
+    basePrice: 225.0,
+  },
+  {
+    symbol: 'AMEX:GLD',
+    ticker: 'AMEX:GLD',
+    name: 'GLD',
+    description: 'SPDR Gold Shares ETF',
+    exchange: 'AMEX',
+    market: 'stocks',
+    type: 'etf',
+    session: '0930-1600',
+    timezone: 'America/New_York',
+    pricescale: 100,
+    minmov: 1,
+    supported_resolutions: ['15', '60', '240', '1D'],
+    has_intraday: true,
+    data_status: 'streaming',
+    basePrice: 248.0,
+  },
+  {
+    symbol: 'AMEX:VOO',
+    ticker: 'AMEX:VOO',
+    name: 'VOO',
+    description: 'Vanguard S&P 500 ETF',
+    exchange: 'AMEX',
+    market: 'stocks',
+    type: 'etf',
+    session: '0930-1600',
+    timezone: 'America/New_York',
+    pricescale: 100,
+    minmov: 1,
+    supported_resolutions: ['15', '60', '240', '1D'],
+    has_intraday: true,
+    data_status: 'streaming',
+    basePrice: 545.0,
+  },
+  {
+    symbol: 'OPRA:SPY261231C720',
+    ticker: 'OPRA:SPY261231C720',
+    name: 'SPY261231C720',
+    description: 'SPY Call Option (Underlying SPY)',
+    exchange: 'OPRA',
+    market: 'stocks',
+    type: 'options',
+    session: '0930-1600',
+    timezone: 'America/New_York',
+    pricescale: 100,
+    minmov: 1,
+    supported_resolutions: ['15', '60', '240', '1D'],
+    has_intraday: true,
+    data_status: 'streaming',
+    basePrice: 718.0,
+  },
+  {
+    symbol: 'OPRA:NVDA261231C140',
+    ticker: 'OPRA:NVDA261231C140',
+    name: 'NVDA261231C140',
+    description: 'NVDA Call Option (Underlying NVDA)',
+    exchange: 'OPRA',
+    market: 'stocks',
+    type: 'options',
+    session: '0930-1600',
+    timezone: 'America/New_York',
+    pricescale: 100,
+    minmov: 1,
+    supported_resolutions: ['15', '60', '240', '1D'],
+    has_intraday: true,
+    data_status: 'streaming',
+    basePrice: 137.77,
+  },
+  {
+    symbol: 'OPRA:AAPL261231C330',
+    ticker: 'OPRA:AAPL261231C330',
+    name: 'AAPL261231C330',
+    description: 'AAPL Call Option (Underlying AAPL)',
+    exchange: 'OPRA',
+    market: 'stocks',
+    type: 'options',
+    session: '0930-1600',
+    timezone: 'America/New_York',
+    pricescale: 100,
+    minmov: 1,
+    supported_resolutions: ['15', '60', '240', '1D'],
+    has_intraday: true,
+    data_status: 'streaming',
+    basePrice: 328.73,
   },
   {
     symbol: 'SP:SPX',
@@ -666,6 +768,332 @@ export const TRADINGVIEW_SYMBOLS: TradingViewSymbolMeta[] = [
     data_status: 'streaming',
     basePrice: 22480.0,
   },
+  // Multi-Exchange Crypto Instruments (Genuine Public Exchange Feeds)
+  {
+    symbol: 'BINANCE:BTCUSDT',
+    ticker: 'BINANCE:BTCUSDT',
+    name: 'BTCUSDT',
+    description: 'Bitcoin / TetherUS (Binance Spot)',
+    exchange: 'BINANCE',
+    market: 'crypto',
+    type: 'crypto',
+    session: '24x7',
+    timezone: 'Etc/UTC',
+    pricescale: 100,
+    minmov: 1,
+    supported_resolutions: ['1', '5', '15', '60', '240', '1D'],
+    has_intraday: true,
+    data_status: 'streaming',
+    basePrice: 95000,
+  },
+  {
+    symbol: 'BINANCE:ETHUSDT',
+    ticker: 'BINANCE:ETHUSDT',
+    name: 'ETHUSDT',
+    description: 'Ethereum / TetherUS (Binance Spot)',
+    exchange: 'BINANCE',
+    market: 'crypto',
+    type: 'crypto',
+    session: '24x7',
+    timezone: 'Etc/UTC',
+    pricescale: 100,
+    minmov: 1,
+    supported_resolutions: ['1', '5', '15', '60', '240', '1D'],
+    has_intraday: true,
+    data_status: 'streaming',
+    basePrice: 3400,
+  },
+  {
+    symbol: 'BINANCE:SOLUSDT',
+    ticker: 'BINANCE:SOLUSDT',
+    name: 'SOLUSDT',
+    description: 'Solana / TetherUS (Binance Spot)',
+    exchange: 'BINANCE',
+    market: 'crypto',
+    type: 'crypto',
+    session: '24x7',
+    timezone: 'Etc/UTC',
+    pricescale: 100,
+    minmov: 1,
+    supported_resolutions: ['1', '5', '15', '60', '240', '1D'],
+    has_intraday: true,
+    data_status: 'streaming',
+    basePrice: 195,
+  },
+  {
+    symbol: 'COINBASE:BTCUSD',
+    ticker: 'COINBASE:BTCUSD',
+    name: 'BTCUSD',
+    description: 'Bitcoin / U.S. Dollar (Coinbase Exchange)',
+    exchange: 'COINBASE',
+    market: 'crypto',
+    type: 'crypto',
+    session: '24x7',
+    timezone: 'Etc/UTC',
+    pricescale: 100,
+    minmov: 1,
+    supported_resolutions: ['1', '5', '15', '60', '240', '1D'],
+    has_intraday: true,
+    data_status: 'streaming',
+    basePrice: 95000,
+  },
+  {
+    symbol: 'COINBASE:ETHUSD',
+    ticker: 'COINBASE:ETHUSD',
+    name: 'ETHUSD',
+    description: 'Ethereum / U.S. Dollar (Coinbase Exchange)',
+    exchange: 'COINBASE',
+    market: 'crypto',
+    type: 'crypto',
+    session: '24x7',
+    timezone: 'Etc/UTC',
+    pricescale: 100,
+    minmov: 1,
+    supported_resolutions: ['1', '5', '15', '60', '240', '1D'],
+    has_intraday: true,
+    data_status: 'streaming',
+    basePrice: 3400,
+  },
+  {
+    symbol: 'COINBASE:SOLUSD',
+    ticker: 'COINBASE:SOLUSD',
+    name: 'SOLUSD',
+    description: 'Solana / U.S. Dollar (Coinbase Exchange)',
+    exchange: 'COINBASE',
+    market: 'crypto',
+    type: 'crypto',
+    session: '24x7',
+    timezone: 'Etc/UTC',
+    pricescale: 100,
+    minmov: 1,
+    supported_resolutions: ['1', '5', '15', '60', '240', '1D'],
+    has_intraday: true,
+    data_status: 'streaming',
+    basePrice: 195,
+  },
+  {
+    symbol: 'KRAKEN:BTCUSD',
+    ticker: 'KRAKEN:BTCUSD',
+    name: 'BTCUSD',
+    description: 'Bitcoin / U.S. Dollar (Kraken)',
+    exchange: 'KRAKEN',
+    market: 'crypto',
+    type: 'crypto',
+    session: '24x7',
+    timezone: 'Etc/UTC',
+    pricescale: 100,
+    minmov: 1,
+    supported_resolutions: ['1', '5', '15', '60', '240', '1D'],
+    has_intraday: true,
+    data_status: 'streaming',
+    basePrice: 95000,
+  },
+  {
+    symbol: 'KRAKEN:ETHUSD',
+    ticker: 'KRAKEN:ETHUSD',
+    name: 'ETHUSD',
+    description: 'Ethereum / U.S. Dollar (Kraken)',
+    exchange: 'KRAKEN',
+    market: 'crypto',
+    type: 'crypto',
+    session: '24x7',
+    timezone: 'Etc/UTC',
+    pricescale: 100,
+    minmov: 1,
+    supported_resolutions: ['1', '5', '15', '60', '240', '1D'],
+    has_intraday: true,
+    data_status: 'streaming',
+    basePrice: 3400,
+  },
+  {
+    symbol: 'BYBIT:BTCUSDT',
+    ticker: 'BYBIT:BTCUSDT',
+    name: 'BTCUSDT',
+    description: 'Bitcoin / TetherUS (Bybit Spot)',
+    exchange: 'BYBIT',
+    market: 'crypto',
+    type: 'crypto',
+    session: '24x7',
+    timezone: 'Etc/UTC',
+    pricescale: 100,
+    minmov: 1,
+    supported_resolutions: ['1', '5', '15', '60', '240', '1D'],
+    has_intraday: true,
+    data_status: 'streaming',
+    basePrice: 95000,
+  },
+  {
+    symbol: 'BYBIT:ETHUSDT',
+    ticker: 'BYBIT:ETHUSDT',
+    name: 'ETHUSDT',
+    description: 'Ethereum / TetherUS (Bybit Spot)',
+    exchange: 'BYBIT',
+    market: 'crypto',
+    type: 'crypto',
+    session: '24x7',
+    timezone: 'Etc/UTC',
+    pricescale: 100,
+    minmov: 1,
+    supported_resolutions: ['1', '5', '15', '60', '240', '1D'],
+    has_intraday: true,
+    data_status: 'streaming',
+    basePrice: 3400,
+  },
+  {
+    symbol: 'OKX:BTCUSDT',
+    ticker: 'OKX:BTCUSDT',
+    name: 'BTCUSDT',
+    description: 'Bitcoin / TetherUS (OKX Spot)',
+    exchange: 'OKX',
+    market: 'crypto',
+    type: 'crypto',
+    session: '24x7',
+    timezone: 'Etc/UTC',
+    pricescale: 100,
+    minmov: 1,
+    supported_resolutions: ['1', '5', '15', '60', '240', '1D'],
+    has_intraday: true,
+    data_status: 'streaming',
+    basePrice: 95000,
+  },
+  // Multi-Broker Forex & Metals Instruments
+  {
+    symbol: 'OANDA:EURUSD',
+    ticker: 'OANDA:EURUSD',
+    name: 'EURUSD',
+    description: 'Euro / U.S. Dollar (OANDA / FX Feed)',
+    exchange: 'OANDA',
+    market: 'forex',
+    type: 'forex',
+    session: '24x7',
+    timezone: 'Etc/UTC',
+    pricescale: 100000,
+    minmov: 1,
+    supported_resolutions: ['1', '5', '15', '60', '240', '1D'],
+    has_intraday: true,
+    data_status: 'streaming',
+    basePrice: 1.08,
+  },
+  {
+    symbol: 'OANDA:GBPUSD',
+    ticker: 'OANDA:GBPUSD',
+    name: 'GBPUSD',
+    description: 'British Pound / U.S. Dollar (OANDA / FX Feed)',
+    exchange: 'OANDA',
+    market: 'forex',
+    type: 'forex',
+    session: '24x7',
+    timezone: 'Etc/UTC',
+    pricescale: 100000,
+    minmov: 1,
+    supported_resolutions: ['1', '5', '15', '60', '240', '1D'],
+    has_intraday: true,
+    data_status: 'streaming',
+    basePrice: 1.27,
+  },
+  {
+    symbol: 'OANDA:USDJPY',
+    ticker: 'OANDA:USDJPY',
+    name: 'USDJPY',
+    description: 'U.S. Dollar / Japanese Yen (OANDA / FX Feed)',
+    exchange: 'OANDA',
+    market: 'forex',
+    type: 'forex',
+    session: '24x7',
+    timezone: 'Etc/UTC',
+    pricescale: 1000,
+    minmov: 1,
+    supported_resolutions: ['1', '5', '15', '60', '240', '1D'],
+    has_intraday: true,
+    data_status: 'streaming',
+    basePrice: 155,
+  },
+  {
+    symbol: 'OANDA:XAUUSD',
+    ticker: 'OANDA:XAUUSD',
+    name: 'XAUUSD',
+    description: 'Gold / U.S. Dollar (OANDA / COMEX Proxy)',
+    exchange: 'OANDA',
+    market: 'metals',
+    type: 'metals',
+    session: '24x7',
+    timezone: 'Etc/UTC',
+    pricescale: 100,
+    minmov: 1,
+    supported_resolutions: ['1', '5', '15', '60', '240', '1D'],
+    has_intraday: true,
+    data_status: 'streaming',
+    basePrice: 2650,
+  },
+  {
+    symbol: 'FOREXCOM:EURUSD',
+    ticker: 'FOREXCOM:EURUSD',
+    name: 'EURUSD',
+    description: 'Euro / U.S. Dollar (FOREX.com / FX Feed)',
+    exchange: 'FOREXCOM',
+    market: 'forex',
+    type: 'forex',
+    session: '24x7',
+    timezone: 'Etc/UTC',
+    pricescale: 100000,
+    minmov: 1,
+    supported_resolutions: ['1', '5', '15', '60', '240', '1D'],
+    has_intraday: true,
+    data_status: 'streaming',
+    basePrice: 1.08,
+  },
+  // Additional NYSE / NASDAQ Equities & Futures
+  {
+    symbol: 'NYSE:JPM',
+    ticker: 'NYSE:JPM',
+    name: 'JPM',
+    description: 'JPMorgan Chase & Co.',
+    exchange: 'NYSE',
+    market: 'stocks',
+    type: 'stock',
+    session: '0930-1600',
+    timezone: 'America/New_York',
+    pricescale: 100,
+    minmov: 1,
+    supported_resolutions: ['15', '60', '240', '1D'],
+    has_intraday: true,
+    data_status: 'streaming',
+    basePrice: 240,
+  },
+  {
+    symbol: 'NASDAQ:AMD',
+    ticker: 'NASDAQ:AMD',
+    name: 'AMD',
+    description: 'Advanced Micro Devices, Inc.',
+    exchange: 'NASDAQ',
+    market: 'stocks',
+    type: 'stock',
+    session: '0930-1600',
+    timezone: 'America/New_York',
+    pricescale: 100,
+    minmov: 1,
+    supported_resolutions: ['15', '60', '240', '1D'],
+    has_intraday: true,
+    data_status: 'streaming',
+    basePrice: 145,
+  },
+  {
+    symbol: 'CME_MINI:YM1!',
+    ticker: 'CME_MINI:YM1!',
+    name: 'YM1!',
+    description: 'E-mini Dow Jones Futures',
+    exchange: 'CME_MINI',
+    market: 'futures',
+    type: 'futures',
+    session: '1800-1700',
+    timezone: 'America/New_York',
+    pricescale: 1,
+    minmov: 1,
+    supported_resolutions: ['15', '60', '240', '1D'],
+    has_intraday: true,
+    data_status: 'streaming',
+    basePrice: 43200,
+  },
 ];
 
 const BINANCE_MAP: Record<string, string> = {
@@ -678,6 +1106,29 @@ const BINANCE_MAP: Record<string, string> = {
   'CRYPTO:ADAUSD': 'ADAUSDT',
   'CRYPTO:AVAXUSD': 'AVAXUSDT',
   'CRYPTO:PAXGUSD': 'PAXGUSDT',
+  'BINANCE:BTCUSDT': 'BTCUSDT',
+  'BINANCE:ETHUSDT': 'ETHUSDT',
+  'BINANCE:SOLUSDT': 'SOLUSDT',
+};
+
+const COINBASE_MAP: Record<string, string> = {
+  'COINBASE:BTCUSD': 'BTC-USD',
+  'COINBASE:ETHUSD': 'ETH-USD',
+  'COINBASE:SOLUSD': 'SOL-USD',
+};
+
+const KRAKEN_MAP: Record<string, string> = {
+  'KRAKEN:BTCUSD': 'XBTUSD',
+  'KRAKEN:ETHUSD': 'ETHUSD',
+};
+
+const BYBIT_MAP: Record<string, string> = {
+  'BYBIT:BTCUSDT': 'BTCUSDT',
+  'BYBIT:ETHUSDT': 'ETHUSDT',
+};
+
+const OKX_MAP: Record<string, string> = {
+  'OKX:BTCUSDT': 'BTC-USDT',
 };
 
 const YAHOO_MAP: Record<string, string> = {
@@ -719,6 +1170,25 @@ const YAHOO_MAP: Record<string, string> = {
   'NYMEX:NG1!': 'NG=F',
   'CME_MINI:ES1!': 'ES=F',
   'CME_MINI:NQ1!': 'NQ=F',
+  'CME_MINI:YM1!': 'YM=F',
+  'NYSE:JPM': 'JPM',
+  'NASDAQ:AMD': 'AMD',
+  'OANDA:EURUSD': 'EURUSD=X',
+  'OANDA:GBPUSD': 'GBPUSD=X',
+  'OANDA:USDJPY': 'USDJPY=X',
+  'OANDA:XAUUSD': 'GC=F',
+  'FOREXCOM:EURUSD': 'EURUSD=X',
+  'BINANCE:BTCUSDT': 'BTC-USD',
+  'BINANCE:ETHUSDT': 'ETH-USD',
+  'BINANCE:SOLUSDT': 'SOL-USD',
+  'COINBASE:BTCUSD': 'BTC-USD',
+  'COINBASE:ETHUSD': 'ETH-USD',
+  'COINBASE:SOLUSD': 'SOL-USD',
+  'KRAKEN:BTCUSD': 'BTC-USD',
+  'KRAKEN:ETHUSD': 'ETH-USD',
+  'BYBIT:BTCUSDT': 'BTC-USD',
+  'BYBIT:ETHUSDT': 'ETH-USD',
+  'OKX:BTCUSDT': 'BTC-USD',
 };
 
 const TWELVEDATA_MAP: Record<string, string> = {
@@ -814,25 +1284,71 @@ export function findSymbolMeta(symbolQuery: string): TradingViewSymbolMeta {
   const dyn = dynamicSymbolRegistry.get(clean);
   if (dyn) return dyn.meta;
 
-  // Dynamically resolve arbitrary searched symbol (e.g. NASDAQ:AMD, BINANCE:DOGEUSDT, GOOGL)
+  // Dynamically resolve broker-prefixed or arbitrary searched symbol
+  // (e.g. FXCM:EURUSD, PEPPERSTONE:XAUUSD, TRADOVATE:ES1!, IBKR:AAPL, MOOMOO:NVDA, COINBASE:BTCUSD)
   const parts = clean.split(':');
   const exchange = parts.length > 1 ? parts[0] : 'NASDAQ';
   const rawTicker = (parts.length > 1 ? parts[1] : parts[0]).replace(/\.P$/i, '');
+
+  // If the base ticker already exists in our canonical catalog (e.g. FXCM:EURUSD -> FX_IDC:EURUSD, TRADOVATE:ES1! -> CME_MINI:ES1!),
+  // inherit its exact live Yahoo/Binance/TwelveData feed & tick size while preserving the selected broker's exchange prefix!
+  const canonicalMatch = TRADINGVIEW_SYMBOLS.find(
+    (s) => s.name.toUpperCase() === rawTicker || s.name.toUpperCase() === rawTicker.replace(/USDT$/i, 'USD'),
+  );
+  if (canonicalMatch) {
+    const brokerScoped: TradingViewSymbolMeta = {
+      ...canonicalMatch,
+      symbol: clean.includes(':') ? clean : canonicalMatch.symbol,
+      ticker: clean.includes(':') ? clean : canonicalMatch.ticker,
+      name: rawTicker,
+      exchange: clean.includes(':') ? exchange : canonicalMatch.exchange,
+      description: `${canonicalMatch.description} (${exchange})`,
+    };
+    dynamicSymbolRegistry.set(clean, {
+      meta: brokerScoped,
+      yahooTicker: YAHOO_MAP[canonicalMatch.symbol],
+      binancePair: BINANCE_MAP[canonicalMatch.symbol],
+    });
+    return brokerScoped;
+  }
+
+  const isOptions =
+    exchange === 'OPRA' || /\d{6}[CP]\d+$/i.test(rawTicker);
+  const optionUnderlyingMatch = isOptions ? rawTicker.match(/^([A-Z]{1,6})\d{6}[CP]\d+$/i) : null;
+  const futuresYahooMap: Record<string, string> = {
+    'ES1!': 'ES=F',
+    'MES1!': 'ES=F',
+    'NQ1!': 'NQ=F',
+    'MNQ1!': 'NQ=F',
+    'YM1!': 'YM=F',
+    'RTY1!': 'RTY=F',
+    'CL1!': 'CL=F',
+    'NG1!': 'NG=F',
+    'GC1!': 'GC=F',
+    'SI1!': 'SI=F',
+  };
+  const isFutures =
+    !isOptions &&
+    (rawTicker in futuresYahooMap ||
+      /1!$/.test(rawTicker) ||
+      ['CME_MINI', 'COMEX', 'NYMEX', 'TRADOVATE', 'NINJATRADER', 'AMP', 'IRONBEAM'].includes(exchange));
   const isMetal =
-    exchange === 'METALS' ||
-    /^(XAU|XAG|XPT|XPD|XCU)(USD)?$/i.test(rawTicker);
+    !isOptions &&
+    !isFutures &&
+    (exchange === 'METALS' || /^(XAU|XAG|XPT|XPD|XCU)(USD)?$/i.test(rawTicker));
   const isCrypto =
+    !isOptions &&
+    !isFutures &&
     !isMetal &&
-    (exchange === 'CRYPTO' ||
-      exchange === 'BINANCE' ||
-      exchange === 'OKX' ||
-      exchange === 'BITSTAMP' ||
-      (/(USDT|USD)$/i.test(rawTicker) && /^(BTC|ETH|SOL|XRP|DOGE|ADA|AVAX|LINK|BNB|ARB|OP|PAXG)/i.test(rawTicker)));
+    (['CRYPTO', 'BINANCE', 'COINBASE', 'KRAKEN', 'BYBIT', 'OKX', 'BITSTAMP', 'BITGET', 'GEMINI'].includes(exchange) ||
+      (/(USDT|USD)$/i.test(rawTicker) &&
+        /^(BTC|ETH|SOL|XRP|DOGE|ADA|AVAX|LINK|BNB|ARB|OP|PAXG)/i.test(rawTicker)));
   const isForex =
+    !isOptions &&
+    !isFutures &&
     !isMetal &&
     !isCrypto &&
-    (exchange === 'FX_IDC' ||
-      exchange === 'FX' ||
+    (['FX_IDC', 'FX', 'OANDA', 'FXCM', 'FOREXCOM', 'PEPPERSTONE', 'VANTAGE', 'TICKMILL', 'CMCMARKETS', 'EIGHTCAP', 'ICMARKETS', 'IG'].includes(exchange) ||
       (/^[A-Z]{6}$/.test(rawTicker) && /(EUR|GBP|JPY|AUD|CAD|CHF|NZD)/.test(rawTicker)));
 
   const metalYahooMap: Record<string, string> = {
@@ -843,7 +1359,28 @@ export function findSymbolMeta(symbolQuery: string): TradingViewSymbolMeta {
     XCUUSD: 'HG=F',
   };
 
-  const market: MarketCategory = isMetal ? 'metals' : isCrypto ? 'crypto' : isForex ? 'forex' : 'stocks';
+  const market: MarketCategory = isFutures
+    ? 'futures'
+    : isMetal
+      ? 'metals'
+      : isCrypto
+        ? 'crypto'
+        : isForex
+          ? 'forex'
+          : 'stocks';
+  const syntheticType: TradingViewSymbolMeta['type'] = isOptions
+    ? 'options'
+    : isFutures
+      ? 'futures'
+      : isMetal
+        ? 'metals'
+        : isCrypto
+          ? 'crypto'
+          : isForex
+            ? 'forex'
+            : ['SPY', 'QQQ', 'IWM', 'DIA', 'VOO', 'VTI', 'GLD', 'SLV', 'TLT'].includes(rawTicker)
+              ? 'etf'
+              : 'stock';
   const synthetic: TradingViewSymbolMeta = {
     symbol: clean.includes(':') ? clean : `${isMetal ? 'METALS' : isCrypto ? 'CRYPTO' : isForex ? 'FX_IDC' : 'NASDAQ'}:${rawTicker}`,
     ticker: clean.includes(':') ? clean : rawTicker,
@@ -851,8 +1388,8 @@ export function findSymbolMeta(symbolQuery: string): TradingViewSymbolMeta {
     description: `${rawTicker} (${exchange})`,
     exchange,
     market,
-    type: isMetal ? 'metals' : isCrypto ? 'crypto' : isForex ? 'forex' : 'stock',
-    session: isCrypto ? '24x7' : isMetal ? '1800-1700' : '0930-1600',
+    type: syntheticType,
+    session: isCrypto ? '24x7' : isMetal || isFutures ? '1800-1700' : '0930-1600',
     timezone: isCrypto ? 'Etc/UTC' : 'America/New_York',
     pricescale: isForex ? (/JPY$/i.test(rawTicker) ? 1000 : 100000) : 100,
     minmov: 1,
@@ -865,13 +1402,17 @@ export function findSymbolMeta(symbolQuery: string): TradingViewSymbolMeta {
   dynamicSymbolRegistry.set(clean, {
     meta: synthetic,
     binancePair: isCrypto ? rawTicker.replace(/USD$/, 'USDT') : undefined,
-    yahooTicker: isMetal
-      ? metalYahooMap[rawTicker] ?? 'GC=F'
-      : isForex
-        ? `${rawTicker}=X`
-        : isCrypto
-          ? rawTicker.replace(/USDT$/, '-USD').replace(/USD$/, '-USD')
-          : rawTicker,
+    yahooTicker: isOptions && optionUnderlyingMatch
+      ? optionUnderlyingMatch[1]
+      : isFutures
+        ? futuresYahooMap[rawTicker] ?? `${rawTicker.replace(/1!$/, '')}=F`
+        : isMetal
+          ? metalYahooMap[rawTicker] ?? 'GC=F'
+          : isForex
+            ? `${rawTicker}=X`
+            : isCrypto
+              ? rawTicker.replace(/USDT$/, '-USD').replace(/USD$/, '-USD')
+              : rawTicker,
   });
   return synthetic;
 }
@@ -2330,10 +2871,189 @@ export async function getTwoMonthBars(
   const minAcceptedBars = isLongTf ? 4 : 10;
 
   let liveBars: OHLCVBar[] | null = null;
-  let liveProvider: 'TwelveData' | 'Binance' | 'Yahoo Finance' | 'Yahoo + ECB' | null = null;
+  let liveProvider:
+    | 'TwelveData'
+    | 'Binance'
+    | 'Coinbase Exchange'
+    | 'Kraken Public'
+    | 'Bybit Public'
+    | 'OKX Public'
+    | 'Yahoo Finance'
+    | 'Yahoo + ECB'
+    | null = null;
   let hasMoreHistory = false;
 
-  if (isDailyOrAbove) {
+  // Genuine Exchange-Specific Public Feeds (Coinbase, Kraken, Bybit, OKX)
+  const fetchExchangeSpecificBars = async (): Promise<{
+    bars: OHLCVBar[];
+    provider: 'Coinbase Exchange' | 'Kraken Public' | 'Bybit Public' | 'OKX Public';
+  } | null> => {
+    const cbPair = COINBASE_MAP[meta.symbol];
+    if (cbPair) {
+      const granMap: Partial<Record<Timeframe, number>> = {
+        '1m': 60, '5m': 300, '15m': 900, '1h': 3600, '1d': 86400,
+      };
+      const gran = granMap[tf] ?? (isDailyOrAbove ? 86400 : 3600);
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 5000);
+      try {
+        const res = await fetch(
+          `https://api.exchange.coinbase.com/products/${encodeURIComponent(cbPair)}/candles?granularity=${gran}`,
+          { signal: ctrl.signal, headers: { 'User-Agent': 'StratView/1.0' } },
+        );
+        if (res.ok) {
+          const rows = (await res.json()) as Array<[number, number, number, number, number, number]>;
+          if (Array.isArray(rows) && rows.length >= minAcceptedBars) {
+            const parsed: OHLCVBar[] = rows
+              .map(([ts, low, high, open, close, vol]) => ({
+                time: Math.floor(Number(ts)),
+                open: Number(open),
+                high: Number(high),
+                low: Number(low),
+                close: Number(close),
+                volume: Number(vol || 0),
+              }))
+              .filter((b) => Number.isFinite(b.time) && Number.isFinite(b.close))
+              .sort((a, b) => a.time - b.time);
+            if (parsed.length >= minAcceptedBars) {
+              return { bars: parsed, provider: 'Coinbase Exchange' };
+            }
+          }
+        }
+      } catch {
+        // fallback to Yahoo/Binance
+      } finally {
+        clearTimeout(t);
+      }
+    }
+
+    const krPair = KRAKEN_MAP[meta.symbol];
+    if (krPair) {
+      const intMap: Partial<Record<Timeframe, number>> = {
+        '1m': 1, '5m': 5, '15m': 15, '30m': 30, '1h': 60, '4h': 240, '1d': 1440, '1w': 10080,
+      };
+      const interval = intMap[tf] ?? (isDailyOrAbove ? 1440 : 60);
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 5000);
+      try {
+        const res = await fetch(
+          `https://api.kraken.com/0/public/OHLC?pair=${encodeURIComponent(krPair)}&interval=${interval}`,
+          { signal: ctrl.signal, headers: { 'User-Agent': 'StratView/1.0' } },
+        );
+        if (res.ok) {
+          const json = (await res.json()) as { result?: Record<string, unknown> };
+          const key = Object.keys(json.result || {}).find((k) => k !== 'last');
+          const rows = key && Array.isArray(json.result?.[key]) ? (json.result![key] as unknown[][]) : [];
+          const parsed: OHLCVBar[] = rows
+            .map((r) => ({
+              time: Math.floor(Number(r[0])),
+              open: Number(r[1]),
+              high: Number(r[2]),
+              low: Number(r[3]),
+              close: Number(r[4]),
+              volume: Number(r[6] || 0),
+            }))
+            .filter((b) => Number.isFinite(b.time) && Number.isFinite(b.close))
+            .sort((a, b) => a.time - b.time);
+          if (parsed.length >= minAcceptedBars) {
+            return { bars: parsed, provider: 'Kraken Public' };
+          }
+        }
+      } catch {
+        // fallback
+      } finally {
+        clearTimeout(t);
+      }
+    }
+
+    const bbPair = BYBIT_MAP[meta.symbol];
+    if (bbPair) {
+      const intMap: Partial<Record<Timeframe, string>> = {
+        '1m': '1', '3m': '3', '5m': '5', '15m': '15', '30m': '30', '1h': '60', '2h': '120', '4h': '240', '1d': 'D', '1w': 'W', '1M': 'M',
+      };
+      const interval = intMap[tf] ?? (isDailyOrAbove ? 'D' : '60');
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 5000);
+      try {
+        const res = await fetch(
+          `https://api.bybit.com/v5/market/kline?category=spot&symbol=${encodeURIComponent(bbPair)}&interval=${interval}&limit=500`,
+          { signal: ctrl.signal, headers: { 'User-Agent': 'StratView/1.0' } },
+        );
+        if (res.ok) {
+          const json = (await res.json()) as { result?: { list?: string[][] } };
+          const rows = json.result?.list || [];
+          const parsed: OHLCVBar[] = rows
+            .map((r) => ({
+              time: Math.floor(Number(r[0]) / 1000),
+              open: Number(r[1]),
+              high: Number(r[2]),
+              low: Number(r[3]),
+              close: Number(r[4]),
+              volume: Number(r[5] || 0),
+            }))
+            .filter((b) => Number.isFinite(b.time) && Number.isFinite(b.close))
+            .sort((a, b) => a.time - b.time);
+          if (parsed.length >= minAcceptedBars) {
+            return { bars: parsed, provider: 'Bybit Public' };
+          }
+        }
+      } catch {
+        // fallback
+      } finally {
+        clearTimeout(t);
+      }
+    }
+
+    const okxPair = OKX_MAP[meta.symbol];
+    if (okxPair) {
+      const intMap: Partial<Record<Timeframe, string>> = {
+        '1m': '1m', '3m': '3m', '5m': '5m', '15m': '15m', '30m': '30m', '1h': '1H', '2h': '2H', '4h': '4H', '1d': '1D', '1w': '1W', '1M': '1M',
+      };
+      const barParam = intMap[tf] ?? (isDailyOrAbove ? '1D' : '1H');
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 5000);
+      try {
+        const res = await fetch(
+          `https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(okxPair)}&bar=${barParam}&limit=300`,
+          { signal: ctrl.signal, headers: { 'User-Agent': 'StratView/1.0' } },
+        );
+        if (res.ok) {
+          const json = (await res.json()) as { data?: string[][] };
+          const rows = json.data || [];
+          const parsed: OHLCVBar[] = rows
+            .map((r) => ({
+              time: Math.floor(Number(r[0]) / 1000),
+              open: Number(r[1]),
+              high: Number(r[2]),
+              low: Number(r[3]),
+              close: Number(r[4]),
+              volume: Number(r[5] || 0),
+            }))
+            .filter((b) => Number.isFinite(b.time) && Number.isFinite(b.close))
+            .sort((a, b) => a.time - b.time);
+          if (parsed.length >= minAcceptedBars) {
+            return { bars: parsed, provider: 'OKX Public' };
+          }
+        }
+      } catch {
+        // fallback
+      } finally {
+        clearTimeout(t);
+      }
+    }
+
+    return null;
+  };
+
+  const exchSpecific = await fetchExchangeSpecificBars();
+  if (exchSpecific) {
+    liveBars = exchSpecific.bars;
+    liveProvider = exchSpecific.provider;
+  }
+
+  if (liveBars && liveBars.length >= minAcceptedBars) {
+    // Exchange-specific genuine feed succeeded (Coinbase / Kraken / Bybit / OKX)
+  } else if (isDailyOrAbove) {
     // DEEP MULTI-DECADE DAILY / WEEKLY / MONTHLY HISTORY:
     // 1. Crypto: combine Yahoo (2014..2017) + Binance Vision (2017..present)
     if (meta.market === 'crypto') {

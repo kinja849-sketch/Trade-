@@ -56,6 +56,7 @@ export default async function handler(req: Request): Promise<Response> {
   headers.delete('connection');
   headers.delete('content-length');
   headers.delete('transfer-encoding');
+  headers.set('x-stratview-public-origin', incomingUrl.origin);
 
   const method = req.method.toUpperCase();
   const hasBody = method !== 'GET' && method !== 'HEAD';

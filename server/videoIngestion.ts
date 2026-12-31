@@ -1635,6 +1635,7 @@ export interface IngestionJobRecord<TResult = unknown> {
   progressPct: number;
   currentStep: string;
   error?: string;
+  interruptedByRestart?: boolean;
   checkpoints: IngestionJobCheckpoints;
   metrics: IngestionJobMetrics;
   result?: TResult;
@@ -1713,6 +1714,7 @@ export function hydrateJobsFromDisk(): { loaded: number; recoveredInterrupted: n
           const completedCount = Object.keys(parsed.checkpoints?.completedSegments || {}).length;
           const plannedCount = parsed.checkpoints?.plannedWindows?.length || 0;
           parsed.status = completedCount > 0 ? 'partial' : 'failed';
+          parsed.interruptedByRestart = true;
           parsed.error = 'Interrupted by server restart — completed checkpoints retained for resumption.';
           parsed.currentStep =
             completedCount > 0
@@ -1824,6 +1826,10 @@ export function findOrCreateIdempotentJob<TResult = unknown>(input: {
   title?: string;
   textContent?: string;
 }): { job: IngestionJobRecord<TResult>; deduplicated: boolean } {
+  if (input.id) {
+    const byId = getIngestionJob<TResult>(input.id, input.ownerId);
+    if (byId) return { job: byId, deduplicated: true };
+  }
   const cleanIdem = input.idempotencyKey ? input.idempotencyKey.trim().slice(0, 160) : '';
   if (cleanIdem) {
     const existingId = activeIdempotencyIndex.get(`${input.ownerId}:${cleanIdem}`);
@@ -1846,6 +1852,83 @@ export function findOrCreateIdempotentJob<TResult = unknown>(input: {
     job: createJobRecord<TResult>({ ...input, idempotencyKey: cleanIdem || undefined }),
     deduplicated: false,
   };
+}
+
+/**
+ * Prepares a job record for a fresh or resumed execution run.
+ * Clears any stale restart/failure error while preserving already-completed checkpoints.
+ */
+export function prepareJobForExecution<TResult>(
+  job: IngestionJobRecord<TResult>,
+  step?: string,
+): IngestionJobRecord<TResult> {
+  if (job.status === 'failed' || job.status === 'partial' || job.status === 'cancelled') {
+    job.status = 'queued';
+  }
+  job.error = undefined;
+  job.interruptedByRestart = false;
+  if (step) {
+    job.currentStep = step;
+  }
+  job.updatedAt = new Date().toISOString();
+  persistJobCheckpoint(job);
+  return job;
+}
+
+export function updateIngestionJobProgress<TResult>(
+  job: IngestionJobRecord<TResult>,
+  step: string,
+  progressPct?: number,
+): void {
+  job.currentStep = step;
+  if (typeof progressPct === 'number' && Number.isFinite(progressPct)) {
+    job.progressPct = Math.max(0, Math.min(100, Math.round(progressPct)));
+  }
+  job.updatedAt = new Date().toISOString();
+  persistJobCheckpoint(job);
+}
+
+/**
+ * Marks any ingestion job (including non-video PDF/DOCX/notes/image/audio jobs) as completed
+ * and persists it atomically to disk so future server restarts never misclassify it as interrupted.
+ */
+export function markIngestionJobCompleted<TResult>(
+  job: IngestionJobRecord<TResult>,
+  result?: TResult,
+  step = 'Completed strategy analysis.',
+): IngestionJobRecord<TResult> {
+  if (job.status !== 'partial' && job.status !== 'cancelled') {
+    job.status = 'completed';
+    job.progressPct = 100;
+    job.error = undefined;
+    job.interruptedByRestart = false;
+    job.currentStep = step;
+    job.completedAt = job.completedAt || new Date().toISOString();
+  }
+  if (result !== undefined) {
+    job.result = result;
+  }
+  job.updatedAt = new Date().toISOString();
+  persistJobCheckpoint(job);
+  return job;
+}
+
+export function markIngestionJobFailed<TResult>(
+  job: IngestionJobRecord<TResult>,
+  errorMessage: string,
+  opts?: { interruptedByRestart?: boolean },
+): IngestionJobRecord<TResult> {
+  const completedCount = Object.keys(job.checkpoints?.completedSegments || {}).length;
+  job.status = completedCount > 0 ? 'partial' : 'failed';
+  job.error = errorMessage;
+  job.interruptedByRestart = Boolean(opts?.interruptedByRestart);
+  job.currentStep =
+    completedCount > 0
+      ? `Interrupted with ${completedCount} completed segment checkpoint(s) retained.`
+      : `Analysis failed: ${errorMessage}`;
+  job.updatedAt = new Date().toISOString();
+  persistJobCheckpoint(job);
+  return job;
 }
 
 export function getIngestionJob<TResult = unknown>(
@@ -1961,6 +2044,8 @@ export async function runCheckpointedVideoPipeline<TResult>(
     return job;
   }
   activeJobLocks.add(job.id);
+  job.error = undefined;
+  job.interruptedByRestart = false;
   const startedAt = Date.now();
   const baseDurationMs = job.metrics.durationMs || 0;
   const ctrl = new AbortController();

@@ -52,9 +52,28 @@ import {
   isAbortError,
   isJobExecutionLocked,
   listIngestionJobs,
+  markIngestionJobCompleted,
+  markIngestionJobFailed,
+  prepareJobForExecution,
   startAsyncIngestionJob,
+  updateIngestionJobProgress,
   type CloudCheckpointsHydrationInput,
 } from './server/videoIngestion';
+import {
+  claimBackgroundAnalysisRequest,
+  deleteBackgroundAnalysisRequest,
+  getAnalysisJobResult,
+  getAnalysisJobStatus,
+  isLocalAnalysisRunnerActive,
+  isNetlifyServerlessRuntime,
+  loadAnalysisSegmentCheckpoints,
+  markLocalAnalysisRunnerActive,
+  markLocalAnalysisRunnerIdle,
+  saveAnalysisJobResult,
+  saveAnalysisJobStatus,
+  saveAnalysisSegmentCheckpoint,
+  saveBackgroundAnalysisRequest,
+} from './server/analysisJobStore';
 import {
   TRADINGVIEW_SYMBOLS,
   analyzeTwoMonthMarket,
@@ -1091,6 +1110,8 @@ app.get('/api/location/detect', async (req, res) => {
 // 4. Knowledge Extraction (Any Document, Image, Book, YouTube -> Strategy)
 app.post('/api/knowledge/analyze', async (req, res) => {
   let materializedUpload: MaterializedUpload | null = null;
+  let activeJob: ReturnType<typeof createJobRecord<ExtractedKnowledgeOutput>> | undefined;
+  let completedCleanly = false;
   try {
     const authResult = await verifyOptionalAnalyzeRequestAuth(req);
     if (!authResult.ok) {
@@ -1165,18 +1186,18 @@ app.post('/api/knowledge/analyze', async (req, res) => {
       resolvedName = resolvedName || materializedUpload.fileName;
     }
 
-    const activeJob =
-      verifiedOwnerId !== 'guest'
-        ? findOrCreateIdempotentJob<ExtractedKnowledgeOutput>({
-            id: reqJobId,
-            ownerId: verifiedOwnerId,
-            idempotencyKey,
-            sourceType,
-            sourceRef,
-            title,
-            textContent,
-          }).job
-        : undefined;
+    if (verifiedOwnerId !== 'guest') {
+      activeJob = findOrCreateIdempotentJob<ExtractedKnowledgeOutput>({
+        id: reqJobId,
+        ownerId: verifiedOwnerId,
+        idempotencyKey,
+        sourceType,
+        sourceRef,
+        title,
+        textContent,
+      }).job;
+      prepareJobForExecution(activeJob, `Reading ${resolvedName || title || sourceRef}…`);
+    }
     if (activeJob && cloudCheckpoints) {
       hydrateJobFromCloudCheckpoints(activeJob, cloudCheckpoints);
     }
@@ -1249,7 +1270,7 @@ app.post('/api/knowledge/analyze', async (req, res) => {
       existingStrategies: Array.isArray(reqStrategies) ? reqStrategies : [],
     });
 
-    res.json({
+    const finalPayload = {
       ...extracted,
       strategy: {
         ...extracted.strategy,
@@ -1257,13 +1278,27 @@ app.post('/api/knowledge/analyze', async (req, res) => {
       },
       fingerprintReport,
       workflowRun,
-    });
+    };
+
+    if (activeJob) {
+      markIngestionJobCompleted(activeJob, finalPayload as unknown as ExtractedKnowledgeOutput);
+    }
+    completedCleanly = true;
+
+    res.json(finalPayload);
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Knowledge extraction failed.';
+    if (activeJob) {
+      markIngestionJobFailed(activeJob, message);
+    }
     res.status(500).json({ error: message });
   } finally {
     if (materializedUpload) {
-      await materializedUpload.cleanup();
+      if (completedCleanly) {
+        await materializedUpload.cleanup();
+      } else {
+        await materializedUpload.cleanupTempFileOnly();
+      }
     }
   }
 });
@@ -1496,11 +1531,34 @@ function buildBaselinePriceActionStrategy(tf: Timeframe): TradingStrategy {
 interface StreamAnalysisStatusEntry {
   jobId: string;
   ownerId: string;
-  status: 'running' | 'completed' | 'failed';
+  status: 'running' | 'completed' | 'failed' | 'interrupted';
   step: string;
   data?: Record<string, unknown>;
   error?: string;
+  recoverable?: boolean;
   updatedAt: number;
+}
+
+interface KnowledgeAnalyzePayloadBody {
+  sourceType: 'pdf' | 'book' | 'youtube' | 'notes';
+  title?: string;
+  sourceRef: string;
+  textContent?: string;
+  pdfBase64?: string;
+  fileBase64?: string;
+  fileMimeType?: string;
+  fileName?: string;
+  uploadId?: string;
+  fileSizeBytes?: number;
+  ownerId?: string;
+  symbol?: string;
+  traders?: TraderMethodologyProfile[];
+  strategies?: TradingStrategy[];
+  settings?: TradingSettings;
+  idempotencyKey?: string;
+  jobId?: string;
+  cloudCheckpoints?: CloudCheckpointsHydrationInput;
+  disableBackgroundHandoff?: boolean;
 }
 
 const STREAM_STATUS_TTL_MS = 30 * 60_000;
@@ -1518,95 +1576,114 @@ function pruneStreamStatuses(): void {
   }
 }
 
-// 4a. Poll status/result of an in-flight or recently finished /api/knowledge/analyze/stream job
-// Enables seamless client recovery if an idle proxy/browser connection drops mid-analysis.
-app.get('/api/knowledge/analyze/stream-status/:jobId', async (req, res) => {
-  pruneStreamStatuses();
-  const authResult = await verifyOptionalAnalyzeRequestAuth(req);
-  if (!authResult.ok) {
-    res.status(authResult.status).json({ error: authResult.error });
-    return;
-  }
-  const jobId = String(req.params.jobId || '').trim();
-  const entry = streamAnalysisStatuses.get(jobId);
-  if (!entry || entry.ownerId !== authResult.ownerId) {
-    // Also check persistent ingestion job store for owner-scoped recovery
-    const job = getIngestionJob<ExtractedKnowledgeOutput>(jobId, authResult.ownerId);
-    if (!job) {
-      res.status(404).json({ error: 'Analysis job not found or expired.' });
-      return;
+function isRestartInterruptionMessage(msg?: string): boolean {
+  return Boolean(msg && /interrupted by server restart/i.test(msg));
+}
+
+function resolvePublicOriginForRequest(req: express.Request): string | null {
+  const candidates = [
+    String(req.headers['x-stratview-public-origin'] || '').trim(),
+    String(process.env.DEPLOY_PRIME_URL || '').trim(),
+    String(process.env.URL || '').trim(),
+  ];
+  for (const candidate of candidates) {
+    if (/^https?:\/\/[^/\s]+$/i.test(candidate)) {
+      return candidate.replace(/\/+$/, '');
     }
-    res.json({
-      jobId: job.id,
-      status: job.status === 'completed' ? 'completed' : job.status === 'failed' || job.status === 'cancelled' ? 'failed' : 'running',
-      step: job.currentStep,
-      error: job.error,
-      job: serializeJobSummary(job),
-    });
-    return;
-  }
-  res.json({
-    jobId: entry.jobId,
-    status: entry.status,
-    step: entry.step,
-    data: entry.status === 'completed' ? entry.data : undefined,
-    error: entry.status === 'failed' ? entry.error : undefined,
-  });
-});
-
-// 4b. Streaming Knowledge Extraction (emits progress + heartbeats + durable cloud checkpoints for YouTube/PDF/Docs)
-app.post('/api/knowledge/analyze/stream', async (req, res) => {
-  pruneStreamStatuses();
-  const authResult = await verifyOptionalAnalyzeRequestAuth(req);
-  if (!authResult.ok) {
-    res.status(authResult.status).json({ error: authResult.error });
-    return;
-  }
-  const verifiedOwnerId = authResult.ownerId;
-
-  res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-cache, no-transform');
-  res.setHeader('Connection', 'keep-alive');
-  res.setHeader('X-Accel-Buffering', 'no');
-  res.flushHeaders?.();
-
-  let streamClosed = false;
-  req.on('close', () => {
-    streamClosed = true;
-  });
-
-  const sendEvent = (payload: Record<string, unknown>) => {
-    if (!streamClosed && !res.writableEnded && !res.destroyed) {
-      try {
-        res.write(`${JSON.stringify(payload)}\n`);
-      } catch {
-        streamClosed = true;
+    try {
+      if (candidate) {
+        const u = new URL(candidate);
+        if (u.protocol === 'https:' || u.protocol === 'http:') {
+          return u.origin;
+        }
       }
+    } catch {
+      // ignore invalid URL
     }
-  };
+  }
+  return null;
+}
 
+async function executeKnowledgeAnalysisPipeline(params: {
+  verifiedOwnerId: string;
+  body: KnowledgeAnalyzePayloadBody;
+  activeJob: ReturnType<typeof createJobRecord<ExtractedKnowledgeOutput>>;
+  mode: 'stream' | 'background';
+  onEvent?: (payload: Record<string, unknown>) => void;
+}): Promise<Record<string, unknown>> {
+  const { verifiedOwnerId, body, activeJob, mode, onEvent } = params;
+  const {
+    sourceType,
+    title,
+    sourceRef,
+    textContent,
+    pdfBase64,
+    fileBase64,
+    fileMimeType,
+    fileName,
+    uploadId,
+    fileSizeBytes,
+    symbol: reqSymbol,
+    traders: reqTraders,
+    strategies: reqStrategies,
+    settings: reqSettings,
+    idempotencyKey,
+  } = body;
+
+  const streamJobId = activeJob.id;
+  let lastProgressStep =
+    sourceType === 'youtube'
+      ? 'Opening YouTube video link & reading metadata…'
+      : `Reading ${fileName || title || 'document'}…`;
+  let latestJobCheckpoint: Record<string, unknown> | undefined;
+  let completedSegmentIndices: number[] = Object.keys(activeJob.checkpoints.completedSegments)
+    .map(Number)
+    .sort((a, b) => a - b);
+  let plannedSegmentCount = activeJob.checkpoints.plannedWindows.length;
   let materializedUpload: MaterializedUpload | null = null;
-  let streamJobId = `stream-${randomUUID()}`;
-  let lastProgressStep = 'Initializing strategy analysis…';
-  const updateStatus = (
-    patch: Partial<Pick<StreamAnalysisStatusEntry, 'status' | 'step' | 'data' | 'error'>>,
+  let completedCleanly = false;
+
+  const syncStatus = async (
+    patch: Partial<Pick<StreamAnalysisStatusEntry, 'status' | 'step' | 'data' | 'error' | 'recoverable'>>,
   ) => {
     if (patch.step) lastProgressStep = patch.step;
     const prev = streamAnalysisStatuses.get(streamJobId);
+    const nextStatus = patch.status ?? prev?.status ?? 'running';
+    const now = Date.now();
     streamAnalysisStatuses.set(streamJobId, {
       jobId: streamJobId,
       ownerId: verifiedOwnerId,
-      status: patch.status ?? prev?.status ?? 'running',
+      status: nextStatus,
       step: patch.step ?? prev?.step ?? lastProgressStep,
       data: patch.data ?? prev?.data,
       error: patch.error ?? prev?.error,
-      updatedAt: Date.now(),
+      recoverable: patch.recoverable ?? prev?.recoverable,
+      updatedAt: now,
+    });
+    await saveAnalysisJobStatus({
+      jobId: streamJobId,
+      ownerId: verifiedOwnerId,
+      status: nextStatus,
+      step: patch.step ?? prev?.step ?? lastProgressStep,
+      error: patch.error ?? (nextStatus === 'completed' ? undefined : prev?.error),
+      recoverable: patch.recoverable ?? false,
+      interruptedByRestart: false,
+      mode,
+      updatedAt: now,
+      heartbeatAt: now,
+      hasResult: nextStatus === 'completed',
+      jobCheckpoint: latestJobCheckpoint,
+      completedSegmentIndices,
+      plannedSegmentCount,
     });
   };
 
+  markLocalAnalysisRunnerActive(streamJobId);
+  prepareJobForExecution(activeJob, lastProgressStep);
+
   const heartbeatTimer = setInterval(() => {
-    updateStatus({});
-    sendEvent({
+    void syncStatus({});
+    onEvent?.({
       type: 'heartbeat',
       ts: Date.now(),
       jobId: streamJobId,
@@ -1616,120 +1693,46 @@ app.post('/api/knowledge/analyze/stream', async (req, res) => {
   heartbeatTimer.unref?.();
 
   try {
-    const {
-      sourceType,
-      title,
-      sourceRef,
-      textContent,
-      pdfBase64,
-      fileBase64,
-      fileMimeType,
-      fileName,
-      uploadId,
-      fileSizeBytes,
-      symbol: reqSymbol,
-      traders: reqTraders,
-      strategies: reqStrategies,
-      settings: reqSettings,
-      idempotencyKey,
-      jobId: reqJobId,
-      cloudCheckpoints,
-    } = req.body as {
-      sourceType: 'pdf' | 'book' | 'youtube' | 'notes';
-      title?: string;
-      sourceRef: string;
-      textContent?: string;
-      pdfBase64?: string;
-      fileBase64?: string;
-      fileMimeType?: string;
-      fileName?: string;
-      uploadId?: string;
-      fileSizeBytes?: number;
-      ownerId?: string;
-      symbol?: string;
-      traders?: TraderMethodologyProfile[];
-      strategies?: TradingStrategy[];
-      settings?: TradingSettings;
-      idempotencyKey?: string;
-      jobId?: string;
-      cloudCheckpoints?: CloudCheckpointsHydrationInput;
-    };
-
-    if (!sourceType || !sourceRef) {
-      updateStatus({ status: 'failed', error: 'sourceType and sourceRef are required.' });
-      sendEvent({ type: 'error', error: 'sourceType and sourceRef are required.' });
-      res.end();
-      return;
-    }
-
     let resolvedFilePath: string | undefined;
     let resolvedSize = typeof fileSizeBytes === 'number' ? fileSizeBytes : undefined;
     let resolvedMime = fileMimeType;
     let resolvedName = fileName;
 
     if (uploadId) {
-      updateStatus({
-        status: 'running',
-        step: `Preparing ${resolvedName || title || 'uploaded document'} for analysis…`,
+      const prepStep = `Preparing ${resolvedName || title || 'uploaded document'} for analysis…`;
+      await syncStatus({ status: 'running', step: prepStep });
+      updateIngestionJobProgress(activeJob, prepStep, 5);
+      onEvent?.({ type: 'progress', step: prepStep });
+      materializedUpload = await materializeUploadToTempFile({
+        uploadId: String(uploadId),
+        ownerId: verifiedOwnerId,
       });
-      sendEvent({ type: 'progress', step: lastProgressStep });
-      try {
-        materializedUpload = await materializeUploadToTempFile({
-          uploadId: String(uploadId),
-          ownerId: verifiedOwnerId,
-        });
-      } catch (err) {
-        const msg =
-          err instanceof Error
-            ? err.message
-            : 'Uploaded file session not found or expired. Please upload again.';
-        updateStatus({ status: 'failed', error: msg });
-        sendEvent({ type: 'error', error: msg });
-        res.end();
-        return;
-      }
       resolvedFilePath = materializedUpload.filePath;
       resolvedSize = materializedUpload.receivedBytes;
       resolvedMime = resolvedMime || materializedUpload.mimeType;
       resolvedName = resolvedName || materializedUpload.fileName;
     }
 
-    const activeJob = findOrCreateIdempotentJob<ExtractedKnowledgeOutput>({
-      id: reqJobId,
-      ownerId: verifiedOwnerId,
-      idempotencyKey,
-      sourceType,
-      sourceRef,
-      title,
-      textContent,
-    }).job;
-    streamJobId = activeJob.id;
-    if (cloudCheckpoints) {
-      hydrateJobFromCloudCheckpoints(activeJob, cloudCheckpoints);
+    const startStep =
+      sourceType === 'youtube'
+        ? 'Opening YouTube video link & reading metadata…'
+        : `Reading ${resolvedName || title || 'document'}…`;
+    await syncStatus({ status: 'running', step: startStep });
+    updateIngestionJobProgress(activeJob, startStep, 10);
+    onEvent?.({ type: 'job_started', jobId: streamJobId, mode });
+    onEvent?.({ type: 'progress', step: startStep });
+
+    if (mode === 'stream') {
+      await new Promise((r) => setTimeout(r, 40));
     }
 
-    updateStatus({
-      status: 'running',
-      step:
-        sourceType === 'youtube'
-          ? 'Opening YouTube video link & reading metadata…'
-          : `Reading ${resolvedName || title || 'document'}…`,
-    });
-    sendEvent({ type: 'job_started', jobId: streamJobId });
-    sendEvent({ type: 'progress', step: lastProgressStep });
-
-    await new Promise((r) => setTimeout(r, 80));
-
-    updateStatus({
-      step:
-        sourceType === 'youtube'
-          ? 'Watching video frames, reading chart annotations, and compiling exact rules…'
-          : 'Parsing strategy rules, citations, and golden examples…',
-    });
-    sendEvent({
-      type: 'progress',
-      step: lastProgressStep,
-    });
+    const parseStep =
+      sourceType === 'youtube'
+        ? 'Watching video frames, reading chart annotations, and compiling exact rules…'
+        : 'Parsing strategy rules, citations, and golden examples…';
+    await syncStatus({ step: parseStep });
+    updateIngestionJobProgress(activeJob, parseStep, 15);
+    onEvent?.({ type: 'progress', step: parseStep });
 
     const extracted = await analyzeKnowledgeSource({
       sourceType,
@@ -1745,21 +1748,33 @@ app.post('/api/knowledge/analyze/stream', async (req, res) => {
       ownerId: verifiedOwnerId,
       jobRecord: activeJob,
       onProgress: (step) => {
-        updateStatus({ step });
-        sendEvent({ type: 'progress', step });
+        void syncStatus({ step });
+        onEvent?.({ type: 'progress', step });
       },
       onJobCheckpoint: (j, seg) => {
+        const serialized = serializeCloudJobCheckpoint(j) as Record<string, unknown>;
+        latestJobCheckpoint = serialized;
+        completedSegmentIndices = Object.keys(j.checkpoints.completedSegments)
+          .map(Number)
+          .sort((a, b) => a - b);
+        plannedSegmentCount = j.checkpoints.plannedWindows.length;
+        void syncStatus({ step: j.currentStep });
+        if (seg) {
+          void saveAnalysisSegmentCheckpoint(j.id, verifiedOwnerId, seg as unknown as { window: { index: number }; [key: string]: unknown });
+        }
         if (verifiedOwnerId !== 'guest') {
-          sendEvent({ type: 'job_checkpoint', job: serializeCloudJobCheckpoint(j) });
+          onEvent?.({ type: 'job_checkpoint', job: serialized });
           if (seg) {
-            sendEvent({ type: 'segment_checkpoint', jobId: j.id, segment: seg });
+            onEvent?.({ type: 'segment_checkpoint', jobId: j.id, segment: seg });
           }
         }
       },
     });
 
-    updateStatus({ step: 'Compiling Pine Script v6 indicator & chart overlays…' });
-    sendEvent({ type: 'progress', step: lastProgressStep });
+    const compileStep = 'Compiling Pine Script v6 indicator & chart overlays…';
+    await syncStatus({ step: compileStep });
+    updateIngestionJobProgress(activeJob, compileStep, 88);
+    onEvent?.({ type: 'progress', step: compileStep });
 
     const previewStrat: TradingStrategy = {
       id: 'preview',
@@ -1803,8 +1818,8 @@ app.post('/api/knowledge/analyze/stream', async (req, res) => {
         rawNotes: textContent,
         forceFullPipeline: true,
         onProgress: (step) => {
-          updateStatus({ step });
-          sendEvent({ type: 'progress', step });
+          void syncStatus({ step });
+          onEvent?.({ type: 'progress', step });
         },
       });
       workflowRun = wfRes.workflowRun;
@@ -1829,11 +1844,18 @@ app.post('/api/knowledge/analyze/stream', async (req, res) => {
       workflowRun,
     };
 
+    markIngestionJobCompleted(
+      activeJob,
+      finalPayload as unknown as ExtractedKnowledgeOutput,
+      'Applying strategy directly onto chart…',
+    );
+    latestJobCheckpoint = serializeCloudJobCheckpoint(activeJob) as Record<string, unknown>;
+
     if (verifiedOwnerId !== 'guest') {
       const ep = extracted.strategy.compilerSpec?.evidence_profile;
       const isEvidenceComplete = ep ? Boolean(ep.is_complete) : true;
       if (isEvidenceComplete) {
-        sendEvent({
+        onEvent?.({
           type: 'evidence_cache',
           cache: {
             sourceType,
@@ -1846,28 +1868,365 @@ app.post('/api/knowledge/analyze/stream', async (req, res) => {
       }
     }
 
-    updateStatus({
+    await saveAnalysisJobResult(
+      streamJobId,
+      verifiedOwnerId,
+      finalPayload as unknown as Record<string, unknown>,
+      'Applying strategy directly onto chart…',
+      latestJobCheckpoint,
+    );
+    streamAnalysisStatuses.set(streamJobId, {
+      jobId: streamJobId,
+      ownerId: verifiedOwnerId,
       status: 'completed',
       step: 'Applying strategy directly onto chart…',
       data: finalPayload as unknown as Record<string, unknown>,
+      error: undefined,
+      recoverable: false,
+      updatedAt: Date.now(),
     });
-    sendEvent({ type: 'progress', step: 'Applying strategy directly onto chart…' });
-    sendEvent({
-      type: 'result',
-      data: finalPayload,
-    });
+    completedCleanly = true;
+
+    onEvent?.({ type: 'progress', step: 'Applying strategy directly onto chart…' });
+    onEvent?.({ type: 'result', data: finalPayload });
+
+    return finalPayload as unknown as Record<string, unknown>;
   } catch (error) {
     const errMessage = error instanceof Error ? error.message : 'Knowledge extraction failed.';
-    updateStatus({ status: 'failed', error: errMessage });
-    sendEvent({
-      type: 'error',
+    const recoverable = isRestartInterruptionMessage(errMessage);
+    markIngestionJobFailed(activeJob, errMessage, { interruptedByRestart: recoverable });
+    await syncStatus({
+      status: recoverable ? 'interrupted' : 'failed',
       error: errMessage,
+      recoverable,
     });
+    onEvent?.({ type: 'error', error: errMessage });
+    throw error;
   } finally {
     clearInterval(heartbeatTimer);
+    markLocalAnalysisRunnerIdle(streamJobId);
     if (materializedUpload) {
-      await materializedUpload.cleanup();
+      if (completedCleanly) {
+        await materializedUpload.cleanup();
+      } else {
+        // Keep remote upload chunks intact (auto-expiring via TTL) so automatic resumption can reuse uploadId
+        await materializedUpload.cleanupTempFileOnly();
+      }
     }
+  }
+}
+
+/**
+ * Executed by netlify/functions/analyze-background.ts (15-minute execution ceiling).
+ * Verifies the one-time execution token stored in Netlify Blobs, claims the job idempotently,
+ * and runs the full extraction + compilation pipeline while writing progress & final result to shared storage.
+ */
+export async function runBackgroundKnowledgeAnalysisJob(
+  jobId: string,
+  executionToken: string,
+): Promise<{ ok: boolean; status: string; error?: string }> {
+  const claimed = await claimBackgroundAnalysisRequest(jobId, executionToken);
+  if (!claimed) {
+    return { ok: false, status: 'rejected_or_already_claimed' };
+  }
+  const existingStatus = await getAnalysisJobStatus(claimed.jobId, claimed.ownerId);
+  if (existingStatus?.status === 'completed') {
+    await deleteBackgroundAnalysisRequest(claimed.jobId);
+    return { ok: true, status: 'already_completed' };
+  }
+
+  const body = claimed.payload as unknown as KnowledgeAnalyzePayloadBody;
+  const activeJob = findOrCreateIdempotentJob<ExtractedKnowledgeOutput>({
+    id: claimed.jobId,
+    ownerId: claimed.ownerId,
+    idempotencyKey: body.idempotencyKey,
+    sourceType: body.sourceType,
+    sourceRef: body.sourceRef,
+    title: body.title,
+    textContent: body.textContent,
+  }).job;
+  if (body.cloudCheckpoints) {
+    hydrateJobFromCloudCheckpoints(activeJob, body.cloudCheckpoints);
+  }
+
+  try {
+    await executeKnowledgeAnalysisPipeline({
+      verifiedOwnerId: claimed.ownerId,
+      body,
+      activeJob,
+      mode: 'background',
+    });
+    await deleteBackgroundAnalysisRequest(claimed.jobId);
+    return { ok: true, status: 'completed' };
+  } catch (err) {
+    // Do not rethrow to Netlify background runtime (prevents blind 3x retries on user/content errors)
+    const msg = err instanceof Error ? err.message : String(err);
+    return { ok: false, status: 'failed', error: msg };
+  }
+}
+
+// 4a. Poll status/result of an in-flight, background, or recently finished /api/knowledge/analyze/stream job
+// Works seamlessly across serverless containers (Netlify Blobs), server restarts, and dropped proxy connections.
+app.get('/api/knowledge/analyze/stream-status/:jobId', async (req, res) => {
+  pruneStreamStatuses();
+  const authResult = await verifyOptionalAnalyzeRequestAuth(req);
+  if (!authResult.ok) {
+    res.status(authResult.status).json({ error: authResult.error });
+    return;
+  }
+  const jobId = String(req.params.jobId || '').trim();
+  const wantSegmentsRaw = String(req.query.knownSegments || '').trim();
+  const knownSegSet = new Set(
+    wantSegmentsRaw
+      ? wantSegmentsRaw
+          .split(',')
+          .map((s) => Number(s.trim()))
+          .filter((n) => Number.isFinite(n))
+      : [],
+  );
+  const includeSegments = req.query.includeSegments === '1' || req.query.includeSegments === 'true';
+
+  const shared = await getAnalysisJobStatus(jobId, authResult.ownerId);
+  if (shared) {
+    if (shared.status === 'completed') {
+      const memData = streamAnalysisStatuses.get(jobId)?.data;
+      const storedData = memData ?? (await getAnalysisJobResult(jobId, authResult.ownerId));
+      const diskJob = storedData ? null : getIngestionJob<ExtractedKnowledgeOutput>(jobId, authResult.ownerId);
+      const finalData = storedData ?? (diskJob?.result as Record<string, unknown> | undefined);
+      res.json({
+        jobId: shared.jobId,
+        status: 'completed',
+        step: shared.step,
+        data: finalData,
+        jobCheckpoint: shared.jobCheckpoint,
+      });
+      return;
+    }
+
+    if (shared.status === 'interrupted' || isRestartInterruptionMessage(shared.error)) {
+      res.json({
+        jobId: shared.jobId,
+        status: 'interrupted',
+        recoverable: true,
+        step: shared.step || 'Analysis paused during server restart — ready to resume automatically.',
+        error: shared.error,
+        jobCheckpoint: shared.jobCheckpoint,
+        completedSegmentIndices: shared.completedSegmentIndices,
+        plannedSegmentCount: shared.plannedSegmentCount,
+      });
+      return;
+    }
+
+    let newSegments: Array<{ window: { index: number }; [key: string]: unknown }> | undefined;
+    if (includeSegments && Array.isArray(shared.completedSegmentIndices) && shared.completedSegmentIndices.length > 0) {
+      const missingIndices = shared.completedSegmentIndices.filter((idx) => !knownSegSet.has(idx));
+      if (missingIndices.length > 0) {
+        newSegments = await loadAnalysisSegmentCheckpoints(jobId, authResult.ownerId, missingIndices.slice(0, 6));
+      }
+    }
+
+    res.json({
+      jobId: shared.jobId,
+      status: shared.status,
+      step: shared.step,
+      mode: shared.mode,
+      error: shared.status === 'failed' ? shared.error : undefined,
+      recoverable: shared.recoverable,
+      jobCheckpoint: shared.jobCheckpoint,
+      completedSegmentIndices: shared.completedSegmentIndices,
+      plannedSegmentCount: shared.plannedSegmentCount,
+      newSegments,
+    });
+    return;
+  }
+
+  // Fallback to disk-persisted ingestion job store for owner-scoped recovery
+  const job = getIngestionJob<ExtractedKnowledgeOutput>(jobId, authResult.ownerId);
+  if (!job) {
+    res.status(404).json({ error: 'Analysis job not found or expired.' });
+    return;
+  }
+
+  const activelyRunning = isJobExecutionLocked(job.id) || isLocalAnalysisRunnerActive(job.id);
+  const wasInterrupted =
+    Boolean(job.interruptedByRestart) ||
+    isRestartInterruptionMessage(job.error) ||
+    (job.status === 'partial' && !activelyRunning) ||
+    (!activelyRunning &&
+      ['queued', 'probing', 'segmenting', 'analyzing_segments', 'consolidating', 'sanitizing'].includes(job.status));
+
+  if (job.status === 'completed') {
+    const storedData =
+      (job.result as Record<string, unknown> | undefined) ??
+      (await getAnalysisJobResult(job.id, authResult.ownerId)) ??
+      undefined;
+    res.json({
+      jobId: job.id,
+      status: 'completed',
+      step: job.currentStep,
+      data: storedData,
+      jobCheckpoint: serializeCloudJobCheckpoint(job),
+      job: serializeJobSummary(job),
+    });
+    return;
+  }
+
+  if (wasInterrupted) {
+    res.json({
+      jobId: job.id,
+      status: 'interrupted',
+      recoverable: true,
+      step: job.currentStep || 'Analysis paused during server restart — ready to resume automatically.',
+      error: job.error,
+      jobCheckpoint: serializeCloudJobCheckpoint(job),
+      job: serializeJobSummary(job),
+    });
+    return;
+  }
+
+  res.json({
+    jobId: job.id,
+    status: job.status === 'failed' || job.status === 'cancelled' ? 'failed' : 'running',
+    step: job.currentStep,
+    error: job.error,
+    jobCheckpoint: serializeCloudJobCheckpoint(job),
+    job: serializeJobSummary(job),
+  });
+});
+
+// 4b. Streaming Knowledge Extraction (hands off to 15-minute Netlify Background Function on serverless,
+// or streams NDJSON progress + heartbeats + durable checkpoints directly on dedicated Node servers)
+app.post('/api/knowledge/analyze/stream', async (req, res) => {
+  pruneStreamStatuses();
+  const authResult = await verifyOptionalAnalyzeRequestAuth(req);
+  if (!authResult.ok) {
+    res.status(authResult.status).json({ error: authResult.error });
+    return;
+  }
+  const verifiedOwnerId = authResult.ownerId;
+
+  res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  let streamClosed = false;
+  req.on('close', () => {
+    streamClosed = true;
+  });
+
+  const sendEvent = (payload: Record<string, unknown>) => {
+    if (!streamClosed && !res.writableEnded && !res.destroyed) {
+      try {
+        res.write(`${JSON.stringify(payload)}\n`);
+      } catch {
+        streamClosed = true;
+      }
+    }
+  };
+
+  try {
+    const body = (req.body || {}) as KnowledgeAnalyzePayloadBody;
+    const {
+      sourceType,
+      title,
+      sourceRef,
+      textContent,
+      idempotencyKey,
+      jobId: reqJobId,
+      cloudCheckpoints,
+      disableBackgroundHandoff,
+    } = body;
+
+    if (!sourceType || !sourceRef) {
+      sendEvent({ type: 'error', error: 'sourceType and sourceRef are required.' });
+      res.end();
+      return;
+    }
+
+    const activeJob = findOrCreateIdempotentJob<ExtractedKnowledgeOutput>({
+      id: reqJobId,
+      ownerId: verifiedOwnerId,
+      idempotencyKey,
+      sourceType,
+      sourceRef,
+      title,
+      textContent,
+    }).job;
+    prepareJobForExecution(activeJob);
+    if (cloudCheckpoints) {
+      hydrateJobFromCloudCheckpoints(activeJob, cloudCheckpoints);
+    }
+
+    // On Netlify serverless functions, hand off immediately to the 15-minute Background Function
+    // so long documents, PDFs, DOCX files, and videos NEVER hit standard 30s-60s function timeouts.
+    if (isNetlifyServerlessRuntime() && !disableBackgroundHandoff) {
+      const publicOrigin = resolvePublicOriginForRequest(req);
+      if (publicOrigin) {
+        try {
+          const initialStep =
+            sourceType === 'youtube'
+              ? 'Starting durable background video analysis…'
+              : `Starting durable background analysis for ${body.fileName || title || 'document'}…`;
+          const { executionToken } = await saveBackgroundAnalysisRequest(
+            activeJob.id,
+            verifiedOwnerId,
+            body as unknown as Record<string, unknown>,
+          );
+          await saveAnalysisJobStatus({
+            jobId: activeJob.id,
+            ownerId: verifiedOwnerId,
+            status: 'running',
+            step: initialStep,
+            mode: 'background',
+            updatedAt: Date.now(),
+            heartbeatAt: Date.now(),
+          });
+
+          const bgUrl = `${publicOrigin}/.netlify/functions/analyze-background`;
+          const bgRes = await fetch(bgUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ jobId: activeJob.id, executionToken }),
+            signal: AbortSignal.timeout(8_000),
+          });
+          if (bgRes.status === 202 || bgRes.ok) {
+            sendEvent({ type: 'job_started', jobId: activeJob.id, mode: 'background' });
+            sendEvent({ type: 'progress', step: initialStep });
+            sendEvent({ type: 'handoff_poll', jobId: activeJob.id });
+            res.end();
+            return;
+          }
+          console.warn(
+            `[analyze/stream] Background function returned HTTP ${bgRes.status}; falling back to inline stream.`,
+          );
+          await deleteBackgroundAnalysisRequest(activeJob.id);
+        } catch (bgErr) {
+          console.warn(
+            '[analyze/stream] Background function handoff unavailable; falling back to inline stream:',
+            bgErr instanceof Error ? bgErr.message : bgErr,
+          );
+          await deleteBackgroundAnalysisRequest(activeJob.id);
+        }
+      }
+    }
+
+    await executeKnowledgeAnalysisPipeline({
+      verifiedOwnerId,
+      body,
+      activeJob,
+      mode: 'stream',
+      onEvent: sendEvent,
+    });
+  } catch (error) {
+    // Error event was already emitted by executeKnowledgeAnalysisPipeline if it failed inside;
+    // emit fallback error only if something failed before pipeline invocation.
+    if (!streamClosed && !res.writableEnded && !res.destroyed) {
+      const errMessage = error instanceof Error ? error.message : 'Knowledge extraction failed.';
+      sendEvent({ type: 'error', error: errMessage });
+    }
+  } finally {
     if (!res.writableEnded && !res.destroyed) {
       res.end();
     }

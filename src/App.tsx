@@ -4656,200 +4656,430 @@ export default function App() {
       }
 
       if (onProgress || user?.uid) {
-        const res = await fetch('/api/knowledge/analyze/stream', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...idTokenHeader },
-          body: JSON.stringify(requestBody),
-        });
-        if (!res.ok || !res.body) {
-          let errText = 'Knowledge extraction stream failed.';
-          try {
-            const errJson = await res.json();
-            if (errJson?.error) errText = String(errJson.error);
-          } catch {
-            // ignore non-JSON body
-          }
-          throw new Error(errText);
-        }
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buf = '';
+        const MAX_AUTO_RESUME_ATTEMPTS = 3;
         let cloudSyncChain: Promise<void> = Promise.resolve();
         let lastSyncedStatus = '';
         let lastSyncedAt = 0;
         let lastSyncedCompletedCount = -1;
         let hasSyncedJobDoc = false;
+        const syncedSegmentIndices = new Set<number>();
         let streamJobId: string | null =
           typeof requestBody.jobId === 'string' && requestBody.jobId ? requestBody.jobId : null;
         let lastProgressStep = 'Analyzing source…';
         let streamReadError: Error | null = null;
+        let didReuploadFile = false;
 
-        const processNdjsonLine = async (rawLine: string) => {
-          const trimmed = rawLine.trim();
-          if (!trimmed) return;
-          let evt: any;
-          try {
-            evt = JSON.parse(trimmed);
-          } catch {
-            // Ignore malformed partial frame if connection truncated mid-line
-            return;
-          }
-          if (evt.type === 'heartbeat') {
-            if (evt.jobId && !streamJobId) streamJobId = String(evt.jobId);
-            if (evt.step) lastProgressStep = String(evt.step);
-            return;
-          }
-          if (evt.type === 'job_started' && evt.jobId) {
-            streamJobId = String(evt.jobId);
-            return;
-          }
-          if (evt.type === 'progress' && evt.step) {
-            lastProgressStep = String(evt.step);
-            onProgress?.(evt.step);
-          } else if (evt.type === 'job_checkpoint' && evt.job) {
-            if (evt.job.id) streamJobId = String(evt.job.id);
-            if (user?.uid) {
-              const jobUid = user.uid;
-              const jobPayload = evt.job;
-              const isTerminal = ['completed', 'partial', 'cancelled', 'failed'].includes(String(jobPayload.status));
-              const completedCount = Array.isArray(jobPayload.checkpoints?.completedSegmentIndices)
-                ? jobPayload.checkpoints.completedSegmentIndices.length
-                : 0;
-              const now = Date.now();
-              if (
-                !hasSyncedJobDoc ||
-                isTerminal ||
-                lastSyncedStatus !== jobPayload.status ||
-                completedCount > lastSyncedCompletedCount ||
-                now - lastSyncedAt > 2500
-              ) {
-                hasSyncedJobDoc = true;
-                lastSyncedStatus = String(jobPayload.status || '');
-                lastSyncedCompletedCount = completedCount;
-                lastSyncedAt = now;
-                cloudSyncChain = cloudSyncChain.then(() =>
-                  syncIngestionJobToFirestore(jobUid, jobPayload)
-                    .then(() => undefined)
-                    .catch(() => undefined),
-                );
-              }
-            }
-          } else if (evt.type === 'segment_checkpoint' && evt.jobId && evt.segment && user?.uid) {
-            const jobUid = user.uid;
-            const segJobId = String(evt.jobId);
-            streamJobId = segJobId;
-            const segData = evt.segment;
+        const isRestartErrorMsg = (msg?: string) =>
+          Boolean(msg && /interrupted by server restart/i.test(msg));
+
+        const queueJobCheckpointSync = (jobPayload: any) => {
+          if (!jobPayload || !user?.uid) return;
+          if (jobPayload.id) streamJobId = String(jobPayload.id);
+          const jobUid = user.uid;
+          const isTerminal = ['completed', 'partial', 'cancelled', 'failed'].includes(String(jobPayload.status));
+          const completedCount = Array.isArray(jobPayload.checkpoints?.completedSegmentIndices)
+            ? jobPayload.checkpoints.completedSegmentIndices.length
+            : 0;
+          const now = Date.now();
+          if (
+            !hasSyncedJobDoc ||
+            isTerminal ||
+            lastSyncedStatus !== jobPayload.status ||
+            completedCount > lastSyncedCompletedCount ||
+            now - lastSyncedAt > 2500
+          ) {
+            hasSyncedJobDoc = true;
+            lastSyncedStatus = String(jobPayload.status || '');
+            lastSyncedCompletedCount = completedCount;
+            lastSyncedAt = now;
             cloudSyncChain = cloudSyncChain.then(() =>
-              syncIngestionJobSegmentToFirestore(jobUid, segJobId, segData)
+              syncIngestionJobToFirestore(jobUid, jobPayload)
                 .then(() => undefined)
                 .catch(() => undefined),
             );
-          } else if (evt.type === 'evidence_cache' && evt.cache && user?.uid) {
-            const cacheUid = user.uid;
-            const cachePayload = {
-              ...evt.cache,
-              payload:
-                inlineTextHash && evt.cache.payload && typeof evt.cache.payload === 'object'
-                  ? { ...evt.cache.payload, _sourceTextHash: inlineTextHash }
-                  : evt.cache.payload,
-            };
-            cloudSyncChain = cloudSyncChain.then(() =>
-              saveEvidenceArtifactAndCacheToFirestore(cacheUid, cachePayload)
-                .then(() => undefined)
-                .catch(() => undefined),
-            );
-          } else if (evt.type === 'error') {
-            await cloudSyncChain;
-            throw new Error(evt.error || 'Knowledge extraction failed.');
-          } else if (evt.type === 'result') {
-            data = evt.data;
           }
         };
 
-        try {
-          while (true) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            buf += decoder.decode(value, { stream: true });
-            const lines = buf.split('\n');
-            buf = lines.pop() ?? '';
-            for (const line of lines) {
-              await processNdjsonLine(line);
-            }
+        const queueSegmentCheckpointSync = (segJobId: string, segData: any) => {
+          if (!segJobId || !segData || !user?.uid) return;
+          const segIdx = Number(segData?.window?.index);
+          if (Number.isFinite(segIdx)) {
+            if (syncedSegmentIndices.has(segIdx)) return;
+            syncedSegmentIndices.add(segIdx);
           }
-          // Flush any trailing bytes & final NDJSON line that arrived without a trailing newline
-          buf += decoder.decode();
-          if (buf.trim()) {
-            for (const trailingLine of buf.split('\n')) {
-              await processNdjsonLine(trailingLine);
-            }
-          }
-        } catch (readErr) {
-          // If the server explicitly sent an error event, rethrow immediately
-          if (readErr instanceof Error && !/network|fetch|stream|abort|terminated|closed|unexpected/i.test(readErr.message)) {
-            throw readErr;
-          }
-          streamReadError = readErr instanceof Error ? readErr : new Error(String(readErr));
-        }
+          const jobUid = user.uid;
+          cloudSyncChain = cloudSyncChain.then(() =>
+            syncIngestionJobSegmentToFirestore(jobUid, segJobId, segData)
+              .then(() => undefined)
+              .catch(() => undefined),
+          );
+        };
 
-        // Seamless recovery: if the HTTP stream dropped mid-analysis while the server job is still running,
-        // poll /api/knowledge/analyze/stream-status/:jobId until completion or terminal failure.
-        if (!data && streamJobId) {
-          onProgress?.('Connection interrupted — reconnecting to running analysis job…');
-          const pollDeadline = Date.now() + 10 * 60_000;
-          let consecutiveMisses = 0;
-          while (!data && Date.now() < pollDeadline) {
-            await new Promise((r) => setTimeout(r, 2500));
+        const queueEvidenceCacheSync = (cacheObj: any) => {
+          if (!cacheObj || !user?.uid) return;
+          const cacheUid = user.uid;
+          const cachePayload = {
+            ...cacheObj,
+            payload:
+              inlineTextHash && cacheObj.payload && typeof cacheObj.payload === 'object'
+                ? { ...cacheObj.payload, _sourceTextHash: inlineTextHash }
+                : cacheObj.payload,
+          };
+          cloudSyncChain = cloudSyncChain.then(() =>
+            saveEvidenceArtifactAndCacheToFirestore(cacheUid, cachePayload)
+              .then(() => undefined)
+              .catch(() => undefined),
+          );
+        };
+
+        for (let attempt = 1; attempt <= MAX_AUTO_RESUME_ATTEMPTS && !data; attempt++) {
+          let handedOffToBackground = false;
+          let needsAutoResume = false;
+          streamReadError = null;
+
+          if (attempt > 1) {
+            onProgress?.('Reconnecting and automatically resuming from saved progress…');
+            await new Promise((r) => setTimeout(r, Math.min(4000, attempt * 1400)));
+            await cloudSyncChain;
+
+            if (user) {
+              try {
+                const freshTok = await user.getIdToken();
+                if (freshTok) idTokenHeader = { Authorization: `Bearer ${freshTok}` };
+              } catch {
+                // keep previous token
+              }
+            }
+
+            if (streamJobId) {
+              requestBody = {
+                ...requestBody,
+                jobId: streamJobId,
+                idempotencyKey: kbIdempotencyKey,
+              };
+            }
+
+            if (user?.uid && streamJobId) {
+              try {
+                const hydrated = await loadIngestionJobWithSegmentsFromFirestore(user.uid, streamJobId);
+                if (
+                  hydrated &&
+                  (hydrated.completedSegments.length > 0 ||
+                    hydrated.overview ||
+                    (hydrated.plannedWindows?.length ?? 0) > 0)
+                ) {
+                  requestBody = {
+                    ...requestBody,
+                    jobId: hydrated.job.id,
+                    cloudCheckpoints: {
+                      overview: hydrated.overview,
+                      plannedWindows: hydrated.plannedWindows,
+                      completedSegments: hydrated.completedSegments,
+                    },
+                  };
+                }
+              } catch {
+                // proceed with existing requestBody
+              }
+            }
+          }
+
+          let res: Response;
+          try {
+            res = await fetch('/api/knowledge/analyze/stream', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', ...idTokenHeader },
+              body: JSON.stringify(requestBody),
+            });
+          } catch (netErr) {
+            streamReadError = netErr instanceof Error ? netErr : new Error(String(netErr));
+            if (attempt < MAX_AUTO_RESUME_ATTEMPTS) {
+              continue;
+            }
+            throw new Error(
+              `Connection to analysis server was interrupted while "${lastProgressStep}". Please try again.`,
+            );
+          }
+
+          if (!res.ok || !res.body) {
+            let errText = 'Knowledge extraction stream failed.';
             try {
-              let pollHeaders: Record<string, string> = { ...idTokenHeader };
-              if (user) {
-                try {
-                  const freshTok = await user.getIdToken();
-                  if (freshTok) pollHeaders = { Authorization: `Bearer ${freshTok}` };
-                } catch {
-                  // keep previous header
+              const errJson = await res.json();
+              if (errJson?.error) errText = String(errJson.error);
+            } catch {
+              // ignore non-JSON body
+            }
+            if (
+              res.status === 404 &&
+              file &&
+              !didReuploadFile &&
+              /upload.*not found|expired/i.test(errText) &&
+              attempt < MAX_AUTO_RESUME_ATTEMPTS
+            ) {
+              didReuploadFile = true;
+              const reuploaded = await uploadFileInChunks(file, onProgress);
+              requestBody = {
+                ...requestBody,
+                uploadId: reuploaded.uploadId,
+                fileName: reuploaded.fileName,
+                fileMimeType: reuploaded.mimeType,
+                fileSizeBytes: reuploaded.sizeBytes,
+              };
+              continue;
+            }
+            if (
+              (res.status >= 502 || res.status === 504 || isRestartErrorMsg(errText)) &&
+              attempt < MAX_AUTO_RESUME_ATTEMPTS
+            ) {
+              continue;
+            }
+            throw new Error(errText);
+          }
+
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buf = '';
+
+          const processNdjsonLine = async (rawLine: string) => {
+            const trimmed = rawLine.trim();
+            if (!trimmed) return;
+            let evt: any;
+            try {
+              evt = JSON.parse(trimmed);
+            } catch {
+              // Ignore malformed partial frame if connection truncated mid-line
+              return;
+            }
+            if (evt.type === 'heartbeat') {
+              if (evt.jobId && !streamJobId) streamJobId = String(evt.jobId);
+              if (evt.step) lastProgressStep = String(evt.step);
+              return;
+            }
+            if (evt.type === 'job_started' && evt.jobId) {
+              streamJobId = String(evt.jobId);
+              if (evt.mode === 'background') {
+                handedOffToBackground = true;
+              }
+              return;
+            }
+            if (evt.type === 'handoff_poll') {
+              if (evt.jobId) streamJobId = String(evt.jobId);
+              handedOffToBackground = true;
+              return;
+            }
+            if (evt.type === 'progress' && evt.step) {
+              lastProgressStep = String(evt.step);
+              onProgress?.(evt.step);
+            } else if (evt.type === 'job_checkpoint' && evt.job) {
+              queueJobCheckpointSync(evt.job);
+            } else if (evt.type === 'segment_checkpoint' && evt.jobId && evt.segment) {
+              streamJobId = String(evt.jobId);
+              queueSegmentCheckpointSync(streamJobId, evt.segment);
+            } else if (evt.type === 'evidence_cache' && evt.cache) {
+              queueEvidenceCacheSync(evt.cache);
+            } else if (evt.type === 'error') {
+              await cloudSyncChain;
+              const errMsg = String(evt.error || 'Knowledge extraction failed.');
+              if (isRestartErrorMsg(errMsg)) {
+                needsAutoResume = true;
+                return;
+              }
+              if (
+                file &&
+                !didReuploadFile &&
+                /upload.*not found|expired/i.test(errMsg) &&
+                attempt < MAX_AUTO_RESUME_ATTEMPTS
+              ) {
+                didReuploadFile = true;
+                const reuploaded = await uploadFileInChunks(file, onProgress);
+                requestBody = {
+                  ...requestBody,
+                  uploadId: reuploaded.uploadId,
+                  fileName: reuploaded.fileName,
+                  fileMimeType: reuploaded.mimeType,
+                  fileSizeBytes: reuploaded.sizeBytes,
+                };
+                needsAutoResume = true;
+                return;
+              }
+              throw new Error(errMsg);
+            } else if (evt.type === 'result') {
+              data = evt.data;
+            }
+          };
+
+          try {
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              buf += decoder.decode(value, { stream: true });
+              const lines = buf.split('\n');
+              buf = lines.pop() ?? '';
+              for (const line of lines) {
+                await processNdjsonLine(line);
+              }
+            }
+            // Flush any trailing bytes & final NDJSON line that arrived without a trailing newline
+            buf += decoder.decode();
+            if (buf.trim()) {
+              for (const trailingLine of buf.split('\n')) {
+                await processNdjsonLine(trailingLine);
+              }
+            }
+          } catch (readErr) {
+            // If the server explicitly sent a non-recoverable error event, rethrow immediately
+            if (
+              readErr instanceof Error &&
+              !/network|fetch|stream|abort|terminated|closed|unexpected|interrupted by server restart/i.test(
+                readErr.message,
+              )
+            ) {
+              throw readErr;
+            }
+            streamReadError = readErr instanceof Error ? readErr : new Error(String(readErr));
+          }
+
+          if (needsAutoResume) {
+            continue;
+          }
+
+          // Background handoff OR seamless recovery if the HTTP stream dropped mid-analysis:
+          // poll /api/knowledge/analyze/stream-status/:jobId until completion, interruption, or failure.
+          if (!data && streamJobId) {
+            if (!handedOffToBackground) {
+              onProgress?.('Connection interrupted — reconnecting to running analysis job…');
+            }
+            const pollDeadline = Date.now() + 16 * 60_000;
+            let consecutiveMisses = 0;
+            while (!data && Date.now() < pollDeadline) {
+              await new Promise((r) => setTimeout(r, handedOffToBackground ? 2000 : 2500));
+              try {
+                let pollHeaders: Record<string, string> = { ...idTokenHeader };
+                if (user) {
+                  try {
+                    const freshTok = await user.getIdToken();
+                    if (freshTok) pollHeaders = { Authorization: `Bearer ${freshTok}` };
+                  } catch {
+                    // keep previous header
+                  }
+                }
+                const knownQuery =
+                  user?.uid
+                    ? `?includeSegments=1${
+                        syncedSegmentIndices.size > 0
+                          ? `&knownSegments=${Array.from(syncedSegmentIndices).join(',')}`
+                          : ''
+                      }`
+                    : '';
+                const statusRes = await fetch(
+                  `/api/knowledge/analyze/stream-status/${encodeURIComponent(streamJobId)}${knownQuery}`,
+                  { headers: pollHeaders },
+                );
+                if (statusRes.status === 404) {
+                  consecutiveMisses += 1;
+                  if (consecutiveMisses >= 3) {
+                    needsAutoResume = true;
+                    break;
+                  }
+                  continue;
+                }
+                if (!statusRes.ok) {
+                  consecutiveMisses += 1;
+                  if (consecutiveMisses >= 4) {
+                    needsAutoResume = true;
+                    break;
+                  }
+                  continue;
+                }
+                consecutiveMisses = 0;
+                const statusJson = (await statusRes.json()) as {
+                  status?: 'running' | 'completed' | 'failed' | 'interrupted';
+                  recoverable?: boolean;
+                  step?: string;
+                  data?: any;
+                  error?: string;
+                  jobCheckpoint?: any;
+                  newSegments?: any[];
+                };
+                if (statusJson.jobCheckpoint) {
+                  queueJobCheckpointSync(statusJson.jobCheckpoint);
+                }
+                if (Array.isArray(statusJson.newSegments) && streamJobId) {
+                  for (const seg of statusJson.newSegments) {
+                    queueSegmentCheckpointSync(streamJobId, seg);
+                  }
+                }
+                if (statusJson.step && statusJson.step !== lastProgressStep) {
+                  lastProgressStep = statusJson.step;
+                  onProgress?.(statusJson.step);
+                }
+                if (statusJson.status === 'completed' && statusJson.data) {
+                  data = statusJson.data;
+                  if (user?.uid) {
+                    const ep = data?.strategy?.compilerSpec?.evidence_profile;
+                    const isEvidenceComplete = ep ? Boolean(ep.is_complete) : true;
+                    if (isEvidenceComplete) {
+                      queueEvidenceCacheSync({
+                        sourceType: payload.sourceType,
+                        sourceRef: payload.sourceRef,
+                        durationSeconds: ep?.duration_seconds ?? 0,
+                        segmentCount: ep?.segment_count ?? 0,
+                        payload: data,
+                      });
+                    }
+                  }
+                  break;
+                }
+                if (
+                  statusJson.status === 'interrupted' ||
+                  statusJson.recoverable === true ||
+                  isRestartErrorMsg(statusJson.error)
+                ) {
+                  needsAutoResume = true;
+                  break;
+                }
+                if (statusJson.status === 'failed') {
+                  const errMsg = statusJson.error || `Knowledge extraction failed during: ${lastProgressStep}`;
+                  if (
+                    file &&
+                    !didReuploadFile &&
+                    /upload.*not found|expired/i.test(errMsg) &&
+                    attempt < MAX_AUTO_RESUME_ATTEMPTS
+                  ) {
+                    didReuploadFile = true;
+                    const reuploaded = await uploadFileInChunks(file, onProgress);
+                    requestBody = {
+                      ...requestBody,
+                      uploadId: reuploaded.uploadId,
+                      fileName: reuploaded.fileName,
+                      fileMimeType: reuploaded.mimeType,
+                      fileSizeBytes: reuploaded.sizeBytes,
+                    };
+                    needsAutoResume = true;
+                    break;
+                  }
+                  throw new Error(errMsg);
+                }
+              } catch (pollErr) {
+                if (
+                  pollErr instanceof Error &&
+                  !/network|fetch|failed to fetch|interrupted by server restart/i.test(pollErr.message)
+                ) {
+                  throw pollErr;
+                }
+                consecutiveMisses += 1;
+                if (consecutiveMisses >= 5) {
+                  needsAutoResume = true;
+                  break;
                 }
               }
-              const statusRes = await fetch(
-                `/api/knowledge/analyze/stream-status/${encodeURIComponent(streamJobId)}`,
-                { headers: pollHeaders },
-              );
-              if (statusRes.status === 404) {
-                consecutiveMisses += 1;
-                if (consecutiveMisses >= 2) break;
-                continue;
-              }
-              if (!statusRes.ok) {
-                consecutiveMisses += 1;
-                if (consecutiveMisses >= 4) break;
-                continue;
-              }
-              consecutiveMisses = 0;
-              const statusJson = (await statusRes.json()) as {
-                status?: 'running' | 'completed' | 'failed';
-                step?: string;
-                data?: any;
-                error?: string;
-              };
-              if (statusJson.step && statusJson.step !== lastProgressStep) {
-                lastProgressStep = statusJson.step;
-                onProgress?.(statusJson.step);
-              }
-              if (statusJson.status === 'completed' && statusJson.data) {
-                data = statusJson.data;
-                break;
-              }
-              if (statusJson.status === 'failed') {
-                throw new Error(statusJson.error || `Knowledge extraction failed during: ${lastProgressStep}`);
-              }
-            } catch (pollErr) {
-              if (pollErr instanceof Error && !/network|fetch|failed to fetch/i.test(pollErr.message)) {
-                throw pollErr;
-              }
-              consecutiveMisses += 1;
-              if (consecutiveMisses >= 5) break;
             }
           }
+
+          if (!data && !needsAutoResume && attempt < MAX_AUTO_RESUME_ATTEMPTS) {
+            needsAutoResume = true;
+          }
+          if (!needsAutoResume) break;
         }
 
         await cloudSyncChain;
@@ -4859,11 +5089,12 @@ export default function App() {
             .catch(() => {});
         }
         if (!data) {
-          const detail = streamReadError?.message
-            ? ` (${streamReadError.message})`
-            : '';
+          const detail =
+            streamReadError?.message && !isRestartErrorMsg(streamReadError.message)
+              ? ` (${streamReadError.message})`
+              : '';
           throw new Error(
-            `Strategy analysis stream ended before returning a result while "${lastProgressStep}"${detail}. Please retry — any completed video checkpoints are preserved.`,
+            `Strategy analysis paused while "${lastProgressStep}"${detail}. Your progress has been saved — please retry to finish seamlessly.`,
           );
         }
       } else {

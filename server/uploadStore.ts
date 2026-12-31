@@ -37,6 +37,7 @@ export interface MaterializedUpload {
   mimeType: string;
   receivedBytes: number;
   cleanup: () => Promise<void>;
+  cleanupTempFileOnly: () => Promise<void>;
 }
 
 export class UploadStoreError extends Error {
@@ -398,6 +399,9 @@ export async function materializeUploadToTempFile(params: {
       mimeType: meta.mimeType,
       receivedBytes,
       cleanup: () => cleanupUploadSession(uploadId, assembledPath, cleanupChunkCount, meta.storageMode),
+      cleanupTempFileOnly: async () => {
+        await fs.promises.unlink(assembledPath).catch(() => {});
+      },
     };
   } catch (err) {
     if (handle) {

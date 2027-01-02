@@ -468,14 +468,36 @@ export async function runStrategyBacktest(input: RunBacktestInput): Promise<Back
           symbol: meta.symbol,
           startDate: startDate || availableStartIso,
           endDate: endDate || availableEndIso,
-          tryLiveSync: !barsOverride,
+          tryLiveSync: false,
         })
       ).events;
 
     const decimals = Math.max(0, Math.min(6, Math.round(Math.log10(Math.max(1, pricescale)))));
+    const mtfBarsByTf: Partial<Record<Timeframe, OHLCVBar[]>> = {
+      [timeframe]: bars,
+    };
+    if (htfBars && htfBars.length >= 16) {
+      mtfBarsByTf[hierarchy.biasTimeframe] = htfBars;
+    }
+    if (
+      !barsOverride &&
+      hierarchy.setupTimeframe !== hierarchy.biasTimeframe &&
+      hierarchy.setupTimeframe !== timeframe
+    ) {
+      try {
+        const setupRes = await getTwoMonthBars(symbol, hierarchy.setupTimeframe, { startDate, endDate });
+        if (setupRes.bars.length >= 16) {
+          mtfBarsByTf[hierarchy.setupTimeframe] = setupRes.bars;
+        }
+      } catch {
+        // causal resampling fallback handled internally
+      }
+    }
+
     const timeline = evaluateAiAgentCausalTimeline({
       bars,
       htfBars,
+      mtfBarsByTf,
       strategy: effectiveStrategy,
       symbol: meta.symbol,
       timeframe,

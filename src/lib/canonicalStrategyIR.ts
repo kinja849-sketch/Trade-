@@ -593,7 +593,7 @@ export function resolveExecutionAssumptions(
     riskPerTradePct: riskPct,
     initialCapital:
       overrides?.initialCapital !== undefined && Number.isFinite(overrides.initialCapital)
-        ? Math.max(100, Number(overrides.initialCapital))
+        ? Math.max(10, Number(overrides.initialCapital))
         : DEFAULT_EXECUTION_ASSUMPTIONS.initialCapital,
     pricescale,
     mintick,

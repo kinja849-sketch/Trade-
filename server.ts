@@ -16,12 +16,17 @@ import {
   syncLiveForexFactoryFeeds,
 } from './server/forexFactoryService';
 import {
+  detectPendingLimitSetupsOnBars,
   evaluateAiAgentSignalOnBars,
   inferStrategyTrailingStopConfig,
   operationalizeStrategyForAiAgent,
   runComprehensiveDeepDive,
 } from './src/lib/aiTradingAgent';
 import { resolveTraderTimeframeHierarchy } from './src/lib/marketStructureEngine';
+import {
+  getGeminiKeyPoolStatus,
+  hasConfiguredGeminiKey,
+} from './server/geminiKeyPool';
 import {
   analyzeKnowledgeSource,
   comprehendPineScriptWithGemini,
@@ -1337,17 +1342,14 @@ app.post('/api/knowledge/develop-document', optionalClerkAuth, async (req, res) 
 // AI Connectivity & Workflow Health Endpoint (60s success cache)
 let cachedAiHealth: { expiresAt: number; payload: Record<string, unknown> } | null = null;
 app.get('/api/ai/health', async (_req, res) => {
-  const configured = Boolean(
-    process.env.GEMINI_API_KEY &&
-      process.env.GEMINI_API_KEY.trim() &&
-      process.env.GEMINI_API_KEY.trim() !== 'MY_GEMINI_API_KEY',
-  );
+  const configured = hasConfiguredGeminiKey();
   if (!configured) {
     res.json({
       ok: false,
       configured: false,
       model: 'gemini-helium',
       fallbackModel: 'gemini-3.5-flash-lite',
+      keyPool: getGeminiKeyPoolStatus(),
       error: 'GEMINI_API_KEY is not configured.',
     });
     return;
@@ -1377,6 +1379,7 @@ app.get('/api/ai/health', async (_req, res) => {
       configured: true,
       model: probe.model,
       latencyMs: Date.now() - t0,
+      keyPool: getGeminiKeyPoolStatus(),
     };
     cachedAiHealth = { expiresAt: Date.now() + 60_000, payload };
     res.json(payload);
@@ -1386,6 +1389,7 @@ app.get('/api/ai/health', async (_req, res) => {
       configured: true,
       model: 'gemini-3.5-flash-lite',
       latencyMs: Date.now() - t0,
+      keyPool: getGeminiKeyPoolStatus(),
       error: err instanceof Error ? err.message : String(err),
     });
   }
@@ -2294,6 +2298,7 @@ async function processChatRequest(
     fallbackSymbol: requestedAction.symbol || symbol || 'FX_IDC:EURUSD',
     fallbackTimeframe: requestedAction.timeframe || timeframe || '1h',
     catalogSymbols: TRADINGVIEW_SYMBOLS,
+    history: Array.isArray(history) ? history : undefined,
   });
 
   if (btPlan.symbolExplicit && btPlan.symbol !== symbol) {
@@ -2393,7 +2398,7 @@ async function processChatRequest(
       strategy: resolvedStrategyForTurn,
       symbol: targetSymbol,
       timeframe: tf,
-      accountCapital: Math.max(100, Number(traderProfile?.fictionalCapital || 10000)),
+      accountCapital: Math.max(10, Number(traderProfile?.fictionalCapital || 10000)),
       riskPct: Number(resolvedSettings.riskPerTradePct || 1.0),
       pricescale: symMeta.pricescale,
       trailingStop: trailingStopForRun,
@@ -2507,6 +2512,9 @@ async function processChatRequest(
         );
       requestedAction.startLiveReplay = !optedOutReplay;
       requestedAction.trailingStop = trailingStopForRun;
+      requestedAction.initialCapital = unifiedCfg.initialCapital;
+      if (unifiedCfg.startDate) requestedAction.startDate = unifiedCfg.startDate;
+      if (unifiedCfg.endDate) requestedAction.endDate = unifiedCfg.endDate;
       if (btResult.trades.length > 0 && !requestedAction.focusTimestamp) {
         requestedAction.focusTimestamp = btResult.trades[btResult.trades.length - 1].entryTime;
       }
@@ -2552,12 +2560,12 @@ async function processChatRequest(
         for (let offset = 0; offset < 3 && bars.length - offset >= 35; offset++) {
           const sliceEnd = bars.length - offset;
           const aiEval = evaluateAiAgentSignalOnBars({
-            visibleBars: bars.slice(Math.max(0, sliceEnd - 260), sliceEnd),
+            visibleBars: bars.slice(0, sliceEnd),
             htfBars: htfBarsAuto,
             strategy: evalStrat,
             symbol: targetSymbol,
             timeframe: tf,
-            accountCapital: Math.max(100, Number(traderProfile?.fictionalCapital || 10000)),
+            accountCapital: Math.max(10, Number(traderProfile?.fictionalCapital || 10000)),
             riskPct: Number(resolvedSettings.riskPerTradePct || 1.0),
             decimals: dec,
             newsEvents: ffAutoData.events,
@@ -2572,6 +2580,31 @@ async function processChatRequest(
               riskReward: aiEval.signal.riskReward,
             };
             break;
+          }
+        }
+        // On a normal live market, if price hasn't touched the fresh Supply/Demand zone on the exact latest bar yet,
+        // place a Top-Down Pending Limit Order at the nearest fresh unmitigated zone edge!
+        if (!autonomousSignal && bars.length >= 35) {
+          const pendingLive = detectPendingLimitSetupsOnBars({
+            bars,
+            mtfBarsByTf: htfBarsAuto ? { [hierarchyAuto.biasTimeframe]: htfBarsAuto } : undefined,
+            strategy: evalStrat,
+            symbol: targetSymbol,
+            timeframe: tf,
+            accountCapital: Math.max(10, Number(traderProfile?.fictionalCapital || 10000)),
+            riskPct: Number(resolvedSettings.riskPerTradePct || 1.0),
+            decimals: dec,
+            newsEvents: ffAutoData.events,
+          });
+          if (pendingLive) {
+            autonomousSignal = {
+              side: pendingLive.side,
+              entryPrice: pendingLive.entryPrice,
+              stopLoss: pendingLive.stopLoss,
+              takeProfit: pendingLive.takeProfit,
+              reason: `[PENDING ${pendingLive.side === 'LONG' ? 'BUY LIMIT' : 'SELL LIMIT'}] ${pendingLive.reason}`,
+              riskReward: pendingLive.riskReward,
+            };
           }
         }
       }
@@ -2933,7 +2966,7 @@ app.post('/api/ai/deep-dive', optionalClerkAuth, async (req, res) => {
       strategy: body.strategy ?? null,
       symbol,
       timeframe,
-      accountCapital: Math.max(100, Number(body.accountCapital || 10000)),
+      accountCapital: Math.max(10, Number(body.accountCapital || 10000)),
       riskPct: Math.max(0.1, Math.min(10, Number(body.riskPct || 1.0))),
       pricescale: meta.pricescale,
       trailingStop: body.trailingStop,
@@ -3882,7 +3915,7 @@ app.post('/api/pine/generate', optionalClerkAuth, async (req, res) => {
     const shouldUseAi =
       Boolean(rectificationNotes?.trim()) &&
       useAi !== false &&
-      Boolean(process.env.GEMINI_API_KEY);
+      hasConfiguredGeminiKey();
     if (shouldUseAi) {
       const aiResult = await generateOrRectifyPineWithGemini({
         strategy,
@@ -3961,7 +3994,7 @@ app.post('/api/pine/compile', optionalClerkAuth, async (req, res) => {
     const tf = timeframe || '1h';
     const sym = symbol || 'NASDAQ:NVDA';
 
-    if (process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY') {
+    if (hasConfiguredGeminiKey()) {
       try {
         const aiCompiled = await comprehendPineScriptWithGemini({
           code,

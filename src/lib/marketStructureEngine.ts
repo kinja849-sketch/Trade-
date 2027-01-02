@@ -167,6 +167,7 @@ export interface HierarchicalMarketAnalysis {
 export interface HierarchicalAnalysisOptions {
   executionTimeframe: Timeframe;
   htfBars?: OHLCVBar[];
+  setupBars?: OHLCVBar[];
   strategy?: TradingStrategy | null;
   requireCloseConfirmation?: boolean;
   externalPivotLen?: number;
@@ -212,11 +213,86 @@ export function formatTimeframeBadge(tf: Timeframe): string {
   return tf.toUpperCase();
 }
 
+const TOP_DOWN_LADDER: Timeframe[] = ['1m', '5m', '15m', '1h', '4h', '1d', '1w'];
+
 export function stepUpTimeframe(tf: Timeframe, steps = 2): Timeframe {
+  const ladderIdx = TOP_DOWN_LADDER.indexOf(tf);
+  if (ladderIdx >= 0) {
+    const ladderSteps = steps <= 1 ? 1 : Math.min(2, steps);
+    return TOP_DOWN_LADDER[Math.min(TOP_DOWN_LADDER.length - 1, ladderIdx + ladderSteps)];
+  }
   const idx = TF_ORDER.indexOf(tf);
   if (idx < 0) return '4h';
   const nextIdx = Math.min(TF_ORDER.length - 1, idx + steps);
   return TF_ORDER[nextIdx];
+}
+
+export function stepDownTimeframe(tf: Timeframe, steps = 1): Timeframe {
+  const ladderIdx = TOP_DOWN_LADDER.indexOf(tf);
+  if (ladderIdx >= 0) {
+    return TOP_DOWN_LADDER[Math.max(0, ladderIdx - Math.max(1, steps))];
+  }
+  const tfSec = TIMEFRAME_SECONDS[tf] ?? 3600;
+  for (let i = TOP_DOWN_LADDER.length - 1; i >= 0; i--) {
+    if (TIMEFRAME_SECONDS[TOP_DOWN_LADDER[i]] < tfSec) {
+      return TOP_DOWN_LADDER[i];
+    }
+  }
+  return '15m';
+}
+
+export interface TopDownCascadeSpec {
+  orderedHighToLow: Timeframe[];
+  macroTimeframe: Timeframe;
+  biasTimeframe: Timeframe;
+  setupTimeframe: Timeframe;
+  executionTimeframe: Timeframe;
+  refinementTimeframe: Timeframe;
+  summary: string;
+}
+
+/**
+ * Builds a complete bidirectional Top-Down Analysis timeframe cascade
+ * (e.g. 1D -> 4H -> 1H -> 15m, or 1W -> 1D -> 4H -> 1H) so the AI can
+ * navigate BOTH UP (macro bias & opposing HTF targets) and DOWN (entry refinement).
+ */
+export function buildTopDownTimeframeCascade(
+  strategy: TradingStrategy | null | undefined,
+  currentTimeframe: Timeframe,
+): TopDownCascadeSpec {
+  const hierarchy = resolveTraderTimeframeHierarchy(strategy, currentTimeframe);
+  const refinementTf: Timeframe =
+    currentTimeframe === '1m'
+      ? '1m'
+      : currentTimeframe === '5m'
+        ? '1m'
+        : stepDownTimeframe(currentTimeframe, 1);
+
+  const rawSet = new Set<Timeframe>();
+  const macroTf: Timeframe =
+    TIMEFRAME_SECONDS[hierarchy.biasTimeframe] >= TIMEFRAME_SECONDS['1d']
+      ? hierarchy.biasTimeframe
+      : stepUpTimeframe(hierarchy.biasTimeframe, 1);
+
+  rawSet.add(macroTf);
+  rawSet.add(hierarchy.biasTimeframe);
+  rawSet.add(hierarchy.setupTimeframe);
+  rawSet.add(currentTimeframe);
+  rawSet.add(refinementTf);
+
+  const orderedHighToLow = Array.from(rawSet).sort(
+    (a, b) => (TIMEFRAME_SECONDS[b] ?? 0) - (TIMEFRAME_SECONDS[a] ?? 0),
+  );
+
+  return {
+    orderedHighToLow,
+    macroTimeframe: orderedHighToLow[0] ?? hierarchy.biasTimeframe,
+    biasTimeframe: hierarchy.biasTimeframe,
+    setupTimeframe: hierarchy.setupTimeframe,
+    executionTimeframe: currentTimeframe,
+    refinementTimeframe: refinementTf,
+    summary: orderedHighToLow.map(formatTimeframeBadge).join(' → '),
+  };
 }
 
 export function resolveTraderTimeframeHierarchy(
@@ -281,11 +357,12 @@ export function resolveTraderTimeframeHierarchy(
   // Only infer intermediate setup timeframe when methodology clearly describes top-down / multi-timeframe workflow
   const mentionsMtf =
     sourceOrigin === 'trader_spec' ||
-    /\b(top[- ]?down|multi[- ]?time\s?frame|mtf|htf|ltf|higher time\s?frame|lower time\s?frame)\b/i.test(text);
+    Boolean(specHtf) ||
+    /\b(top[- ]?down|multi[- ]?time\s?frame|mtf|htf|ltf|higher time\s?frame|lower time\s?frame|supply\s*(?:&|and)\s*demand|market\s+structure)\b/i.test(text);
 
   if (!biasTf && mentionsMtf) {
     if (execSec <= 900) biasTf = '4h';
-    else if (execSec <= 3600) biasTf = '1d';
+    else if (execSec <= 3600) biasTf = '4h';
     else if (execSec <= 14400) biasTf = '1d';
     else if (execSec <= 86400) biasTf = '1w';
     else biasTf = executionTimeframe;
@@ -489,7 +566,7 @@ function analyzeSingleTimeframeStructure(
 
     // 1. Check break or sweep above most recent confirmed swing high
     if (lastH && lastH.barTime !== lastBrokenHighBarTime && canEmit) {
-      const closeBreakUp = b.close > lastH.price && prev.close <= lastH.price;
+      const closeBreakUp = b.close > lastH.price;
       const wickBreakUp = b.high > lastH.price && b.close <= lastH.price;
 
       if (closeBreakUp) {
@@ -558,41 +635,45 @@ function analyzeSingleTimeframeStructure(
         lastEventIdx = i;
         recentSweepDir = null;
       } else if (wickBreakUp) {
-        const tfLabel = formatTimeframeBadge(timeframe);
-        const isSweep = b.close < lastH.price;
-        events.push({
-          id: `${timeframe}-${params.tier}-${isSweep ? 'sweep' : 'unconf'}-bear-${b.time}`,
-          timeframe,
-          tier: params.tier,
-          kind: isSweep ? 'SWEEP' : 'UNCONFIRMED_BREAK',
-          direction: 'bear',
-          levelPrice: lastH.price,
-          swingTime: lastH.barTime,
-          confirmedTime: b.time,
-          breakBarTime: b.time,
-          protectedLevelRef: protectedHigh ?? undefined,
-          htfBiasAtEvent: htfBias,
-          invalidatesHtfBias: false,
-          isInternalShift: true,
-          requiresCloseConfirmation: params.requireCloseConfirmation,
-          isConfirmedByBody: false,
-          displacementRatio,
-          sourceCitation: params.sourceCitation,
-          ruleId: params.ruleId,
-          explanation: isSweep
-            ? `${tfLabel} buy-side liquidity sweep above ${lastH.price.toFixed(5)} rejected by close back below level.`
-            : `${tfLabel} unconfirmed wick break above ${lastH.price.toFixed(5)} without body close.`,
-        });
-        recentSweepDir = 'bear';
-        recentSweepIdx = i;
-        lastBrokenHighBarTime = lastH.barTime;
-        lastEventIdx = i;
+        const upperWick = b.high - Math.max(b.open, b.close);
+        const isMeaningfulSweep =
+          b.close < lastH.price &&
+          (upperWick >= atrVal * 0.18 || upperWick >= range * 0.25) &&
+          (recentSweepDir !== 'bear' || i - recentSweepIdx >= Math.max(4, pivotLen));
+        if (isMeaningfulSweep) {
+          const tfLabel = formatTimeframeBadge(timeframe);
+          events.push({
+            id: `${timeframe}-${params.tier}-sweep-bear-${b.time}`,
+            timeframe,
+            tier: params.tier,
+            kind: 'SWEEP',
+            direction: 'bear',
+            levelPrice: lastH.price,
+            swingTime: lastH.barTime,
+            confirmedTime: b.time,
+            breakBarTime: b.time,
+            protectedLevelRef: protectedHigh ?? undefined,
+            htfBiasAtEvent: htfBias,
+            invalidatesHtfBias: false,
+            isInternalShift: params.tier === 'internal',
+            requiresCloseConfirmation: params.requireCloseConfirmation,
+            isConfirmedByBody: false,
+            displacementRatio,
+            sourceCitation: params.sourceCitation,
+            ruleId: params.ruleId,
+            explanation: `${tfLabel} buy-side liquidity sweep above ${lastH.price.toFixed(5)} rejected by close back below level.`,
+          });
+          recentSweepDir = 'bear';
+          recentSweepIdx = i;
+          lastBrokenHighBarTime = lastH.barTime;
+          lastEventIdx = i;
+        }
       }
     }
 
     // 2. Check break or sweep below most recent confirmed swing low
     if (lastL && lastL.barTime !== lastBrokenLowBarTime && i - lastEventIdx >= minGap) {
-      const closeBreakDown = b.close < lastL.price && prev.close >= lastL.price;
+      const closeBreakDown = b.close < lastL.price;
       const wickBreakDown = b.low < lastL.price && b.close >= lastL.price;
 
       if (closeBreakDown) {
@@ -661,35 +742,39 @@ function analyzeSingleTimeframeStructure(
         lastEventIdx = i;
         recentSweepDir = null;
       } else if (wickBreakDown) {
-        const tfLabel = formatTimeframeBadge(timeframe);
-        const isSweep = b.close > lastL.price;
-        events.push({
-          id: `${timeframe}-${params.tier}-${isSweep ? 'sweep' : 'unconf'}-bull-${b.time}`,
-          timeframe,
-          tier: params.tier,
-          kind: isSweep ? 'SWEEP' : 'UNCONFIRMED_BREAK',
-          direction: 'bull',
-          levelPrice: lastL.price,
-          swingTime: lastL.barTime,
-          confirmedTime: b.time,
-          breakBarTime: b.time,
-          protectedLevelRef: protectedLow ?? undefined,
-          htfBiasAtEvent: htfBias,
-          invalidatesHtfBias: false,
-          isInternalShift: true,
-          requiresCloseConfirmation: params.requireCloseConfirmation,
-          isConfirmedByBody: false,
-          displacementRatio,
-          sourceCitation: params.sourceCitation,
-          ruleId: params.ruleId,
-          explanation: isSweep
-            ? `${tfLabel} sell-side liquidity sweep below ${lastL.price.toFixed(5)} rejected by close back above level.`
-            : `${tfLabel} unconfirmed wick break below ${lastL.price.toFixed(5)} without body close.`,
-        });
-        recentSweepDir = 'bull';
-        recentSweepIdx = i;
-        lastBrokenLowBarTime = lastL.barTime;
-        lastEventIdx = i;
+        const lowerWick = Math.min(b.open, b.close) - b.low;
+        const isMeaningfulSweep =
+          b.close > lastL.price &&
+          (lowerWick >= atrVal * 0.18 || lowerWick >= range * 0.25) &&
+          (recentSweepDir !== 'bull' || i - recentSweepIdx >= Math.max(4, pivotLen));
+        if (isMeaningfulSweep) {
+          const tfLabel = formatTimeframeBadge(timeframe);
+          events.push({
+            id: `${timeframe}-${params.tier}-sweep-bull-${b.time}`,
+            timeframe,
+            tier: params.tier,
+            kind: 'SWEEP',
+            direction: 'bull',
+            levelPrice: lastL.price,
+            swingTime: lastL.barTime,
+            confirmedTime: b.time,
+            breakBarTime: b.time,
+            protectedLevelRef: protectedLow ?? undefined,
+            htfBiasAtEvent: htfBias,
+            invalidatesHtfBias: false,
+            isInternalShift: params.tier === 'internal',
+            requiresCloseConfirmation: params.requireCloseConfirmation,
+            isConfirmedByBody: false,
+            displacementRatio,
+            sourceCitation: params.sourceCitation,
+            ruleId: params.ruleId,
+            explanation: `${tfLabel} sell-side liquidity sweep below ${lastL.price.toFixed(5)} rejected by close back above level.`,
+          });
+          recentSweepDir = 'bull';
+          recentSweepIdx = i;
+          lastBrokenLowBarTime = lastL.barTime;
+          lastEventIdx = i;
+        }
       }
     }
 
@@ -1210,7 +1295,8 @@ export function analyzeHierarchicalMarketStructure(
   const extPivot = options.externalPivotLen ?? (strategy?.visualSpec?.swingLookback ? Math.max(3, Math.round(strategy.visualSpec.swingLookback / 2)) : 5);
   const intPivot = options.internalPivotLen ?? Math.max(2, Math.min(3, extPivot - 2));
   const impulseAtrMult = options.impulseAtrMult ?? 1.25;
-  const maxAgeBars = options.zoneMaxAgeBars ?? 140;
+  // Preserve unmitigated zones across the full loaded chart rather than expiring them early
+  const maxAgeBars = options.zoneMaxAgeBars ?? 600;
 
   // 1. Prepare causally aligned Higher-Timeframe (Bias) bars
   const biasTf = hierarchy.biasTimeframe;
@@ -1249,9 +1335,12 @@ export function analyzeHierarchicalMarketStructure(
   let setupStructure: SingleTfStructureOutput = biasStructure;
   let setupCloseOffsetSec = biasCloseOffsetSec;
   if (hierarchy.setupTimeframe !== biasTf && hierarchy.setupTimeframe !== executionTimeframe) {
-    const setupResampled = resampleBarsCausal(executionBars, hierarchy.setupTimeframe);
+    const setupSourceBars =
+      options.setupBars && options.setupBars.length >= 16
+        ? options.setupBars
+        : resampleBarsCausal(executionBars, hierarchy.setupTimeframe);
     setupCloseOffsetSec = TIMEFRAME_SECONDS[hierarchy.setupTimeframe] ?? 3600;
-    setupStructure = analyzeSingleTimeframeStructure(setupResampled, hierarchy.setupTimeframe, {
+    setupStructure = analyzeSingleTimeframeStructure(setupSourceBars, hierarchy.setupTimeframe, {
       tier: 'external',
       pivotLen: Math.max(3, extPivot - 1),
       requireCloseConfirmation,
@@ -1305,7 +1394,7 @@ export function analyzeHierarchicalMarketStructure(
   const htfZones = hierarchy.isMultiTimeframe
     ? qualifySupplyDemandZones(biasBars, biasTf, 'external', {
         impulseAtrMult: Math.max(1.1, impulseAtrMult - 0.1),
-        maxAgeBars: 60,
+        maxAgeBars: 240,
         maxActiveZones,
         maxHistoricalZones: Math.max(10, Math.round(maxHistoricalZones / 2)),
         htfBiasAtTime: () => 'neutral',

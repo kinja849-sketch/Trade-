@@ -17,7 +17,7 @@ import {
 import { resolveTraderTimeframeHierarchy } from './marketStructureEngine';
 
 export const DEFAULT_UNIFIED_BACKTEST_CAPITAL = 10000;
-export const MIN_BACKTEST_CAPITAL = 100;
+export const MIN_BACKTEST_CAPITAL = 10;
 
 export function resolveAccountCapital(
   traderProfile?: Partial<TraderProfile> | null,
@@ -525,6 +525,7 @@ export function interpretNaturalLanguageBacktestRequest(
     fallbackTimeframe: Timeframe;
     catalogSymbols?: TradingViewSymbolMeta[];
     nowDate?: Date;
+    history?: Array<{ role: 'user' | 'assistant'; content: string }>;
   },
 ): InterpretedChatBacktestPlan {
   const raw = (message || '').trim();
@@ -536,89 +537,67 @@ export function interpretNaturalLanguageBacktestRequest(
       lower,
     );
 
+  const lastAssistantMsg = Array.isArray(ctx.history)
+    ? [...ctx.history].reverse().find((h) => h.role === 'assistant')?.content || ''
+    : '';
+  const prevAssistantAskedForBacktest =
+    /\b(before\s+i\s+press\s+replay|run\s+the\s+backtest|initiate\s+the\s+backtest|dictate\s+how\s+far\s+back|specify\s+the\s+exact\s+start\s+date|which\s+strategy\s+would\s+you\s+like\s+me\s+to\s+backtest|starting\s+amount\/balance)\b/i.test(
+      lastAssistantMsg,
+    );
+
   const shouldRun =
     !negated &&
-    (/\b(do|run|execute|perform|start|trigger|begin|launch|show|give me|test|check|evaluate|validate|simulate|apply|replay|watch)\b[\s\S]{0,60}\b(back\s?test(?:ing)?|strategy|trades?|on the charts?|how well|win\s?rate|profitability|play\s?out|live replay)\b/i.test(
+    (/\b(do|run|execute|perform|start|trigger|begin|launch|show|give me|test|check|evaluate|validate|simulate|apply|replay|watch|init(?:ialize)?)\b[\s\S]{0,70}\b(back\s?test(?:ing)?|strategy|trades?|on the charts?|how well|win\s?rate|profitability|play\s?out|live replay|practice\s+session|trading\s+session)\b/i.test(
       raw,
     ) ||
-      /\b(back\s?test(?:ing)?|bar replay)\b/i.test(raw) ||
-      /\bdoes (?:this|the) (?:strategy|trade idea|setup) work\b/i.test(lower));
+      /\b(back\s?test(?:ing)?|bar replay|practice\s+session)\b/i.test(raw) ||
+      /\bdoes (?:this|the) (?:strategy|trade idea|setup) work\b/i.test(lower) ||
+      (prevAssistantAskedForBacktest && raw.length > 0 && raw.length <= 240));
 
-  const wantsReplay = /\b(bar replay|live replay|step through|watch.*backtest|live.*backtest)\b/i.test(
+  const wantsReplay = /\b(bar replay|live replay|step through|watch.*backtest|live.*backtest|practice\s+session)\b/i.test(
     lower,
   );
 
-  // Symbol extraction (handles EUR/USD, EURUSD, Gold, BTC/USD, NVDA, etc.)
-  const matchedSymbol = matchSymbolInNaturalLanguage(raw, ctx.catalogSymbols);
-  const symbol = matchedSymbol || ctx.fallbackSymbol || 'FX_IDC:EURUSD';
-
-  // Timeframe extraction (careful not to confuse "6 months" with "6m" minutes)
-  let timeframe: Timeframe = ctx.fallbackTimeframe;
-  let timeframeExplicit = false;
-  if (/\b1\s*m(?:in(?:ute)?s?)?\b/i.test(raw) && !/\b1\s*mo/i.test(raw)) {
-    timeframe = '1m';
-    timeframeExplicit = true;
-  } else if (/\b3\s*m(?:in(?:ute)?s?)?\b/i.test(raw) && !/\b3\s*mo/i.test(raw)) {
-    timeframe = '3m';
-    timeframeExplicit = true;
-  } else if (/\b5\s*m(?:in(?:ute)?s?)?\b/i.test(raw) && !/\b5\s*mo/i.test(raw)) {
-    timeframe = '5m';
-    timeframeExplicit = true;
-  } else if (/\b15\s*m(?:in(?:ute)?s?)?\b/i.test(raw)) {
-    timeframe = '15m';
-    timeframeExplicit = true;
-  } else if (/\b30\s*m(?:in(?:ute)?s?)?\b/i.test(raw)) {
-    timeframe = '30m';
-    timeframeExplicit = true;
-  } else if (/\b45\s*m(?:in(?:ute)?s?)?\b/i.test(raw)) {
-    timeframe = '45m';
-    timeframeExplicit = true;
-  } else if (/\b4\s*h(?:our|r)?s?\b/i.test(raw) || /\bh4\b/i.test(raw)) {
-    timeframe = '4h';
-    timeframeExplicit = true;
-  } else if (/\b2\s*h(?:our|r)?s?\b/i.test(raw) || /\bh2\b/i.test(raw)) {
-    timeframe = '2h';
-    timeframeExplicit = true;
-  } else if (/\b1\s*h(?:our|r)?s?\b/i.test(raw) || /\bh1\b/i.test(raw) || /\bhourly\b/i.test(raw)) {
-    timeframe = '1h';
-    timeframeExplicit = true;
-  } else if (/\b(?:daily|1\s*d(?:ay)?|d1)\b/i.test(raw)) {
-    timeframe = '1d';
-    timeframeExplicit = true;
-  } else if (/\b(?:weekly|1\s*w(?:eek)?|w1)\b/i.test(raw)) {
-    timeframe = '1w';
-    timeframeExplicit = true;
-  } else if (/\b1\s*M\b/.test(raw) || /\bmonthly\s+(?:timeframe|chart|tf)\b/i.test(raw)) {
-    timeframe = '1M';
-    timeframeExplicit = true;
-  }
-
-  // Date / period extraction (explicit ISO dates OR natural relative lookback)
-  let startDate: string | undefined;
-  let endDate: string | undefined;
-  let periodLabel: string | undefined;
-  const fullDates = raw.match(/\b(199\d|20\d\d)-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b/g);
-  if (fullDates && fullDates.length >= 1) {
-    startDate = fullDates[0];
-    if (fullDates.length >= 2) endDate = fullDates[1];
-    periodLabel = endDate ? `${startDate} to ${endDate}` : `since ${startDate}`;
-  } else {
-    const relMatch = lower.match(
-      /\b(?:(?:for\s+the\s+|over\s+the\s+|in\s+the\s+|for\s+|over\s+|with\s+|using\s+|of\s+)?(?:past|last)\s+|(?:for|over|with|using|across|spanning)\s+)(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|eighteen|twenty|thirty|sixty|ninety|\d+)\s+(day|days|week|weeks|month|months|year|years)\b/i,
-    );
-    const bareMultiYearMatch = !relMatch
-      ? lower.match(/\b(one|two|three|four|five|\d+)\s+(year|years)\b/i)
-      : null;
-    const singleUnitMatch = !relMatch
-      ? lower.match(
-          /\b(?:for\s+the\s+|over\s+the\s+|in\s+the\s+|for\s+|over\s+)?(?:past|last)\s+(year|month|week)\b/i,
-        )
-      : null;
+  const extractPeriodFromText = (text: string): { startDate?: string; endDate?: string; periodLabel?: string } => {
+    const tLower = text.toLowerCase();
+    const fullDates = text.match(/\b(199\d|20\d\d)-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b/g);
+    if (fullDates && fullDates.length >= 1) {
+      const s = fullDates[0];
+      const e = fullDates.length >= 2 ? fullDates[1] : undefined;
+      return { startDate: s, endDate: e, periodLabel: e ? `${s} to ${e}` : `since ${s}` };
+    }
 
     const toIsoDate = (d: Date) => d.toISOString().slice(0, 10);
-    if (relMatch) {
-      const count = parseCountToken(relMatch[1]) ?? 1;
-      const unit = relMatch[2].toLowerCase();
+
+    // Parse natural month-name dates like "November 1st 2026", "Nov 1, 2026", "1st Nov 2026", or "November 2026"
+    const MONTH_MAP: Record<string, number> = {
+      jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3, apr: 4, april: 4,
+      may: 5, jun: 6, june: 6, jul: 7, july: 7, aug: 8, august: 8,
+      sep: 9, sept: 9, september: 9, oct: 10, october: 10, nov: 11, november: 11, dec: 12, december: 12,
+    };
+    const monthNames = Object.keys(MONTH_MAP).join('|');
+    const mdyMatch = tLower.match(
+      new RegExp(`\\b(${monthNames})\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s*(199\\d|20\\d\\d))?\\b`, 'i'),
+    );
+    if (mdyMatch) {
+      const month = MONTH_MAP[mdyMatch[1].toLowerCase()];
+      const day = Math.max(1, Math.min(31, Number(mdyMatch[2])));
+      const year = mdyMatch[3] ? Number(mdyMatch[3]) : now.getUTCFullYear();
+      const iso = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+      return { startDate: iso, endDate: toIsoDate(now), periodLabel: `since ${iso}` };
+    }
+    const dmyMatch = tLower.match(
+      new RegExp(`\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?(${monthNames})(?:,?\\s*(199\\d|20\\d\\d))?\\b`, 'i'),
+    );
+    if (dmyMatch) {
+      const day = Math.max(1, Math.min(31, Number(dmyMatch[1])));
+      const month = MONTH_MAP[dmyMatch[2].toLowerCase()];
+      const year = dmyMatch[3] ? Number(dmyMatch[3]) : now.getUTCFullYear();
+      const iso = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+      return { startDate: iso, endDate: toIsoDate(now), periodLabel: `since ${iso}` };
+    }
+
+    const applyLookback = (count: number, unit: string) => {
       const start = new Date(now.getTime());
       if (unit.startsWith('day')) {
         start.setUTCDate(start.getUTCDate() - count);
@@ -629,59 +608,151 @@ export function interpretNaturalLanguageBacktestRequest(
       } else if (unit.startsWith('year')) {
         start.setUTCFullYear(start.getUTCFullYear() - count);
       }
-      startDate = toIsoDate(start);
-      endDate = toIsoDate(now);
-      periodLabel = `past ${count} ${unit}`;
-    } else if (bareMultiYearMatch) {
-      const count = parseCountToken(bareMultiYearMatch[1]) ?? 1;
-      const start = new Date(now.getTime());
-      start.setUTCFullYear(start.getUTCFullYear() - count);
-      startDate = toIsoDate(start);
-      endDate = toIsoDate(now);
-      periodLabel = `past ${count} ${count === 1 ? 'year' : 'years'}`;
-    } else if (singleUnitMatch) {
-      const unit = singleUnitMatch[1].toLowerCase();
-      const start = new Date(now.getTime());
-      if (unit === 'week') start.setUTCDate(start.getUTCDate() - 7);
-      else if (unit === 'month') start.setUTCMonth(start.getUTCMonth() - 1);
-      else if (unit === 'year') start.setUTCFullYear(start.getUTCFullYear() - 1);
-      startDate = toIsoDate(start);
-      endDate = toIsoDate(now);
-      periodLabel = `past 1 ${unit}`;
-    } else if (/\b(ytd|year[- ]to[- ]date)\b/i.test(lower)) {
-      startDate = `${now.getUTCFullYear()}-01-01`;
-      endDate = toIsoDate(now);
-      periodLabel = 'year-to-date';
-    } else {
-      const yearMatch = raw.match(/\b(?:from|since|starting)\s+(199\d|20[0-2]\d)\b/i);
-      if (yearMatch) {
-        startDate = `${yearMatch[1]}-01-01`;
-        endDate = toIsoDate(now);
-        periodLabel = `since ${yearMatch[1]}`;
-      }
-    }
-  }
+      return {
+        startDate: toIsoDate(start),
+        endDate: toIsoDate(now),
+        periodLabel: `past ${count} ${unit}`,
+      };
+    };
 
-  // Capital / risk / session overrides
-  let capitalOverride: number | undefined;
-  const capMatch = raw.match(
-    /(?:\$\s*([\d,]+(?:\.\d+)?)\s*(k)?\b|\b([\d,]+(?:\.\d+)?)\s*(k)?\s*(?:usd|dollars?)\s*(?:account|capital|balance)?|\b(?:capital|balance|account)\s*(?:of|=|:)?\s*\$?\s*([\d,]+(?:\.\d+)?)\s*(k)?\b)/i,
-  );
-  if (capMatch) {
+    const countTokenPattern =
+      '(a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|eighteen|twenty|thirty|sixty|ninety|\\d+)';
+    const relMatch =
+      tLower.match(
+        new RegExp(
+          `\\b(?:(?:for\\s+the\\s+|over\\s+the\\s+|in\\s+the\\s+|for\\s+|over\\s+|with\\s+|using\\s+|of\\s+)?(?:past|last)\\s+|(?:for|over|with|using|across|spanning|of|starting(?:\\s+exactly)?|from)\\s+)${countTokenPattern}\\s+(day|days|week|weeks|month|months|year|years)(?:\\s+ago)?\\b`,
+          'i',
+        ),
+      ) ||
+      tLower.match(
+        new RegExp(`\\b${countTokenPattern}\\s+(day|days|week|weeks|month|months|year|years)(?:\\s+ago)?\\b`, 'i'),
+      );
+    if (relMatch) {
+      const rawTok = relMatch[1].toLowerCase();
+      const count = rawTok === 'a' || rawTok === 'an' ? 1 : (parseCountToken(rawTok) ?? 1);
+      return applyLookback(count, relMatch[2].toLowerCase());
+    }
+
+    const bareMultiYearMatch = tLower.match(/\b(one|two|three|four|five|\d+)\s+(year|years)\b/i);
+    if (bareMultiYearMatch) {
+      const count = parseCountToken(bareMultiYearMatch[1]) ?? 1;
+      return applyLookback(count, count === 1 ? 'year' : 'years');
+    }
+
+    const singleUnitMatch = tLower.match(
+      /\b(?:for\s+the\s+|over\s+the\s+|in\s+the\s+|for\s+|over\s+)?(?:past|last)\s+(year|month|week)\b/i,
+    );
+    if (singleUnitMatch) {
+      return applyLookback(1, singleUnitMatch[1].toLowerCase());
+    }
+
+    if (/\b(ytd|year[- ]to[- ]date)\b/i.test(tLower)) {
+      return {
+        startDate: `${now.getUTCFullYear()}-01-01`,
+        endDate: toIsoDate(now),
+        periodLabel: 'year-to-date',
+      };
+    }
+
+    const yearMatch = text.match(/\b(?:from|since|starting)\s+(199\d|20[0-2]\d)\b/i);
+    if (yearMatch) {
+      return {
+        startDate: `${yearMatch[1]}-01-01`,
+        endDate: toIsoDate(now),
+        periodLabel: `since ${yearMatch[1]}`,
+      };
+    }
+    return {};
+  };
+
+  const extractCapitalFromText = (text: string): number | undefined => {
+    const capMatch = text.match(
+      /(?:\$\s*([\d,]+(?:\.\d+)?)\s*(k)?\b|\b([\d,]+(?:\.\d+)?)\s*(k)?\s*(?:usd|dollars?)\s*(?:account|capital|balance|budget)?|\b(?:capital|balance|account|budget|starting\s+budget)\s*(?:of|=|:|is|at)?\s*\$?\s*([\d,]+(?:\.\d+)?)\s*(k)?\b)/i,
+    );
+    if (!capMatch) return undefined;
     const numStr = capMatch[1] || capMatch[3] || capMatch[5];
     const hasK = Boolean(capMatch[2] || capMatch[4] || capMatch[6]);
     const parsedCap = Number(String(numStr).replace(/,/g, '')) * (hasK ? 1000 : 1);
     if (Number.isFinite(parsedCap) && parsedCap >= MIN_BACKTEST_CAPITAL) {
-      capitalOverride = parsedCap;
+      return parsedCap;
     }
-  }
+    return undefined;
+  };
 
-  let riskOverridePct: number | undefined;
-  const riskMatch = raw.match(/\b(\d+(?:\.\d+)?)\s*%\s*(?:risk|per\s+trade)\b/i);
-  if (riskMatch) {
+  const extractRiskFromText = (text: string): number | undefined => {
+    const riskMatch = text.match(/\b(\d+(?:\.\d+)?)\s*(?:%|percent)\s*(?:risk|per\s+trade)?\b/i);
+    if (!riskMatch) return undefined;
+    // Only treat bare percent as risk if "risk" or "per trade" appears nearby
+    if (!/\b(risk|per\s+trade)\b/i.test(text)) return undefined;
     const r = Number(riskMatch[1]);
-    if (Number.isFinite(r) && r >= 0.1 && r <= 10) {
-      riskOverridePct = r;
+    if (Number.isFinite(r) && r >= 0.1 && r <= 10) return r;
+    return undefined;
+  };
+
+  // Symbol extraction (handles EUR/USD, EURUSD, Gold, BTC/USD, NVDA, etc.)
+  const matchedSymbol = matchSymbolInNaturalLanguage(raw, ctx.catalogSymbols);
+  const symbol = matchedSymbol || ctx.fallbackSymbol || 'FX_IDC:EURUSD';
+
+  const extractTimeframeFromText = (text: string): Timeframe | undefined => {
+    if (/\b1\s*m(?:in(?:ute)?s?)?\b/i.test(text) && !/\b1\s*mo/i.test(text)) return '1m';
+    if (/\b3\s*m(?:in(?:ute)?s?)?\b/i.test(text) && !/\b3\s*mo/i.test(text)) return '3m';
+    if (/\b5\s*m(?:in(?:ute)?s?)?\b/i.test(text) && !/\b5\s*mo/i.test(text)) return '5m';
+    if (/\b15\s*-?\s*m(?:in(?:ute)?s?)?\b/i.test(text) || /\bfifteen\s*-?\s*min(?:ute)?s?\b/i.test(text)) return '15m';
+    if (/\b30\s*-?\s*m(?:in(?:ute)?s?)?\b/i.test(text)) return '30m';
+    if (/\b45\s*-?\s*m(?:in(?:ute)?s?)?\b/i.test(text)) return '45m';
+    if (/\b4\s*-?\s*h(?:our|r)?s?\b/i.test(text) || /\bh4\b/i.test(text)) return '4h';
+    if (/\b2\s*-?\s*h(?:our|r)?s?\b/i.test(text) || /\bh2\b/i.test(text)) return '2h';
+    if (/\b1\s*-?\s*h(?:our|r)?s?\b/i.test(text) || /\bh1\b/i.test(text) || /\bhourly\b/i.test(text)) return '1h';
+    if (/\b(?:daily|1\s*d(?:ay)?|d1)\b/i.test(text)) return '1d';
+    if (/\b(?:weekly|1\s*w(?:eek)?|w1)\b/i.test(text)) return '1w';
+    if (/\b1\s*M\b/.test(text) || /\bmonthly\s+(?:timeframe|chart|tf)\b/i.test(text)) return '1M';
+    return undefined;
+  };
+
+  // Timeframe extraction (careful not to confuse "6 months" with "6m" minutes)
+  let timeframe: Timeframe = ctx.fallbackTimeframe;
+  const detectedTf = extractTimeframeFromText(raw);
+  let timeframeExplicit = Boolean(detectedTf);
+  if (detectedTf) timeframe = detectedTf;
+
+  // Date / period / capital / timeframe extraction: check current message FIRST, then inherit any
+  // already-answered values from recent user messages so the user NEVER gets asked twice!
+  let { startDate, endDate, periodLabel } = extractPeriodFromText(raw);
+  let capitalOverride = extractCapitalFromText(raw);
+  let riskOverridePct = extractRiskFromText(raw);
+
+  if (shouldRun && Array.isArray(ctx.history) && ctx.history.length > 0) {
+    const isClarificationText = (txt: string) =>
+      /\b(before\s+i\s+press\s+replay|please\s+(?:tell\s+me|dictate)\s+how\s+far\s+back)\b/i.test(txt);
+    const recentTurns = [
+      ...ctx.history.filter((h) => h.role === 'user').slice(-6).reverse(),
+      ...ctx.history.filter((h) => h.role === 'assistant' && !isClarificationText(h.content)).slice(-4).reverse(),
+    ];
+    for (const h of recentTurns) {
+      if (!startDate) {
+        const histPeriod = extractPeriodFromText(h.content);
+        if (histPeriod.startDate) {
+          startDate = histPeriod.startDate;
+          endDate = histPeriod.endDate;
+          periodLabel = histPeriod.periodLabel;
+        }
+      }
+      if (capitalOverride === undefined) {
+        const histCap = extractCapitalFromText(h.content);
+        if (histCap !== undefined) capitalOverride = histCap;
+      }
+      if (riskOverridePct === undefined) {
+        const histRisk = extractRiskFromText(h.content);
+        if (histRisk !== undefined) riskOverridePct = histRisk;
+      }
+      if (!timeframeExplicit) {
+        const histTf = extractTimeframeFromText(h.content);
+        if (histTf) {
+          timeframe = histTf;
+          timeframeExplicit = true;
+        }
+      }
+      if (startDate && capitalOverride !== undefined && timeframeExplicit) break;
     }
   }
 
@@ -721,8 +792,14 @@ export function interpretNaturalLanguageBacktestRequest(
   }
 
   // Detect ambiguity/missing essential info when user asks to backtest without an active strategy
+  // OR without dictating how far back & starting amount (unless they explicitly ask for defaults).
   let needsClarification = false;
   let clarificationPrompt: string | undefined;
+  const explicitlyAcceptsDefaults =
+    /\b(use\s+defaults?|default\s+(?:settings?|config|balance|capital)|quick\s+backtest|auto\s+backtest)\b/i.test(
+      lower,
+    );
+
   if (shouldRun && !targetStrategy) {
     needsClarification = true;
     clarificationPrompt =
@@ -732,6 +809,16 @@ export function interpretNaturalLanguageBacktestRequest(
             .map((s) => `"${s.name}"`)
             .join(', ')}), and none is selected as active. Which strategy would you like me to backtest on ${symbol}?`
         : `No validated trading strategy is loaded yet. Please upload or activate a strategy from your Knowledge Library, or tell me the exact entry, stop-loss, and take-profit rules you want to test on ${symbol}.`;
+  } else if (
+    shouldRun &&
+    targetStrategy &&
+    !explicitlyAcceptsDefaults &&
+    !prevAssistantAskedForBacktest &&
+    !startDate &&
+    capitalOverride === undefined
+  ) {
+    needsClarification = true;
+    clarificationPrompt = `Before I press Replay and run the backtest for "${targetStrategy.name}" on ${symbol}, please tell me how far back to start (e.g. "1 month", "3 months", or a date like "November 1st 2026"), your starting amount (e.g. "$50"), and execution timeframe (e.g. "15m" or "1H").`;
   }
 
   if (shouldRun && targetStrategy && !timeframeExplicit) {

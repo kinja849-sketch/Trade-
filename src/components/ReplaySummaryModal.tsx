@@ -1,5 +1,10 @@
-import { BrainCircuit, CheckCircle2, RotateCcw, TrendingDown, TrendingUp, X } from 'lucide-react';
+import { BrainCircuit, CheckCircle2, ChevronDown, ChevronRight, Download, FileText, RotateCcw, TrendingDown, TrendingUp, X } from 'lucide-react';
 import { useState } from 'react';
+import {
+  buildExecutionLogFilename,
+  downloadExecutionLogFile,
+  formatReplayExecutionLog,
+} from '../lib/backtestLogFormatter';
 import type { ReplaySessionSummary } from '../types/trading';
 
 interface ReplaySummaryModalProps {
@@ -19,6 +24,8 @@ export function ReplaySummaryModal({
 }: ReplaySummaryModalProps) {
   const [saved, setSaved] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [expandedTradeId, setExpandedTradeId] = useState<string | null>(null);
+  const [showRawLog, setShowRawLog] = useState(false);
 
   if (!isOpen || !summary) return null;
 
@@ -152,55 +159,119 @@ export function ReplaySummaryModal({
 
           {/* Trade-by-Trade Log */}
           <div className="space-y-2">
-            <h3 className="text-xs font-semibold text-[#131722] dark:text-white uppercase tracking-wider">
-              Session Trade Log ({summary.trades.length})
-            </h3>
-            {summary.trades.length === 0 ? (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold text-[#131722] dark:text-white uppercase tracking-wider">
+                Session Trade Execution Log ({summary.trades.length})
+              </h3>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setShowRawLog((v) => !v)}
+                  className="px-2 py-1 rounded border border-[#E0E3EB] dark:border-[#363A45] text-[11px] font-medium text-[#434651] dark:text-[#D1D4DC] hover:border-[#2962FF] inline-flex items-center gap-1"
+                >
+                  <FileText className="w-3 h-3" />
+                  {showRawLog ? 'Structured View' : 'View .log File'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    downloadExecutionLogFile(
+                      buildExecutionLogFilename('replay-log', summary.symbol, summary.timeframesUsed[0]),
+                      formatReplayExecutionLog(summary),
+                    )
+                  }
+                  className="px-2 py-1 rounded bg-[#2962FF]/10 text-[#2962FF] hover:bg-[#2962FF] hover:text-white text-[11px] font-medium inline-flex items-center gap-1 transition-colors"
+                >
+                  <Download className="w-3 h-3" />
+                  Download .log
+                </button>
+              </div>
+            </div>
+            {showRawLog ? (
+              <pre className="p-3 rounded-lg border border-[#E0E3EB] dark:border-[#2A2E39] bg-[#F8FAFD] dark:bg-[#131722] text-[10.5px] leading-relaxed font-mono text-[#131722] dark:text-[#D1D4DC] overflow-x-auto max-h-64 whitespace-pre">
+                {formatReplayExecutionLog(summary)}
+              </pre>
+            ) : summary.trades.length === 0 ? (
               <div className="rounded-lg border border-[#E0E3EB] dark:border-[#2A2E39] p-4 text-center text-xs text-[#787B86]">
                 No trades were placed during this replay session.
               </div>
             ) : (
-              <div className="border border-[#E0E3EB] dark:border-[#2A2E39] rounded-lg overflow-x-auto">
-                <table className="w-full text-[11px] font-mono tabular-nums">
-                  <thead className="bg-[#F8FAFD] dark:bg-[#131722] text-[#787B86] text-left border-b border-[#E0E3EB] dark:border-[#2A2E39]">
-                    <tr>
-                      <th className="px-3 py-2 font-medium">Side</th>
-                      <th className="px-3 py-2 font-medium">Entry</th>
-                      <th className="px-3 py-2 font-medium">Exit</th>
-                      <th className="px-3 py-2 font-medium">Reason</th>
-                      <th className="px-3 py-2 font-medium text-right">P&L</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#E0E3EB] dark:divide-[#2A2E39]">
-                    {summary.trades.map((t) => (
-                      <tr key={t.id} className="hover:bg-[#F8FAFD] dark:hover:bg-[#181C27]">
-                        <td
-                          className={`px-3 py-2 font-semibold ${
-                            t.side === 'LONG' ? 'text-[#089981]' : 'text-[#F23645]'
-                          }`}
-                        >
-                          {t.side}
-                        </td>
-                        <td className="px-3 py-2 text-[#131722] dark:text-[#D1D4DC]">
-                          {t.entryPrice}
-                        </td>
-                        <td className="px-3 py-2 text-[#131722] dark:text-[#D1D4DC]">
-                          {t.exitPrice ?? '—'}
-                        </td>
-                        <td className="px-3 py-2 text-[#787B86] font-sans">
-                          {(t.exitReason || 'MANUAL').replace('_', ' ')}
-                        </td>
-                        <td
-                          className={`px-3 py-2 text-right font-semibold ${
+              <div className="border border-[#E0E3EB] dark:border-[#2A2E39] rounded-lg overflow-hidden divide-y divide-[#E0E3EB] dark:divide-[#2A2E39]">
+                {summary.trades.map((t, idx) => {
+                  const isOpenRow = expandedTradeId === t.id;
+                  return (
+                    <div key={t.id} className="bg-white dark:bg-[#1E222D]">
+                      <button
+                        type="button"
+                        onClick={() => setExpandedTradeId(isOpenRow ? null : t.id)}
+                        className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left text-[11px] font-mono tabular-nums hover:bg-[#F8FAFD] dark:hover:bg-[#181C27]"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          {isOpenRow ? (
+                            <ChevronDown className="w-3.5 h-3.5 text-[#787B86] shrink-0" />
+                          ) : (
+                            <ChevronRight className="w-3.5 h-3.5 text-[#787B86] shrink-0" />
+                          )}
+                          <span className="text-[#787B86]">#{idx + 1}</span>
+                          <span
+                            className={`font-semibold ${
+                              t.side === 'LONG' ? 'text-[#089981]' : 'text-[#F23645]'
+                            }`}
+                          >
+                            {t.side}
+                          </span>
+                          <span className="text-[#131722] dark:text-[#D1D4DC]">
+                            {t.entryPrice} → {t.exitPrice ?? '—'}
+                          </span>
+                          <span className="text-[#787B86] font-sans truncate">
+                            {(t.exitReason || 'MANUAL').replace('_', ' ')}
+                          </span>
+                        </div>
+                        <span
+                          className={`font-semibold shrink-0 ${
                             t.pnl >= 0 ? 'text-[#089981]' : 'text-[#F23645]'
                           }`}
                         >
                           {t.pnl >= 0 ? '+' : ''}${t.pnl.toFixed(2)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+                        </span>
+                      </button>
+                      {isOpenRow && (
+                        <div className="px-4 py-2.5 bg-[#F8FAFD] dark:bg-[#131722] border-t border-[#E0E3EB] dark:border-[#2A2E39] space-y-1.5 text-[11px]">
+                          <div className="font-mono text-[#787B86]">
+                            Entry: {formatDate(t.entryTime)} UTC · Exit: {formatDate(t.exitTime ?? null)} UTC · SL: {t.stopLoss} · TP: {t.takeProfit} · Qty: {t.quantity}
+                          </div>
+                          {(t.comprehension?.summary || t.rationale) && (
+                            <div className="text-[#131722] dark:text-[#D1D4DC]">
+                              {t.comprehension?.summary || t.rationale}
+                            </div>
+                          )}
+                          {t.comprehension?.ruleChecks && t.comprehension.ruleChecks.length > 0 && (
+                            <div className="space-y-1 pt-1">
+                              {t.comprehension.ruleChecks.map((rc) => (
+                                <div key={rc.id} className="flex items-start gap-1.5 text-[10.5px]">
+                                  <span
+                                    className={`px-1 rounded font-mono font-semibold shrink-0 ${
+                                      rc.status === 'PASS'
+                                        ? 'bg-[#089981]/15 text-[#089981]'
+                                        : rc.status === 'WARN'
+                                          ? 'bg-[#F59E0B]/15 text-[#D97706]'
+                                          : 'bg-[#F23645]/15 text-[#F23645]'
+                                    }`}
+                                  >
+                                    {rc.status}
+                                  </span>
+                                  <span className="text-[#434651] dark:text-[#B2B5BE]">
+                                    <strong className="text-[#131722] dark:text-white">{rc.rule}:</strong> {rc.evidence}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>

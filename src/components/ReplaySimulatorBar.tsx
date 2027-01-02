@@ -56,6 +56,7 @@ interface ReplaySimulatorBarProps {
   loadingPreset?: boolean;
   presetNotice?: string | null;
   onChangeStartingCapital: (amount: number) => void;
+  onChangeTimeframe?: (tf: Timeframe) => void;
   onChangeTrailingStop?: (cfg: TrailingStopConfig) => void;
   onToggleAutoTrade?: () => void;
   onJumpPreset: (daysBack: number) => void | Promise<void>;
@@ -122,6 +123,7 @@ export function ReplaySimulatorBar({
   loadingPreset = false,
   presetNotice = null,
   onChangeStartingCapital,
+  onChangeTimeframe,
   onChangeTrailingStop,
   onToggleAutoTrade,
   onJumpPreset,
@@ -526,6 +528,25 @@ export function ReplaySimulatorBar({
             </option>
           ))}
         </select>
+
+        {onChangeTimeframe && (
+          <div className="flex items-center gap-0.5 rounded border border-[#E0E3EB] dark:border-[#2A2E39] bg-[#F8FAFD] dark:bg-[#131722] p-0.5" title="Navigate timeframes up/down during Replay">
+            {(['15m', '1h', '4h', '1d'] as Timeframe[]).map((tfOpt) => (
+              <button
+                key={tfOpt}
+                type="button"
+                onClick={() => onChangeTimeframe(tfOpt)}
+                className={`h-6 px-1.5 rounded font-mono text-[10.5px] font-medium transition-colors cursor-pointer ${
+                  activeTimeframe === tfOpt
+                    ? 'bg-[#2962FF] text-white'
+                    : 'text-[#787B86] hover:text-[#131722] dark:hover:text-white'
+                }`}
+              >
+                {tfOpt.toUpperCase()}
+              </button>
+            ))}
+          </div>
+        )}
 
         {onChangeTrailingStop && (
           <select

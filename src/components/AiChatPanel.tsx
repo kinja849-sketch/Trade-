@@ -29,6 +29,7 @@ interface AiChatPanelProps {
   onQuickUploadYouTube?: (url: string, extraNotes?: string, onProgress?: (step: string) => void) => Promise<void>;
   onDevelopDocument?: (instruction: string) => Promise<void>;
   onViewBacktestOnChart?: (symbol: string, timeframe: Timeframe) => void;
+  onViewExecutionLog?: () => void;
   onWatchLiveReplay?: () => void;
   onResumeWorkflow?: (runId: string, fromStage?: AgentStageNumber) => Promise<void>;
   onCancelWorkflow?: (runId: string) => Promise<void>;
@@ -81,6 +82,7 @@ export function AiChatPanel({
   onQuickUploadYouTube,
   onDevelopDocument,
   onViewBacktestOnChart,
+  onViewExecutionLog,
   onWatchLiveReplay,
   onResumeWorkflow,
   onRunDeepDive,
@@ -804,15 +806,24 @@ export function AiChatPanel({
                             HTF: {bs.htfDataStatus.detail}
                           </div>
                         )}
-                        {(onViewBacktestOnChart || onWatchLiveReplay) && (
-                          <div className="flex items-center gap-1.5 mt-1">
+                        {(onViewBacktestOnChart || onWatchLiveReplay || onViewExecutionLog) && (
+                          <div className="flex flex-wrap items-center gap-1.5 mt-1">
                             {onWatchLiveReplay && (
                               <button
                                 type="button"
                                 onClick={onWatchLiveReplay}
-                                className="flex-1 py-1.5 rounded bg-[#089981] hover:bg-[#07806c] text-white text-[11px] font-medium transition-colors"
+                                className="flex-1 min-w-[100px] py-1.5 px-2 rounded bg-[#089981] hover:bg-[#07806c] text-white text-[11px] font-medium transition-colors"
                               >
                                 Watch Live Replay
+                              </button>
+                            )}
+                            {onViewExecutionLog && (
+                              <button
+                                type="button"
+                                onClick={onViewExecutionLog}
+                                className="flex-1 min-w-[100px] py-1.5 px-2 rounded border border-[#2962FF]/50 bg-white dark:bg-[#1E222D] hover:bg-[#2962FF]/10 text-[#2962FF] text-[11px] font-medium transition-colors"
+                              >
+                                Execution Log
                               </button>
                             )}
                             {onViewBacktestOnChart && (
@@ -821,7 +832,7 @@ export function AiChatPanel({
                                 onClick={() =>
                                   onViewBacktestOnChart(bs.symbol, bs.timeframe)
                                 }
-                                className="flex-1 py-1.5 rounded bg-[#2962FF] hover:bg-[#1E53E5] text-white text-[11px] font-medium transition-colors"
+                                className="flex-1 min-w-[96px] py-1.5 px-2 rounded bg-[#2962FF] hover:bg-[#1E53E5] text-white text-[11px] font-medium transition-colors"
                               >
                                 Inspect Trades
                               </button>

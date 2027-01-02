@@ -9,6 +9,7 @@ import {
   colorWithAlpha,
   extractStyleDefaultsFromDrawing,
   getBuiltInToolDefaults,
+  getEffectiveToolDefaults,
   resetToolDefaults,
   resolvePositionMetrics,
   saveToolDefaults,
@@ -77,7 +78,7 @@ export function DrawingSettingsModal({
       setDraft(null);
       return;
     }
-    const defaults = getBuiltInToolDefaults(drawing.tool, darkMode);
+    const defaults = getEffectiveToolDefaults(drawing.tool, darkMode);
     const hydrated: ChartDrawing = {
       ...defaults,
       ...drawing,
@@ -1276,7 +1277,17 @@ export function DrawingSettingsModal({
             </button>
             <button
               type="button"
-              onClick={onClose}
+              onClick={() => {
+                // Persist position tool customization automatically on OK so colors, opacity,
+                // labels, typography, borders, and visibility survive strategy switches, refreshes,
+                // timeframe changes, backtesting sessions, and newly executed positions.
+                if (draft.tool === 'long_pos' || draft.tool === 'short_pos') {
+                  const styleDefaults = extractStyleDefaultsFromDrawing(draft);
+                  saveToolDefaults('long_pos', styleDefaults);
+                  saveToolDefaults('short_pos', styleDefaults);
+                }
+                onClose();
+              }}
               className="px-4 py-1.5 rounded-[6px] bg-[#131722] dark:bg-[#2962FF] hover:opacity-90 text-white text-[13px] font-medium cursor-pointer"
             >
               Ok

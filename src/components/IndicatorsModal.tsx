@@ -10,6 +10,7 @@ import {
   FileText,
   Layers,
   Search,
+  Settings,
   Settings2,
   SlidersHorizontal,
   Sparkles,

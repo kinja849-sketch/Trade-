@@ -1,6 +1,11 @@
 import { AreaSeries, ColorType, createChart, type UTCTimestamp } from 'lightweight-charts';
-import { CheckCircle2, Loader2, Play, ShieldAlert, TrendingUp } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { Check, CheckCircle2, ChevronDown, ChevronRight, Copy, Download, FileText, Loader2, Play, ShieldAlert, TrendingUp } from 'lucide-react';
+import { Fragment, useEffect, useRef, useState } from 'react';
+import {
+  buildExecutionLogFilename,
+  downloadExecutionLogFile,
+  formatBacktestExecutionLog,
+} from '../lib/backtestLogFormatter';
 import {
   TIMEFRAME_GROUPS,
   type BacktestLifecycleState,
@@ -11,9 +16,10 @@ import {
   type TradingViewSymbolMeta,
 } from '../types/trading';
 
-export type BacktestRangePreset = '2M' | '6M' | '1Y' | '2Y' | '3Y' | '5Y' | 'ALL' | 'CUSTOM';
+export type BacktestRangePreset = '1M' | '2M' | '6M' | '1Y' | '2Y' | '3Y' | '5Y' | 'ALL' | 'CUSTOM';
 
 const BACKTEST_RANGE_PRESETS: Array<{ id: Exclude<BacktestRangePreset, 'CUSTOM'>; label: string }> = [
+  { id: '1M', label: '1M' },
   { id: '2M', label: '2M' },
   { id: '6M', label: '6M' },
   { id: '1Y', label: '1Y' },
@@ -30,7 +36,8 @@ export function computeBacktestPresetDates(
   if (preset === 'ALL') return { startDate: '', endDate: '' };
   const end = new Date(Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), nowDate.getUTCDate()));
   const start = new Date(end.getTime());
-  if (preset === '2M') start.setUTCMonth(start.getUTCMonth() - 2);
+  if (preset === '1M') start.setUTCMonth(start.getUTCMonth() - 1);
+  else if (preset === '2M') start.setUTCMonth(start.getUTCMonth() - 2);
   else if (preset === '6M') start.setUTCMonth(start.getUTCMonth() - 6);
   else if (preset === '1Y') start.setUTCFullYear(start.getUTCFullYear() - 1);
   else if (preset === '2Y') start.setUTCFullYear(start.getUTCFullYear() - 2);
@@ -120,6 +127,9 @@ export function BacktesterView({
   const [isRunning, setIsRunning] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [result, setResult] = useState<BacktestResult | null>(latestResult);
+  const [showRawExecutionLog, setShowRawExecutionLog] = useState(false);
+  const [expandedTradeId, setExpandedTradeId] = useState<string | null>(null);
+  const [logCopied, setLogCopied] = useState(false);
 
   const equityChartRef = useRef<HTMLDivElement | null>(null);
 
@@ -226,7 +236,7 @@ export function BacktesterView({
         strategy: activeStrategy,
         symbol,
         timeframe,
-        initialCapital: Math.max(100, Number(initialCapital || defaultInitialCapital)),
+        initialCapital: Math.max(10, Number(initialCapital || defaultInitialCapital)),
         enforceSessionSchedule: respectSchedule,
         riskPerTradePct: defaultRiskPerTradePct,
         configSourceOfTruth: capitalCustomized ? 'manual_override' : 'user_profile',
@@ -383,8 +393,8 @@ export function BacktesterView({
           </div>
           <input
             type="number"
-            min={100}
-            step={100}
+            min={10}
+            step={10}
             value={initialCapital}
             onChange={(e) => {
               setCapitalCustomized(true);
@@ -766,12 +776,57 @@ export function BacktesterView({
                   </span>
                 )}
               </div>
-              <span className="text-[11px] text-slate-500 dark:text-[#787B86]">
-                Click any trade row to inspect entry on TradingView chart
-              </span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] text-slate-500 dark:text-[#787B86] mr-1">
+                  Expand any trade to inspect rule-by-rule execution log
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowRawExecutionLog((v) => !v)}
+                  className="px-2 py-1 rounded border border-slate-300 dark:border-[#363A45] text-[11px] font-medium text-slate-700 dark:text-[#D1D4DC] hover:border-[#2962FF] inline-flex items-center gap-1"
+                >
+                  <FileText className="w-3 h-3" />
+                  {showRawExecutionLog ? 'Table View' : 'View .log File'}
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(formatBacktestExecutionLog(result));
+                      setLogCopied(true);
+                      setTimeout(() => setLogCopied(false), 1800);
+                    } catch {
+                      // ignore clipboard fallback
+                    }
+                  }}
+                  className="px-2 py-1 rounded border border-slate-300 dark:border-[#363A45] text-[11px] font-medium text-slate-700 dark:text-[#D1D4DC] hover:border-[#2962FF] inline-flex items-center gap-1"
+                >
+                  {logCopied ? <Check className="w-3 h-3 text-[#089981]" /> : <Copy className="w-3 h-3" />}
+                  {logCopied ? 'Copied' : 'Copy Log'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    downloadExecutionLogFile(
+                      buildExecutionLogFilename('backtest-log', result.symbol, result.timeframe),
+                      formatBacktestExecutionLog(result),
+                    )
+                  }
+                  className="px-2.5 py-1 rounded bg-[#2962FF] hover:bg-[#1E53E5] text-white text-[11px] font-medium inline-flex items-center gap-1"
+                >
+                  <Download className="w-3 h-3" />
+                  Download .log
+                </button>
+              </div>
             </div>
 
-            {result.trades.length === 0 ? (
+            {showRawExecutionLog ? (
+              <div className="p-3 bg-slate-50 dark:bg-[#131722]">
+                <pre className="p-3 rounded border border-slate-200 dark:border-[#2A2E39] bg-white dark:bg-[#1E222D] text-[11px] leading-relaxed font-mono text-slate-800 dark:text-[#D1D4DC] whitespace-pre overflow-x-auto max-h-[420px]">
+                  {formatBacktestExecutionLog(result)}
+                </pre>
+              </div>
+            ) : result.trades.length === 0 ? (
               <div className="p-5 space-y-3 text-xs text-slate-600 dark:text-[#B2B5BE]">
                 <p>
                   {result.diagnostics?.summary ||
@@ -825,77 +880,145 @@ export function BacktesterView({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200 dark:divide-[#2A2E39] font-mono tabular-nums">
-                    {result.trades.map((t, idx) => (
-                      <tr
-                        key={t.id}
-                        title={t.comprehension?.summary || t.explanation || t.signalRule}
-                        onClick={() =>
-                          onInspectTradeOnChart(result.symbol, result.timeframe, t.entryTime, result)
-                        }
-                        className="hover:bg-slate-50 dark:hover:bg-[#262B38] cursor-pointer transition-colors"
-                      >
-                        <td className="px-3 py-2 text-slate-500 dark:text-[#787B86]">{idx + 1}</td>
-                        <td
-                          className={`px-3 py-2 font-semibold ${
-                            t.side === 'LONG' ? 'text-[#089981]' : 'text-[#F23645]'
-                          }`}
-                        >
-                          {t.side}
-                        </td>
-                        <td className="px-3 py-2 text-slate-700 dark:text-[#D1D4DC] whitespace-nowrap">
-                          {new Date(t.entryTime * 1000).toISOString().slice(0, 16).replace('T', ' ')}
-                        </td>
-                        <td className="px-3 py-2 text-right">{t.entryPrice}</td>
-                        <td className="px-3 py-2 text-right">{t.exitPrice}</td>
-                        <td className="px-3 py-2 uppercase text-slate-600 dark:text-[#B2B5BE]">
-                          {t.session.replace('_', ' ')}
-                        </td>
-                        <td className="px-3 py-2 text-slate-600 dark:text-[#B2B5BE]">
-                          {t.exitReason}
-                        </td>
-                        <td
-                          className={`px-3 py-2 text-right ${
-                            t.rMultiple >= 0 ? 'text-[#089981]' : 'text-[#F23645]'
-                          }`}
-                        >
-                          {t.rMultiple >= 0 ? `+${t.rMultiple}R` : `${t.rMultiple}R`}
-                        </td>
-                        <td
-                          className={`px-3 py-2 text-right font-semibold ${
-                            t.pnl >= 0 ? 'text-[#089981]' : 'text-[#F23645]'
-                          }`}
-                        >
-                          {t.pnl >= 0 ? `+$${t.pnl}` : `-$${Math.abs(t.pnl)}`}
-                        </td>
-                        <td className="px-3 py-2 font-sans text-[11px] whitespace-nowrap">
-                          {t.newsContext ? (
-                            <span
-                              title={t.newsContext.reasoning}
-                              className={`inline-flex items-center px-1.5 py-0.5 rounded font-medium ${
-                                t.newsContext.status === 'MACRO_TAILWIND'
-                                  ? 'bg-[#089981]/15 text-[#089981]'
-                                  : t.newsContext.status === 'MACRO_HEADWIND' || t.newsContext.status === 'MEDIUM_CAUTION'
-                                    ? 'bg-[#F59E0B]/15 text-[#B45309] dark:text-[#FBBF24]'
-                                    : 'bg-slate-100 dark:bg-[#2A2E39] text-slate-600 dark:text-[#B2B5BE]'
+                    {result.trades.map((t, idx) => {
+                      const isExpanded = expandedTradeId === t.id;
+                      const entryDt = new Date(t.entryTime * 1000).toISOString().slice(0, 16).replace('T', ' ');
+                      const exitDt = new Date(t.exitTime * 1000).toISOString().slice(0, 16).replace('T', ' ');
+                      return (
+                        <Fragment key={t.id}>
+                          <tr
+                            title={t.comprehension?.summary || t.explanation || t.signalRule}
+                            onClick={() => setExpandedTradeId(isExpanded ? null : t.id)}
+                            className="hover:bg-slate-50 dark:hover:bg-[#262B38] cursor-pointer transition-colors"
+                          >
+                            <td className="px-3 py-2 text-slate-500 dark:text-[#787B86] whitespace-nowrap">
+                              <span className="inline-flex items-center gap-1">
+                                {isExpanded ? (
+                                  <ChevronDown className="w-3.5 h-3.5" />
+                                ) : (
+                                  <ChevronRight className="w-3.5 h-3.5" />
+                                )}
+                                {idx + 1}
+                              </span>
+                            </td>
+                            <td
+                              className={`px-3 py-2 font-semibold ${
+                                t.side === 'LONG' ? 'text-[#089981]' : 'text-[#F23645]'
                               }`}
                             >
-                              {t.newsContext.status === 'MACRO_TAILWIND'
-                                ? `Tailwind (${t.newsContext.relevantCurrencies.join('/')})`
-                                : t.newsContext.status === 'MACRO_HEADWIND'
-                                  ? `Headwind (${t.newsContext.relevantCurrencies.join('/')})`
-                                  : t.newsContext.status === 'MEDIUM_CAUTION'
-                                    ? `Upcoming News`
-                                    : `Clear (${t.newsContext.relevantCurrencies.join('/')})`}
-                            </span>
-                          ) : (
-                            <span className="text-slate-400">—</span>
+                              {t.side}
+                            </td>
+                            <td className="px-3 py-2 text-slate-700 dark:text-[#D1D4DC] whitespace-nowrap">
+                              {entryDt}
+                            </td>
+                            <td className="px-3 py-2 text-right">{t.entryPrice}</td>
+                            <td className="px-3 py-2 text-right">{t.exitPrice}</td>
+                            <td className="px-3 py-2 uppercase text-slate-600 dark:text-[#B2B5BE]">
+                              {t.session.replace('_', ' ')}
+                            </td>
+                            <td className="px-3 py-2 text-slate-600 dark:text-[#B2B5BE]">
+                              {t.exitReason}
+                            </td>
+                            <td
+                              className={`px-3 py-2 text-right ${
+                                t.rMultiple >= 0 ? 'text-[#089981]' : 'text-[#F23645]'
+                              }`}
+                            >
+                              {t.rMultiple >= 0 ? `+${t.rMultiple}R` : `${t.rMultiple}R`}
+                            </td>
+                            <td
+                              className={`px-3 py-2 text-right font-semibold ${
+                                t.pnl >= 0 ? 'text-[#089981]' : 'text-[#F23645]'
+                              }`}
+                            >
+                              {t.pnl >= 0 ? `+$${t.pnl}` : `-$${Math.abs(t.pnl)}`}
+                            </td>
+                            <td className="px-3 py-2 font-sans text-[11px] whitespace-nowrap">
+                              {t.newsContext ? (
+                                <span
+                                  title={t.newsContext.reasoning}
+                                  className={`inline-flex items-center px-1.5 py-0.5 rounded font-medium ${
+                                    t.newsContext.status === 'MACRO_TAILWIND'
+                                      ? 'bg-[#089981]/15 text-[#089981]'
+                                      : t.newsContext.status === 'MACRO_HEADWIND' || t.newsContext.status === 'MEDIUM_CAUTION'
+                                        ? 'bg-[#F59E0B]/15 text-[#B45309] dark:text-[#FBBF24]'
+                                        : 'bg-slate-100 dark:bg-[#2A2E39] text-slate-600 dark:text-[#B2B5BE]'
+                                  }`}
+                                >
+                                  {t.newsContext.status === 'MACRO_TAILWIND'
+                                    ? `Tailwind (${t.newsContext.relevantCurrencies.join('/')})`
+                                    : t.newsContext.status === 'MACRO_HEADWIND'
+                                      ? `Headwind (${t.newsContext.relevantCurrencies.join('/')})`
+                                      : t.newsContext.status === 'MEDIUM_CAUTION'
+                                        ? `Upcoming News`
+                                        : `Clear (${t.newsContext.relevantCurrencies.join('/')})`}
+                                </span>
+                              ) : (
+                                <span className="text-slate-400">—</span>
+                              )}
+                            </td>
+                            <td className="px-3 py-2 font-sans text-slate-600 dark:text-[#B2B5BE] max-w-sm truncate">
+                              {t.comprehension?.summary || t.explanation || t.signalRule}
+                            </td>
+                          </tr>
+                          {isExpanded && (
+                            <tr className="bg-slate-50 dark:bg-[#131722] font-sans">
+                              <td colSpan={11} className="px-5 py-3 space-y-2 text-xs">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="font-mono text-[11px] text-slate-600 dark:text-[#B2B5BE]">
+                                    Entry: {t.entryPrice} ({entryDt} UTC) · Exit: {t.exitPrice} ({exitDt} UTC) · SL: {t.stopLoss} · TP: {t.takeProfit} · Qty: {t.quantity ?? '—'} · Risk: {t.riskAmount !== undefined ? `$${t.riskAmount.toFixed(2)}` : '—'} · Planned R:R: {t.plannedRr ? `1:${t.plannedRr}` : '—'} · HTF Bias: {(t.htfBiasAtEntry || '—').toUpperCase()}
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onInspectTradeOnChart(result.symbol, result.timeframe, t.entryTime, result);
+                                    }}
+                                    className="px-2.5 py-1 rounded bg-[#2962FF] hover:bg-[#1E53E5] text-white text-[11px] font-medium"
+                                  >
+                                    Inspect Entry on Chart
+                                  </button>
+                                </div>
+                                <div className="text-slate-800 dark:text-[#D1D4DC]">
+                                  {t.comprehension?.summary || t.explanation || t.signalRule}
+                                </div>
+                                {t.comprehension?.ruleChecks && t.comprehension.ruleChecks.length > 0 && (
+                                  <div className="space-y-1 pt-1 border-t border-slate-200 dark:border-[#2A2E39]">
+                                    <div className="text-[10.5px] font-semibold uppercase tracking-wider text-slate-500">
+                                      Rule-by-Rule Execution Audit
+                                    </div>
+                                    {t.comprehension.ruleChecks.map((rc) => (
+                                      <div key={rc.id} className="flex items-start gap-2 text-[11px]">
+                                        <span
+                                          className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold shrink-0 ${
+                                            rc.status === 'PASS'
+                                              ? 'bg-[#089981]/15 text-[#089981]'
+                                              : rc.status === 'WARN'
+                                                ? 'bg-[#F59E0B]/15 text-[#D97706]'
+                                                : 'bg-[#F23645]/15 text-[#F23645]'
+                                          }`}
+                                        >
+                                          {rc.status}
+                                        </span>
+                                        <span className="text-slate-600 dark:text-[#B2B5BE]">
+                                          <strong className="text-slate-900 dark:text-white">{rc.rule}</strong>
+                                          {rc.citation ? <span className="font-mono text-[10px] text-slate-400"> [{rc.citation}]</span> : null}: {rc.evidence}
+                                        </span>
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+                                {t.trailingUpdates && t.trailingUpdates.length > 0 && (
+                                  <div className="text-[11px] font-mono text-[#2962FF] pt-1 border-t border-slate-200 dark:border-[#2A2E39]">
+                                    Trailing SL History: {t.trailingUpdates.map((u) => `${u.previousSl}→${u.newSl} (${u.currentR}R)`).join(' · ')}
+                                  </div>
+                                )}
+                              </td>
+                            </tr>
                           )}
-                        </td>
-                        <td className="px-3 py-2 font-sans text-slate-600 dark:text-[#B2B5BE] max-w-sm truncate">
-                          {t.comprehension?.summary || t.explanation || t.signalRule}
-                        </td>
-                      </tr>
-                    ))}
+                        </Fragment>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

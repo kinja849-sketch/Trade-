@@ -79,6 +79,8 @@ interface WatchlistAlertsDockProps {
   onCloseReplayTrade?: () => void;
   aiOrderPreview?: {
     side: 'LONG' | 'SHORT';
+    orderType?: OrderType;
+    entryPrice?: string;
     stopLoss: string;
     takeProfit: string;
     riskPct: number;
@@ -161,6 +163,8 @@ export function WatchlistAlertsDock({
     if (!aiOrderPreview) return;
     setSubTab('order');
     setOrderSide(aiOrderPreview.side);
+    setOrderType(aiOrderPreview.orderType ?? 'MARKET');
+    setCustomEntry(aiOrderPreview.entryPrice ?? '');
     setOrderRiskPct(aiOrderPreview.riskPct);
     setCustomSl(aiOrderPreview.stopLoss);
     setCustomTp(aiOrderPreview.takeProfit);

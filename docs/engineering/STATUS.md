@@ -1,8 +1,76 @@
 # Project Status Ledger (`trade-me--main`)
 
-Last updated: 2026-12-30
+Last updated: 2027-01-02
 
 ## Current Task
+- **Task ID**: PHASE-P12-COMPREHENSIVE-AI-INTELLIGENCE-EXECUTION-AND-CHARTING-CORRECTION
+- **Objective**: Permanently resolve position tool rendering defects (full-width stretched green bars & overlapping execution banners), full position customization persistence across AI/manual/replay trades, excessive chart annotations (`160 Zones`, `"None"` placeholder labels, consecutive `SWEEP` clusters, overlapping right-axis tags), source-derived break-even discipline (no arbitrary thresholds), strategy library switching isolation (preventing manual indicator duplication and `trailingStop` overwrite), and post-replay artifact cleanup.
+- **Current phase/gate**: G6/G7/G9 (Production client + server build passed with 0 errors, 93/93 deterministic tests across 7 suites passed with 0 failures, live server restarted on port `3000`)
+- **Status**: `VERIFIED`
+- **Next Phase**: Visual runtime verification at `http://localhost:3000`.
+
+## Root Causes Diagnosed & Fixed (PHASE-P12)
+1. **Oversized Stretched Position Bars & Overlapping Banners (`src/components/DrawingSvgLayer.tsx`, `src/lib/drawingEngine.ts`, `src/components/DrawingSettingsModal.tsx`, `src/lib/aiTradingAgent.ts`, `src/App.tsx`, `src/components/TradingViewChart.tsx`)**:
+   - `showBanners` defaulted to `true` on all `long_pos`/`short_pos` drawings and `calcBannerW` stretched banners to `Math.max(boxW - 8, ...)` across the full chart width. Fixed to show detailed banners strictly on hover, selection, or explicit `alwaysShowStats`, sized strictly to text width and clamped inside visible plot bounds, with a crisp `BE` badge when SL moves to Break-Even.
+   - `extractStyleDefaultsFromDrawing` omitted `profitOpacity`, `stopOpacity`, `showBorders`, `entryLineColor`, `entryLineWidth`, `entryLineStyle`, `labelTextColor`, `labelFontSize`, and `alwaysShowStats`, while AI-created positions ignored saved defaults. Added full field persistence, automatic save on modal `Ok`, and `applySavedPositionStyleDefaults` across all manual, AI, replay, and backtest position renderings.
+   - Removed duplicate `rect` / `horizontal` context drawings from `aiTradingAgent.ts` `recommendedDrawings` that overlapped `projectedZones`.
+2. **Excessive Chart Annotations, `"None"` Labels & `SWEEP` Clustering (`src/components/TradingViewChart.tsx`, `src/lib/marketStructureEngine.ts`)**:
+   - `getVisualStyleOverride` accepted placeholder strings (`"None"`, `"N/A"`, `"null"`) as literal box labels; now sanitized back to canonical zone labels.
+   - Changed `mtfLayers.historicalZones` default to `false` (still toggleable via `Hist`), lowered primary chart zone caps from `45/220` to `8/20`, deduplicated consecutive `SWEEP` markers (requiring meaningful wick rejection + cooldown and external-only default), and deduplicated right-axis price tags within `0.12%` to prevent overlapping labels.
+3. **Source-Derived Break-Even & Strategy Library Isolation (`src/lib/aiTradingAgent.ts`, `src/App.tsx`)**:
+   - Removed arbitrary default Break-Even fallback in `inferStrategyTrailingStopConfig` and `App.tsx`; break-even now activates only when explicitly stipulated by the strategy (parsing explicit R:R triggers) or manually enabled by the user.
+   - Fixed `useEffect([activeStrategy?.id])` race condition overwriting `savedChartConfig.trailingStop` and fixed `handleSwitchActiveStrategy` to snapshot only `strat-ind-*` indicators so manual user indicators are never duplicated or leaked across strategies.
+   - Extended `cleanupTemporaryBacktestAndReplayArtifacts` to remove all temporary `ai-pos-*`, `ai-replay-*`, and `*-ctx-*` drawings after replay concludes while preserving manual drawings and `backtestHistory`.
+
+## Previous Task (PHASE-P11)
+- **Task ID**: PHASE-P11-FULL-HISTORY-CHART-INDICATOR-PER-STRATEGY-PERSISTENCE-USER-BACKTEST-AND-BREAKEVEN
+- **Objective**: Guarantee strategy indicators automatically reflect on the main chart across both past historical data and current prices (fixing cloud-sync overwrite wiping `activeStrategy`, zone/BOS starvation, and off-screen-left clipping), persist & restore per-strategy indicators/rules/configs when switching strategies, enforce user-dictated backtesting parameters (lookback, timeframe, starting balance) with Top-Down lower-timeframe replay execution, and add AI Auto Break-Even trade management.
+- **Current phase/gate**: G6/G7/G9 (Production client + server build, 45/45 deterministic tests across 6 suites passed with 0 failures, live server restarted cleanly on port `3000`)
+- **Status**: `VERIFIED`
+- **Next Phase**: Ready for user runtime walkthrough at `http://localhost:3000`.
+
+## Previous Task (PHASE-P10)
+- **Task ID**: PHASE-P10-TOPDOWN-PENDING-ORDERS-AND-TIMEFRAME-NAVIGATION
+- **Objective**: Fix AI position direction & order type (place Pending Limit Orders `BUY LIMIT` / `SELL LIMIT` at fresh Demand/Supply zones instead of off-price market/short fills), grant the AI full-chart visibility across all timeframes, enable bidirectional timeframe navigation (`1W <-> 1D <-> 4H <-> 1H <-> 15m`) during Replay, Buy/Sell execution, and Chat, and enforce faithful Top-Down Analysis citing the uploaded video/document rules.
+- **Current phase/gate**: G6/G7/G9 (Production client + server build, 5/5 targeted new tests + 34/34 core regression tests passed with 0 failures, live server restarted cleanly on port `3000`)
+- **Status**: `VERIFIED`
+- **Next Phase**: Ready for user runtime walkthrough at `http://localhost:3000`.
+
+## Root Causes Diagnosed & Fixed (PHASE-P10)
+1. **Market Executions Instead of Pending Limit Orders & False Neutral/Short Bias**: `startLiveAiReplay` and Live Auto-Trade always placed immediate `OPEN` market trades instead of `PendingOrder` (`BUY LIMIT` / `SELL LIMIT`) at fresh unmitigated Demand/Supply zones. Additionally, `analyzeSingleTimeframeStructure` required `prev.close <= lastH.price` on the pivot confirmation bar (missing BOS on strong trends and leaving `bias === 'neutral'`), and `forbidConsolidation` rejected healthy slow pullbacks into zones.
+2. **Partial Chart Blindness**: `startLiveAiReplay` sliced `replayBars` to `startIdx - 240`, `processReplayStep` and `runComprehensiveDeepDive` sliced to `.slice(-260)`, `evaluateAiAgentCausalTimeline` expired zones after `220` bars, and `displayedBars` capped Replay rendering at `450` bars (and HTF at `220`).
+3. **Broken Timeframe Navigation (`1H -> 15m` and Up/Down) During Replay & Execution**: `loadAll()` in `src/App.tsx` fetched `/api/datafeed/history` without passing `startDate` anchored before `replayTime`, causing `15m` history to miss `replayTime` and collapse to 1 candle. `startLiveAiReplay` stayed locked to a single timeframe without Top-Down walkthroughs or LTF refinement navigation.
+
+## What Was Delivered (PHASE-P10)
+1. **Top-Down Cascade & Full-Chart Structure Engine (`src/lib/marketStructureEngine.ts`, `src/lib/aiTradingAgent.ts`, `src/types/trading.ts`)**:
+   - Added `stepDownTimeframe`, `stepUpTimeframe`, `buildTopDownTimeframeCascade`, `evaluateTopDownAnalysisSnapshot`, `buildDocumentVideoRulesSummary`, and `detectPendingLimitSetupsOnBars`.
+   - Fixed BOS detection in `analyzeSingleTimeframeStructure`, expanded zone retention across the full chart (`zoneMaxAgeBars: 600`, `1200`-bar window), and added full-chart `mtfBarsByTf` support to `evaluateAiAgentCausalTimeline`, `evaluateAiAgentSignalOnBars`, and `runComprehensiveDeepDive`.
+2. **Bidirectional Timeframe Navigation & Pending Limit Orders in Replay/Auto-Trade/UI (`src/App.tsx`, `src/components/WatchlistAlertsDock.tsx`, `src/components/ReplaySimulatorBar.tsx`)**:
+   - Anchored `loadAll()` history requests to `replayTime - 45d` during active Replay so switching `1H -> 15m` or `15m -> 4H -> 1D` always preserves full real candles and open trades.
+   - Upgraded `startLiveAiReplay` to pre-load the full Top-Down cascade (`1D -> 4H -> 1H -> 15m`), run a visible Top-Down walkthrough citing video/document rules, navigate DOWN (`1H -> 15m`) to refine zones & insert `BUY LIMIT` / `SELL LIMIT` Pending Orders, fill on causal retrace, and navigate UP to verify HTF targets.
+   - Upgraded `WatchlistAlertsDock` (`aiOrderPreview` supports `orderType` + `entryPrice`) and `ReplaySimulatorBar` (live `15m | 1H | 4H | 1D` Up/Down switcher).
+3. **Backend Backtest & Workspace Control Sync (`server/backtestEngine.ts`, `server/workspaceController.ts`)**:
+   - Passed multi-timeframe `mtfBarsByTf` into `evaluateAiAgentCausalTimeline` in `backtestEngine.ts` and added relative Up/Down + spelled-out timeframe navigation (`"15-minute"`, `"step down"`, `"go up"`) to `workspaceController.ts`.
+4. **Verification Evidence**:
+   - `scripts/test-topdown-pending-and-tf-navigation.ts`: **5/5 passed, 0 failed**.
+   - Core regression suites (`test-ai-agent-backtest-replay-trailing.ts`, `test-ai-comprehension-forexfactory-replay.ts`, `test-mtf-structure-and-execution.ts`, `test-phase-p3-workspace-visual.ts`): **34/34 passed, 0 failed**.
+   - `npm run build` (client + server): passed cleanly (`0` errors).
+
+## Previous Task (PHASE-P9)
+- **Task ID**: PHASE-P9-CHAT-BACKTEST-RELIABILITY-BUDGET-PARITY-AND-EXECUTION-LOG
+- **Objective**: Fix `AI assistant request failed.` on chat backtests (eliminating 8-agent sequential LLM pipeline timeouts on Netlify/local), honor exact small budgets (`$50` instead of silently resetting to `$10,000` or clamping to `$100`), fix natural-language 1-month / history inheritance & anti-hallucination guardrails, stabilize `Auto Backtest` against live ticks, add a viewable & downloadable `.log` Trade Execution Log, and implement a collision-free dual-key Gemini failover pool (`GEMINI_API_KEY` + `GEMINI_API_KEY_FALLBACK`).
+- **Current phase/gate**: G6/G7/G9 (Production client + server build, 9/9 targeted & regression test suites passed with 0 failures including `test-gemini-key-pool.ts`, live server cleanly restarted on port `3000`, live `/api/ai/chat` 1-month `$50` backtest verified `HTTP 200` in `7.5s` with `9` trades, and live `/api/ai/health` confirmed `totalKeys: 2`, `activeSlot: "primary"`, `peakConcurrentSlots: 1`)
+- **Status**: `VERIFIED`
+- **Next Phase**: Ready for user testing at `http://localhost:3000` (and git commit/push + Netlify `GEMINI_API_KEY_FALLBACK` env var setup to deploy to `tradeing-go.netlify.app` when ready).
+
+## Root Causes Diagnosed & Fixed (PHASE-P9)
+1. **8-Agent Pipeline Timeout on Chat Backtests**: `runOrchestratedChatTurn` forced `executeSequentialWorkflowPipeline` (6 sequential Gemini calls + duplicate Stage-07 backtest) even after `processChatRequest` had already completed `runStrategyBacktest`, causing serverless timeouts on Netlify (`AI assistant request failed.`). Added a fast-path deterministic completion branch for completed `executedBacktest` results (`0` redundant LLM calls).
+2. **`$100` Minimum Capital Floor Overriding `$50` Budget**: `MIN_BACKTEST_CAPITAL = 100` in `src/lib/backtestConfig.ts` and `Math.max(100, ...)` clamps in `canonicalStrategyIR.ts`, `BacktesterView.tsx`, `App.tsx`, and `server.ts` silently discarded `$50` budgets (falling back to `$10,000` or clamping to `$100`). Lowered floor to `$10` everywhere and threaded `initialCapital` into `startLiveAiReplay` and `ChartControlAction`.
+3. **NL Date/Budget Parser & Follow-Up Context Loss**: `interpretNaturalLanguageBacktestRequest` missed `"starting one month ago"`, `"$50 budget"`, and `"practice session"`, dropped prior-turn context on short follow-ups like `"Back test."`, and Tier-A conversational turns could hallucinate `"Initializing practice session..."`. Fixed parser + history inheritance and added anti-hallucination guardrail in `server/workflowManager.ts`.
+4. **Slow / Continuously Restarting `Auto Backtest`**: `Auto Backtest` hashed live ticking candle closes (constantly aborting/restarting on ticks), ran across 17,161 raw 1H bars without a window cap, blocked on FairEconomy live HTTP sync during backtests, and scanned zones O(N²). Stabilized hash to closed bars, scoped deep intraday Auto Backtest to 6M, switched backtest Forex Factory lookup to non-blocking archive, and cached causal zone lifecycles to O(1) per lookup.
+5. **Viewable & Downloadable Trade Execution Log**: Created `src/lib/backtestLogFormatter.ts` and added an `Execution Log` sub-tab in `BottomTradingDock.tsx` (`Strategy Tester`), expandable rule-by-rule audit rows + `.log` viewer/download in `BacktesterView.tsx` (plus `1M` preset) and `ReplaySummaryModal.tsx`, and an `Execution Log` button on chat backtest cards in `AiChatPanel.tsx`.
+
+## Previous Task (PHASE-P8)
 - **Task ID**: PHASE-P8-STRICT-ZONE-COMPREHENSION-AND-TRADINGVIEW-CHART-NEWS
 - **Objective**: Eliminate blind/empty-space trade entries & unrequested trailing stops by binding every zone-strategy trade strictly to real visible Supply/Demand/OB/FVG zones and documented SL/TP exit rules from the uploaded document/YouTube video, and highlight asset-filtered High-Impact Forex Factory news directly on the chart identically to TradingView.
 - **Current phase/gate**: G6/G7/G9 (Production client + server builds, 17/17 deterministic test suites passed with 0 failures, live server restarted cleanly on port `3000`, and live Chrome DevTools runtime verification confirmed 0 console errors)

@@ -310,7 +310,7 @@ export async function runOrchestratedChatTurn(
     currentSymbol: input.symbol,
     currentTimeframe: input.timeframe,
     revisionFromStage: input.revisionFromStage,
-    forceFullPipeline: input.forceFullPipeline || Boolean(input.executedBacktest),
+    forceFullPipeline: input.forceFullPipeline,
     catalogSymbols: TRADINGVIEW_SYMBOLS,
   });
 
@@ -446,7 +446,7 @@ export async function runOrchestratedChatTurn(
     revisionFromStage:
       input.revisionFromStage ||
       (cognitivePlan.taskKind === 'METHODOLOGICAL_CORRECTION' ? cognitivePlan.targetStartStage : undefined),
-    forceFullPipeline: input.forceFullPipeline || Boolean(input.executedBacktest),
+    forceFullPipeline: input.forceFullPipeline,
   });
 
   // Focused clarification gate (Section 4): ask ONLY when essential information is genuinely missing
@@ -661,6 +661,123 @@ export async function runOrchestratedChatTurn(
           deterministicVerified: true,
         },
       ],
+      backtestResult: bt,
+    };
+  }
+
+  // Fast-path for already-completed deterministic AI backtests:
+  // Avoids launching the slow 8-agent sequential LLM compilation pipeline (which triggers 6 serial
+  // Gemini calls + a duplicate Stage-07 backtest and times out on serverless hosts like Netlify).
+  if (
+    input.executedBacktest &&
+    input.executedBacktest.status === 'COMPLETED' &&
+    !input.forceFullPipeline &&
+    !input.revisionFromStage &&
+    cognitivePlan.taskKind !== 'METHODOLOGICAL_CORRECTION'
+  ) {
+    const bt = input.executedBacktest;
+    const cfg = bt.configUsed;
+    const startCap = cfg?.initialCapital ?? bt.initialCapital;
+    const riskPct = cfg?.riskPerTradePct ?? input.settings.riskPerTradePct ?? 1;
+    const cfgText = cfg
+      ? `Budget: $${startCap.toLocaleString()} -> $${bt.finalEquity.toLocaleString()} (${riskPct}% risk/trade, sessions ${cfg.enforceSessionSchedule ? `enforced: ${cfg.activeSessions.join(', ')}` : 'unrestricted'}).`
+      : `Budget: $${startCap.toLocaleString()} -> $${bt.finalEquity.toLocaleString()}.`;
+    const htfText = bt.htfDataStatus ? `HTF data: ${bt.htfDataStatus.detail}` : '';
+    const coverageText = bt.requestedWindow?.coverageNote ? `Coverage: ${bt.requestedWindow.coverageNote}` : '';
+    const filterNotes = (bt.diagnostics?.rejectedEntryConditions ?? [])
+      .filter((n) => /AI Rule Guard|AI Operational/i.test(n))
+      .slice(0, 2);
+
+    const sampleTradesText =
+      bt.trades.length > 0
+        ? [
+            `Execution Log highlights (${bt.trades.length} total trade${bt.trades.length === 1 ? '' : 's'} — open Strategy Tester > Execution Log or click View Execution Log below to inspect/download the full .log file):`,
+            ...bt.trades.slice(0, 5).map((t, i) => {
+              const dt = new Date(t.entryTime * 1000).toISOString().slice(0, 16).replace('T', ' ');
+              const pnlStr = t.pnl >= 0 ? `+$${t.pnl.toFixed(2)}` : `-$${Math.abs(t.pnl).toFixed(2)}`;
+              const rrStr = t.rMultiple >= 0 ? `+${t.rMultiple}R` : `${t.rMultiple}R`;
+              return `Trade #${i + 1}: ${t.side} @ ${t.entryPrice} (${dt} UTC) -> Exit ${t.exitPrice} via ${t.exitReason} (${rrStr}, ${pnlStr})${t.zoneLabel ? ` | Zone: ${t.zoneLabel}` : ''}.`;
+            }),
+            bt.trades.length > 5 ? `...plus ${bt.trades.length - 5} more trade(s) in the Execution Log.` : '',
+          ]
+            .filter(Boolean)
+            .join('\n')
+        : '';
+
+    const headline =
+      bt.totalTrades > 0
+        ? `Backtest completed (${bt.windowStart} to ${bt.windowEnd}) for "${bt.strategyName}" on ${bt.symbol} (${bt.timeframe.toUpperCase()}) across ${bt.barsEvaluated ?? 0} bars: ${bt.totalTrades} trade(s) (${bt.winningTrades}W/${bt.losingTrades}L), ${bt.winRate}% win rate, ${bt.totalReturnPct >= 0 ? '+' : ''}${bt.totalReturnPct}% return, profit factor ${bt.profitFactor}, max drawdown ${bt.maxDrawdownPct}%.`
+        : `Backtest evaluated ${bt.barsEvaluated ?? 0} bars (${bt.windowStart} to ${bt.windowEnd}) for "${bt.strategyName}" on ${bt.symbol} (${bt.timeframe.toUpperCase()}) with 0 valid trades. ${bt.diagnostics?.summary || bt.verdictReason}`;
+
+    const replyParts = [
+      headline,
+      [cfgText, htfText, coverageText].filter(Boolean).join(' '),
+      filterNotes.length > 0 ? filterNotes.join(' ') : '',
+      sampleTradesText,
+    ].filter(Boolean);
+
+    const nowIso = new Date().toISOString();
+    const reply = sanitizePlainText(replyParts.join('\n\n'));
+    const fastBtRun: WorkflowRun = {
+      id: input.idempotencyKey || `wf-bt-fast-${Date.now()}`,
+      ownerId: input.ownerId || 'guest',
+      idempotencyKey: input.idempotencyKey || `wf-bt-fast-${Date.now()}`,
+      intentTier: 'FULL_STRATEGY_PIPELINE',
+      intentReason: 'Deterministic AI strategy backtest completed directly without redundant 8-stage LLM recompilation.',
+      status: 'COMPLETED',
+      currentStage: '08',
+      targetStartStage: '07',
+      completedStages: ['07', '08'],
+      strategyId: bt.strategyId,
+      strategyVersion: bt.strategyVersion,
+      symbol: bt.symbol,
+      timeframe: bt.timeframe,
+      cancelRequested: false,
+      artifactFingerprints: {
+        specFingerprint: bt.specFingerprint,
+        codeFingerprint: bt.codeFingerprint,
+        datasetHash: bt.datasetHash,
+      },
+      totalDurationMs: 0,
+      totalTokens: { promptTokens: 0, outputTokens: 0, thoughtTokens: 0, totalTokens: 0, estimated: false },
+      agentInvocations: [],
+      finalReply: reply,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const agentTrace: AgentTraceStep[] = [
+      {
+        agent: 'backtest_parity',
+        agentLabel: 'Autonomous Backtest Engine',
+        status: 'completed',
+        finding: sanitizePlainText(
+          `Evaluated ${bt.barsEvaluated ?? 0} bars (${bt.windowStart} to ${bt.windowEnd}) with $${startCap.toLocaleString()} budget and ${riskPct}% risk/trade -> ${bt.totalTrades} trade(s), ${bt.winRate}% win rate, ${bt.totalReturnPct >= 0 ? '+' : ''}${bt.totalReturnPct}% return.`,
+        ),
+        confidence: 'high',
+        deterministicVerified: true,
+      },
+      {
+        agent: 'analytical_market',
+        agentLabel: 'Strategy Rule & Forex Factory Guard',
+        status: 'completed',
+        finding: sanitizePlainText(
+          filterNotes[0] ||
+            bt.diagnostics?.summary ||
+            `Verified causal market structure, zone validity, and Forex Factory macro news guardrails.`,
+        ),
+        confidence: 'high',
+        deterministicVerified: true,
+      },
+    ];
+
+    return {
+      reply,
+      intentTier: fastBtRun.intentTier,
+      cognitivePlan,
+      memoryContext,
+      workflowRun: fastBtRun,
+      agentTrace,
       backtestResult: bt,
     };
   }

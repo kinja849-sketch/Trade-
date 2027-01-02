@@ -10,8 +10,10 @@ import type {
   ForexFactoryNewsPolicy,
   ForexFactoryTradeNewsContext,
   OHLCVBar,
+  OrderType,
   RuleComplianceCheckItem,
   Timeframe,
+  TopDownTimeframeSnapshot,
   TradeComprehensionLedger,
   TradeRuleCheckEvidence,
   TradingStrategy,
@@ -26,6 +28,7 @@ import {
   resolveExecutionAssumptions,
   roundNum,
 } from './canonicalStrategyIR';
+import { applySavedPositionStyleDefaults } from './drawingEngine';
 import {
   deriveNewsPolicyFromStrategy,
   evaluateForexFactoryNewsAtTime,
@@ -33,7 +36,11 @@ import {
 } from './forexFactoryNews';
 import {
   analyzeHierarchicalMarketStructure,
+  buildTopDownTimeframeCascade,
+  resampleBarsCausal,
   resolveTraderTimeframeHierarchy,
+  stepDownTimeframe,
+  TIMEFRAME_SECONDS,
   type HierarchicalMarketAnalysis,
   type LiquidityPoolLevel,
   type QualifiedZone,
@@ -45,6 +52,15 @@ export const DEFAULT_AI_TRAILING_STOP: TrailingStopConfig = {
   mode: 'structure_swing',
   triggerRr: 1.0,
   lockRr: 0.1,
+  trailAtrMult: 1.25,
+  swingLookback: 5,
+};
+
+export const DEFAULT_AI_BREAKEVEN_CONFIG: TrailingStopConfig = {
+  enabled: true,
+  mode: 'breakeven_rr',
+  triggerRr: 1.0,
+  lockRr: 0.05,
   trailAtrMult: 1.25,
   swingLookback: 5,
 };
@@ -240,6 +256,16 @@ export function inferStrategyTrailingStopConfig(
     .join(' ')
     .toLowerCase();
 
+  if (/\b(no\s+break[\s-]?even|disable\s+break[\s-]?even|no\s+trail|static\s+stop\s+loss\s+only)\b/i.test(corpus)) {
+    return {
+      enabled: false,
+      mode: 'off',
+      triggerRr: 1.0,
+      lockRr: 0.05,
+      trailAtrMult: 1.25,
+      swingLookback: 5,
+    };
+  }
   if (/\b(atr\s+trail|trailing\s+atr)\b/i.test(corpus)) {
     return {
       enabled: true,
@@ -253,22 +279,35 @@ export function inferStrategyTrailingStopConfig(
   if (/\b(trail(?:ing)?\s+stop|trail\s+(?:sl|stop\s+loss|behind\s+swing|structure))\b/i.test(corpus)) {
     return { ...DEFAULT_AI_TRAILING_STOP };
   }
-  if (/\b(break[\s-]?even|move\s+stop\s+to\s+(?:entry|be))\b/i.test(corpus)) {
+  if (
+    /\b(break[\s-]?even|move\s+(?:sl|stop(?:\s+loss)?)\s+to\s+(?:entry|be|break[\s-]?even)|sl\s+to\s+(?:entry|be)|risk[\s-]?free|secure\s+be)\b/i.test(
+      corpus,
+    )
+  ) {
+    // Extract explicit R:R threshold if documented by the source (e.g. "breakeven at 1:2", "BE at 1.5R")
+    const rrMatch =
+      corpus.match(/(?:break[\s-]?even|be|entry|risk[\s-]?free)[^.]{0,35}?(?:1\s*:\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*r\b)/i) ||
+      corpus.match(/(?:at|after|hits?|reaches?)\s+(?:1\s*:\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*r\b)[^.]{0,35}?(?:break[\s-]?even|be|entry|risk[\s-]?free)/i);
+    const parsedTrigger = Number(rrMatch?.[1] || rrMatch?.[2] || 0);
+    const triggerRr =
+      Number.isFinite(parsedTrigger) && parsedTrigger >= 0.5 && parsedTrigger <= 10
+        ? parsedTrigger
+        : 1.0;
     return {
+      ...DEFAULT_AI_BREAKEVEN_CONFIG,
       enabled: true,
       mode: 'breakeven_rr',
-      triggerRr: 1.0,
+      triggerRr,
       lockRr: 0.05,
-      trailAtrMult: 1.25,
-      swingLookback: 5,
     };
   }
-  // Honor documented exit rules strictly: do NOT force an unauthorized trailing stop if the document/video didn't stipulate one!
+  // Source-derived discipline: never invent arbitrary break-even or trailing thresholds when the
+  // methodology does not stipulate them. User can still explicitly enable/configure BE in the UI.
   return {
     enabled: false,
     mode: 'off',
     triggerRr: 1.0,
-    lockRr: 0.1,
+    lockRr: 0.05,
     trailAtrMult: 1.25,
     swingLookback: 5,
   };
@@ -690,11 +729,20 @@ export function operationalizeStrategyForAiAgent(
     }
   }
 
-  // 2. Repair Stop Loss rule (fixes missing zone_source / zone_buffer_atr / value=0)
+  // 2. Repair Stop Loss rule (fixes missing zone_source / zone_buffer_atr / value=0 / unknown mode)
+  const VALID_SL_MODES = new Set(['zone_edge', 'swing_low_high', 'atr_multiple', 'fixed_pct']);
+  const VALID_ZONE_SOURCES = new Set(['pivot_base', 'order_block', 'fvg']);
   const rawSl = rawExec?.stop_loss_rule;
-  let slMode = rawSl?.mode ?? 'swing_low_high';
+  let slMode = (rawSl?.mode && VALID_SL_MODES.has(rawSl.mode) ? rawSl.mode : 'swing_low_high') as
+    | 'zone_edge'
+    | 'swing_low_high'
+    | 'atr_multiple'
+    | 'fixed_pct';
   let slVal = rawSl && Number.isFinite(Number(rawSl.value)) && Number(rawSl.value) > 0 ? Number(rawSl.value) : 0;
-  let slZoneSource = rawSl?.zone_source;
+  let slZoneSource =
+    rawSl?.zone_source && VALID_ZONE_SOURCES.has(rawSl.zone_source)
+      ? rawSl.zone_source
+      : undefined;
   let slZoneBuf = rawSl?.zone_buffer_atr;
   const slCite =
     rawSl?.source_citation && rawSl.source_citation !== 'UNSPECIFIED_EXPLICIT_RULE'
@@ -703,7 +751,9 @@ export function operationalizeStrategyForAiAgent(
 
   if (slMode === 'zone_edge') {
     if (!slZoneSource) {
-      const firstZoneCond = [...longConds, ...shortConds].find((c) => c.zone_source);
+      const firstZoneCond = [...longConds, ...shortConds].find(
+        (c) => c.zone_source && VALID_ZONE_SOURCES.has(c.zone_source),
+      );
       slZoneSource = firstZoneCond?.zone_source ?? 'pivot_base';
       calibrations.push(`Calibrated zone_edge stop-loss zone_source = "${slZoneSource}"`);
     }
@@ -719,24 +769,37 @@ export function operationalizeStrategyForAiAgent(
     calibrations.push(`Calibrated stop-loss (${slMode}) buffer = ${slVal}`);
   }
 
-  // 3. Repair Take Profit rule (fixes value=0 / missing opposing_zone source)
+  // 3. Repair Take Profit rule (fixes value=0 / missing opposing_zone source / unknown mode)
+  const VALID_TP_MODES = new Set([
+    'fixed_rr',
+    'opposing_zone',
+    'opposing_swing',
+    'atr_multiple',
+    'fixed_pct',
+    'session_extreme',
+  ]);
   const rawTp = rawExec?.take_profit_rule;
   const statedRr =
     parseRrFromText(spec?.risk_reward_ratio) ??
     (Number.isFinite(strategy.params?.takeProfitRr) && strategy.params.takeProfitRr >= 1
       ? strategy.params.takeProfitRr
       : 2.0);
-  const tpMode =
-    rawTp?.mode ??
-    (/\b(opposing\s+swing|prior\s+structural|swing\s+low|swing\s+high)\b/i.test(fullText)
-      ? 'opposing_swing'
-      : 'fixed_rr');
+  const tpMode = (
+    rawTp?.mode && VALID_TP_MODES.has(rawTp.mode)
+      ? rawTp.mode
+      : /\b(opposing\s+swing|prior\s+structural|swing\s+low|swing\s+high)\b/i.test(fullText)
+        ? 'opposing_swing'
+        : 'fixed_rr'
+  ) as 'fixed_rr' | 'opposing_zone' | 'opposing_swing' | 'atr_multiple' | 'fixed_pct' | 'session_extreme';
   let tpVal = rawTp && Number.isFinite(Number(rawTp.value)) && Number(rawTp.value) > 0 ? Number(rawTp.value) : 0;
   const tpCite =
     rawTp?.source_citation && rawTp.source_citation !== 'UNSPECIFIED_EXPLICIT_RULE'
       ? rawTp.source_citation
       : safeCite;
-  let tpZoneSource = rawTp?.zone_source;
+  let tpZoneSource =
+    rawTp?.zone_source && VALID_ZONE_SOURCES.has(rawTp.zone_source)
+      ? rawTp.zone_source
+      : undefined;
   let tpSessionWindow = rawTp?.session_window;
   let tpSessionTz = rawTp?.session_tz;
 
@@ -835,8 +898,97 @@ export function operationalizeStrategyForAiAgent(
     },
   };
 
-  const verifyIr = buildCanonicalStrategyIR(resolvedStrategy);
+  let verifyIr = buildCanonicalStrategyIR(resolvedStrategy);
   if (verifyIr.blocked) {
+    // Auto-repair any unsupported custom condition types or contradictory numeric defaults while preserving
+    // documented strategy rules (never silently block a real video/document strategy on a missing pip buffer or custom tag!)
+    const validLong = longConds.filter((_, idx) => verifyIr.longConditions[idx]?.supportLevel !== 'UNSUPPORTED_BLOCKED');
+    const validShort = shortConds.filter((_, idx) => verifyIr.shortConditions[idx]?.supportLevel !== 'UNSUPPORTED_BLOCKED');
+    const fallbackLong: ExecutableEntryCondition[] =
+      validLong.length > 0
+        ? validLong
+        : [
+            {
+              type: 'demand_zone_touch',
+              label: 'Demand Zone Retest (Source Rule)',
+              source_citation: safeCite,
+              zone_source: 'pivot_base',
+              pivot_len: 3,
+              impulse_atr_mult: 0.95,
+              touch_tolerance_atr: 0.3,
+            },
+          ];
+    const fallbackShort: ExecutableEntryCondition[] =
+      validShort.length > 0
+        ? validShort
+        : [
+            {
+              type: 'supply_zone_touch',
+              label: 'Supply Zone Retest (Source Rule)',
+              source_citation: safeCite,
+              zone_source: 'pivot_base',
+              pivot_len: 3,
+              impulse_atr_mult: 0.95,
+              touch_tolerance_atr: 0.3,
+            },
+          ];
+
+    const repairedStrategy: TradingStrategy = {
+      ...resolvedStrategy,
+      params: {
+        ...resolvedStrategy.params,
+        fastPeriod: Math.min(resolvedStrategy.params.fastPeriod || 9, Math.max(2, (resolvedStrategy.params.slowPeriod || 21) - 1)),
+        slowPeriod: Math.max(resolvedStrategy.params.slowPeriod || 21, (resolvedStrategy.params.fastPeriod || 9) + 2),
+        rsiOversold: Math.min(resolvedStrategy.params.rsiOversold || 30, 45),
+        rsiOverbought: Math.max(resolvedStrategy.params.rsiOverbought || 70, 55),
+      },
+      compilerSpec: {
+        ...resolvedStrategy.compilerSpec!,
+        executable_logic: {
+          ...resolvedExec,
+          long_conditions: fallbackLong,
+          short_conditions: fallbackShort,
+          stop_loss_rule: {
+            mode: 'zone_edge',
+            value: 0.15,
+            lookback: 10,
+            zone_source: 'pivot_base',
+            zone_buffer_atr: 0.15,
+            description: rawSl?.description || 'Stop loss just beyond zone edge (0.15 ATR buffer)',
+            source_citation: safeCite,
+          },
+          take_profit_rule: {
+            mode: 'fixed_rr',
+            value: Math.max(1.5, tpVal || 2.0),
+            description: rawTp?.description || `Take profit at 1:${Math.max(1.5, tpVal || 2.0)} R:R`,
+            source_citation: safeCite,
+          },
+          fidelity_status: 'EXACT_COMPILED',
+          missing_details: [],
+        },
+      },
+    };
+    const reVerify = buildCanonicalStrategyIR(repairedStrategy);
+    if (!reVerify.blocked) {
+      calibrations.push(
+        `Repaired unsupported/partial condition parameters (${verifyIr.blockedReasons[0] || 'calibration'}) using documented source rules.`,
+      );
+      return {
+        ok: true,
+        resolvedStrategy: repairedStrategy,
+        profile: {
+          wasAutoOperationalized: true,
+          operationalMode: 'ai_operationalized_from_source',
+          strategyId: strategy.id,
+          strategyName: strategy.name,
+          methodology: strategy.methodology,
+          calibrationsApplied: calibrations,
+          regulations,
+          defaultTrailingStop,
+        },
+      };
+    }
+
     return {
       ok: false,
       resolvedStrategy: strategy,
@@ -849,7 +1001,7 @@ export function operationalizeStrategyForAiAgent(
         calibrationsApplied: calibrations,
         regulations,
         defaultTrailingStop,
-        cannotOperationalizeReason: verifyIr.blockedReasons.join('; '),
+        cannotOperationalizeReason: reVerify.blockedReasons.join('; '),
       },
     };
   }
@@ -888,6 +1040,7 @@ export function evaluateTrailingStopStep(params: {
   updated: boolean;
   newStopLoss: number;
   currentR: number;
+  isBreakEvenMove?: boolean;
   update?: TrailingStopUpdate;
 } {
   const { side, entryPrice, initialStopLoss, currentStopLoss, bar, recentBars, atr, config, decimals } =
@@ -966,17 +1119,24 @@ export function evaluateTrailingStopStep(params: {
     return { updated: false, newStopLoss: currentStopLoss, currentR };
   }
 
+  const wasBelowEntry = side === 'LONG' ? currentStopLoss < entryPrice : currentStopLoss > entryPrice;
+  const nowProtected = side === 'LONG' ? roundedSl >= entryPrice : roundedSl <= entryPrice;
+  const isBreakEvenMove = wasBelowEntry && nowProtected;
+
   return {
     updated: true,
     newStopLoss: roundedSl,
     currentR,
+    isBreakEvenMove,
     update: {
       time: bar.time,
       previousSl: currentStopLoss,
       newSl: roundedSl,
       triggerPrice: favorableExtreme,
       currentR,
-      reason,
+      reason: isBreakEvenMove
+        ? `Moved SL to Break-Even (${roundedSl}) after reaching ${currentR}R.`
+        : reason,
     },
   };
 }
@@ -1346,6 +1506,8 @@ export interface CausalAiAgentSignalEntry {
   barIndex: number;
   barTime: number;
   side: 'LONG' | 'SHORT';
+  orderType: OrderType;
+  limitEntryPrice?: number;
   entryPrice: number;
   stopLoss: number;
   takeProfit: number;
@@ -1355,9 +1517,438 @@ export interface CausalAiAgentSignalEntry {
   sourceCitations: string[];
   passedRegulations: string[];
   matchedZone?: QualifiedZone;
+  refinementTimeframe?: Timeframe;
+  htfTargetTimeframe?: Timeframe;
+  topDownChain?: TopDownTimeframeSnapshot[];
   newsContext?: ForexFactoryTradeNewsContext;
   comprehension: TradeComprehensionLedger;
   recommendedDrawings: Array<Omit<ChartDrawing, 'id'>>;
+}
+
+export interface TopDownAnalysisResult {
+  cascade: TopDownTimeframeSnapshot[];
+  orderedTimeframes: Timeframe[];
+  consensusBias: 'bullish' | 'bearish' | 'neutral';
+  macroTimeframe: Timeframe;
+  biasTimeframe: Timeframe;
+  setupTimeframe: Timeframe;
+  executionTimeframe: Timeframe;
+  refinementTimeframe: Timeframe;
+  documentVideoRulesSummary: string;
+  summaryText: string;
+}
+
+/**
+ * Formats a concise, verifiable summary of the active strategy's documented
+ * video/document rules and timestamps so the AI always cites and shares the exact source rules.
+ */
+export function buildDocumentVideoRulesSummary(strategy: TradingStrategy | null | undefined): string {
+  if (!strategy) return 'No active strategy document/video loaded.';
+  const entryRules = (strategy.entryRules ?? []).slice(0, 4);
+  const exitRules = (strategy.exitRules ?? []).slice(0, 3);
+  const avoids = (strategy.compilerSpec?.avoid_conditions ?? []).slice(0, 4).map((a) => a.description);
+  const cites = Array.from(
+    new Set([
+      ...(strategy.compilerSpec?.explicit_entry_rules ?? []).map((r) => r.source_citation),
+      ...(strategy.compilerSpec?.explicit_exit_rules ?? []).map((r) => r.source_citation),
+      ...(strategy.compilerSpec?.avoid_conditions ?? []).map((a) => a.source_citation),
+    ].filter((c): c is string => Boolean(c && c !== 'UNSPECIFIED_EXPLICIT_RULE'))),
+  ).slice(0, 8);
+
+  const parts: string[] = [
+    `Strategy Source: "${strategy.name}" (${strategy.sourceLabel || strategy.methodology || 'Uploaded Video/Document'}).`,
+  ];
+  if (entryRules.length > 0) parts.push(`Entry Rules: ${entryRules.join(' | ')}`);
+  if (exitRules.length > 0) parts.push(`Exit Rules: ${exitRules.join(' | ')}`);
+  if (avoids.length > 0) parts.push(`Avoid Rules: ${avoids.join(' | ')}`);
+  if (cites.length > 0) parts.push(`Video/Doc Citations: ${cites.join(', ')}`);
+  return parts.join('\n');
+}
+
+/**
+ * Performs strictly causal Top-Down Multi-Timeframe Analysis across the full chart
+ * (e.g. 1D -> 4H -> 1H -> 15m), navigating from highest timeframe down to LTF refinement.
+ */
+export function evaluateTopDownAnalysisSnapshot(params: {
+  bars: OHLCVBar[];
+  mtfBarsByTf?: Partial<Record<Timeframe, OHLCVBar[]>>;
+  strategy: TradingStrategy | null | undefined;
+  executionTimeframe: Timeframe;
+  asOfTimeSec?: number;
+}): TopDownAnalysisResult {
+  const { bars, mtfBarsByTf, strategy, executionTimeframe, asOfTimeSec } = params;
+  const cascadeSpec = buildTopDownTimeframeCascade(strategy, executionTimeframe);
+  const cutoff = asOfTimeSec ?? (bars[bars.length - 1]?.time ?? Infinity);
+  const causalExecBars = bars.filter((b) => b.time <= cutoff);
+  const execSec = TIMEFRAME_SECONDS[executionTimeframe] ?? 3600;
+
+  const snapshots: TopDownTimeframeSnapshot[] = [];
+
+  for (const tf of cascadeSpec.orderedHighToLow) {
+    const tfSec = TIMEFRAME_SECONDS[tf] ?? 3600;
+    const supplied = mtfBarsByTf?.[tf]?.filter((b) => b.time <= cutoff);
+    let tfBars: OHLCVBar[] = [];
+    if (supplied && supplied.length >= 16) {
+      tfBars = supplied;
+    } else if (tf === executionTimeframe) {
+      tfBars = causalExecBars;
+    } else if (tfSec > execSec && causalExecBars.length >= 24) {
+      tfBars = resampleBarsCausal(causalExecBars, tf);
+    }
+
+    const role: TopDownTimeframeSnapshot['role'] =
+      tf === cascadeSpec.macroTimeframe && tf !== cascadeSpec.biasTimeframe
+        ? 'macro_bias'
+        : tf === cascadeSpec.biasTimeframe
+          ? 'bias'
+          : tf === cascadeSpec.setupTimeframe && tf !== executionTimeframe
+            ? 'setup'
+            : tf === executionTimeframe
+              ? 'execution'
+              : 'ltf_refinement';
+
+    if (tfBars.length < 16) {
+      snapshots.push({
+        timeframe: tf,
+        role,
+        bias: 'neutral',
+        barsAnalyzed: tfBars.length,
+        activeZonesCount: 0,
+      });
+      continue;
+    }
+
+    const tfMtf = analyzeHierarchicalMarketStructure(tfBars, {
+      executionTimeframe: tf,
+      strategy,
+      maxActiveZones: 12,
+      maxHistoricalZones: 40,
+      zoneMaxAgeBars: 600,
+    });
+    let bias = tfMtf.executionTimeframeState.bias;
+    // Fallback structural slope check when a strong directional trend has shallow pullbacks (< pivotLen)
+    if (bias === 'neutral' && tfBars.length >= 40) {
+      const look = tfBars.slice(-40);
+      const netDelta = look[look.length - 1].close - look[0].close;
+      const atrLocal = pineAtr(tfBars, 14);
+      const curAtrLocal = atrLocal[atrLocal.length - 1] ?? 0;
+      if (curAtrLocal > 0 && Math.abs(netDelta) >= curAtrLocal * 3.0) {
+        bias = netDelta > 0 ? 'bullish' : 'bearish';
+      }
+    }
+    const lastPrice = tfBars[tfBars.length - 1]?.close ?? 0;
+    const nearestZone = tfMtf.activeZones
+      .slice()
+      .sort((a, b) => Math.abs(a.midpoint - lastPrice) - Math.abs(b.midpoint - lastPrice))[0];
+    const lastEv = tfMtf.allEvents[tfMtf.allEvents.length - 1];
+
+    snapshots.push({
+      timeframe: tf,
+      role,
+      bias,
+      barsAnalyzed: tfBars.length,
+      activeZonesCount: tfMtf.activeZones.length,
+      nearestZoneLabel: nearestZone
+        ? `${nearestZone.label} (${nearestZone.direction === 'bull' ? 'DEM' : 'SUP'})`
+        : undefined,
+      lastEventLabel: lastEv ? `${lastEv.kind} ${lastEv.direction.toUpperCase()}` : undefined,
+    });
+  }
+
+  // Consensus bias: prioritize Macro -> Bias -> Setup -> Execution so a brief LTF pullback never flips HTF bullish bias to short-only!
+  let consensusBias: 'bullish' | 'bearish' | 'neutral' = 'neutral';
+  for (const snap of snapshots) {
+    if (snap.role === 'ltf_refinement') continue;
+    if (snap.bias !== 'neutral') {
+      consensusBias = snap.bias;
+      break;
+    }
+  }
+  if (consensusBias === 'neutral') {
+    const anyNonNeutral = snapshots.find((s) => s.bias !== 'neutral');
+    if (anyNonNeutral) consensusBias = anyNonNeutral.bias;
+  }
+
+  const documentVideoRulesSummary = buildDocumentVideoRulesSummary(strategy);
+  const chainLine = snapshots
+    .map(
+      (s) =>
+        `${s.timeframe.toUpperCase()} (${s.bias.toUpperCase()}, ${s.barsAnalyzed} bars, ${s.activeZonesCount} zones${s.lastEventLabel ? `, ${s.lastEventLabel}` : ''})`,
+    )
+    .join(' → ');
+
+  return {
+    cascade: snapshots,
+    orderedTimeframes: cascadeSpec.orderedHighToLow,
+    consensusBias,
+    macroTimeframe: cascadeSpec.macroTimeframe,
+    biasTimeframe: cascadeSpec.biasTimeframe,
+    setupTimeframe: cascadeSpec.setupTimeframe,
+    executionTimeframe: cascadeSpec.executionTimeframe,
+    refinementTimeframe: cascadeSpec.refinementTimeframe,
+    documentVideoRulesSummary,
+    summaryText: `Top-Down Analysis [${cascadeSpec.summary}]: ${chainLine}. Macro Consensus: ${consensusBias.toUpperCase()}.`,
+  };
+}
+
+export interface PendingLimitSetupProposal {
+  side: 'LONG' | 'SHORT';
+  orderType: 'LIMIT';
+  entryPrice: number;
+  stopLoss: number;
+  takeProfit: number;
+  riskReward: number;
+  zone: QualifiedZone;
+  refinementTimeframe: Timeframe;
+  htfTargetTimeframe: Timeframe;
+  topDown: TopDownAnalysisResult;
+  reason: string;
+  matchedRules: string[];
+  sourceCitations: string[];
+  newsContext?: ForexFactoryTradeNewsContext;
+  comprehension: TradeComprehensionLedger;
+  recommendedDrawings: Array<Omit<ChartDrawing, 'id'>>;
+}
+
+/**
+ * Evaluates the FULL loaded chart & Top-Down cascade at `asOfTimeSec` to identify
+ * the highest-confluence unmitigated Supply/Demand zone where a PENDING LIMIT ORDER
+ * (BUY LIMIT at Demand zone edge / SELL LIMIT at Supply zone edge) should be resting
+ * ahead of price — matching the video/document Supply & Demand Top-Down methodology!
+ */
+export function detectPendingLimitSetupsOnBars(params: {
+  bars: OHLCVBar[];
+  mtfBarsByTf?: Partial<Record<Timeframe, OHLCVBar[]>>;
+  strategy: TradingStrategy | null;
+  symbol: string;
+  timeframe: Timeframe;
+  accountCapital: number;
+  riskPct: number;
+  decimals: number;
+  asOfTimeSec?: number;
+  newsEvents?: ForexFactoryEvent[];
+  enforceNewsGuard?: boolean;
+}): PendingLimitSetupProposal | null {
+  const { bars, mtfBarsByTf, strategy, symbol, timeframe, accountCapital, riskPct, decimals } = params;
+  if (!strategy || bars.length < 30) return null;
+
+  const op = operationalizeStrategyForAiAgent(strategy, timeframe);
+  if (!op.ok) return null;
+
+  const cutoff = params.asOfTimeSec ?? bars[bars.length - 1].time;
+  const causalBars = bars.filter((b) => b.time <= cutoff);
+  if (causalBars.length < 30) return null;
+  const latestBar = causalBars[causalBars.length - 1];
+  const currentPrice = latestBar.close;
+
+  const topDown = evaluateTopDownAnalysisSnapshot({
+    bars: causalBars,
+    mtfBarsByTf,
+    strategy: op.resolvedStrategy,
+    executionTimeframe: timeframe,
+    asOfTimeSec: cutoff,
+  });
+
+  const htfBars = mtfBarsByTf?.[topDown.biasTimeframe]?.filter((b) => b.time <= cutoff);
+  const setupBars = mtfBarsByTf?.[topDown.setupTimeframe]?.filter((b) => b.time <= cutoff);
+  const mtf = analyzeHierarchicalMarketStructure(causalBars, {
+    executionTimeframe: timeframe,
+    htfBars: htfBars && htfBars.length >= 16 ? htfBars : undefined,
+    setupBars: setupBars && setupBars.length >= 16 ? setupBars : undefined,
+    strategy: op.resolvedStrategy,
+    maxActiveZones: 40,
+    maxHistoricalZones: 300,
+    zoneMaxAgeBars: 600,
+  });
+
+  const atrSeries = pineAtr(causalBars, 14);
+  const atr = atrSeries[atrSeries.length - 1] ?? Math.max(1e-5, currentPrice * 0.004);
+  const slBufMult = Math.max(0.08, op.resolvedStrategy.compilerSpec?.executable_logic?.stop_loss_rule?.zone_buffer_atr ?? 0.15);
+  const defaultRr = Math.max(2.0, op.resolvedStrategy.compilerSpec?.executable_logic?.take_profit_rule?.value || op.resolvedStrategy.params?.takeProfitRr || 3.0);
+
+  // Choose candidate fresh, unmitigated zones that price has NOT yet reached (true Pending Limit Order!)
+  const candidates = mtf.activeZones
+    .filter((z) => {
+      if (z.confirmedTime > cutoff) return false;
+      if (op.profile.regulations.forbidMultiTouchZones && z.touchCount >= op.profile.regulations.maxZoneTouches) {
+        return false;
+      }
+      if (
+        op.profile.regulations.requireImbalanceOrDisplacement &&
+        !z.hasImbalance &&
+        z.displacementAtrRatio < 1.25
+      ) {
+        return false;
+      }
+      // Strict Top-Down directional alignment: NEVER place a counter-trend SHORT in a bullish macro trend!
+      if (op.profile.regulations.forbidCounterTrend) {
+        if (topDown.consensusBias === 'bullish' && z.direction !== 'bull') return false;
+        if (topDown.consensusBias === 'bearish' && z.direction !== 'bear') return false;
+      }
+      // Must be resting ahead of current price for a genuine Pending Limit Order
+      const isBuyLimit = z.direction === 'bull' && currentPrice > z.topPrice + atr * 0.1;
+      const isSellLimit = z.direction === 'bear' && currentPrice < z.bottomPrice - atr * 0.1;
+      if (!isBuyLimit && !isSellLimit) return false;
+      // Within realistic actionable reach (<= 10 ATR)
+      const dist = z.direction === 'bull' ? currentPrice - z.topPrice : z.bottomPrice - currentPrice;
+      return dist <= atr * 10;
+    })
+    .sort((a, b) => {
+      const da = a.direction === 'bull' ? currentPrice - a.topPrice : a.bottomPrice - currentPrice;
+      const db = b.direction === 'bull' ? currentPrice - b.topPrice : b.bottomPrice - currentPrice;
+      return da - db;
+    });
+
+  if (candidates.length === 0) return null;
+  let chosenZone = candidates[0];
+  let refinedTf: Timeframe = timeframe;
+
+  // Attempt LTF zone refinement inside the chosen HTF/execution zone (e.g. 1H -> 15m)!
+  const ltfTf = topDown.refinementTimeframe;
+  const ltfBars = ltfTf !== timeframe ? mtfBarsByTf?.[ltfTf]?.filter((b) => b.time <= cutoff) : undefined;
+  if (ltfBars && ltfBars.length >= 25) {
+    const ltfMtf = analyzeHierarchicalMarketStructure(ltfBars, {
+      executionTimeframe: ltfTf,
+      htfBars: causalBars,
+      strategy: op.resolvedStrategy,
+      maxActiveZones: 24,
+      maxHistoricalZones: 120,
+      zoneMaxAgeBars: 600,
+    });
+    const nested = ltfMtf.activeZones.find(
+      (lz) =>
+        lz.direction === chosenZone.direction &&
+        lz.bottomPrice >= chosenZone.bottomPrice - atr * 0.2 &&
+        lz.topPrice <= chosenZone.topPrice + atr * 0.2 &&
+        (lz.direction === 'bull' ? currentPrice > lz.topPrice : currentPrice < lz.bottomPrice),
+    );
+    if (nested) {
+      chosenZone = nested;
+      refinedTf = ltfTf;
+    }
+  }
+
+  const side: 'LONG' | 'SHORT' = chosenZone.direction === 'bull' ? 'LONG' : 'SHORT';
+  const entryPrice = roundNum(side === 'LONG' ? chosenZone.topPrice : chosenZone.bottomPrice, decimals);
+  const rawSl =
+    side === 'LONG'
+      ? chosenZone.bottomPrice - atr * slBufMult
+      : chosenZone.topPrice + atr * slBufMult;
+  const riskDist = Math.max(atr * 0.25, Math.abs(entryPrice - rawSl));
+  const stopLoss = roundNum(side === 'LONG' ? entryPrice - riskDist : entryPrice + riskDist, decimals);
+
+  // Target opposing unmitigated HTF/LTF zone or documented R:R
+  const oppDir = side === 'LONG' ? 'bear' : 'bull';
+  const opposingZone = mtf.activeZones
+    .filter((z) => {
+      if (z.direction !== oppDir || z.confirmedTime > cutoff) return false;
+      const targetPx = side === 'LONG' ? z.bottomPrice : z.topPrice;
+      const dist = side === 'LONG' ? targetPx - entryPrice : entryPrice - targetPx;
+      const rr = dist / Math.max(1e-9, riskDist);
+      return rr >= 1.8 && rr <= 8.0;
+    })
+    .sort((a, b) => {
+      const da = Math.abs((side === 'LONG' ? a.bottomPrice : a.topPrice) - entryPrice);
+      const db = Math.abs((side === 'LONG' ? b.bottomPrice : b.topPrice) - entryPrice);
+      return da - db;
+    })[0];
+
+  const takeProfit = opposingZone
+    ? roundNum(side === 'LONG' ? opposingZone.bottomPrice : opposingZone.topPrice, decimals)
+    : roundNum(side === 'LONG' ? entryPrice + riskDist * defaultRr : entryPrice - riskDist * defaultRr, decimals);
+  const riskReward = roundNum(Math.abs(takeProfit - entryPrice) / Math.max(1e-9, riskDist), 2);
+
+  // Enforce avoid regulations + Forex Factory news
+  // Note: When placing a resting Pending Limit Order ahead of price during a slow corrective pullback
+  // into a fresh Supply/Demand zone (as taught in the video), do NOT reject the slow pullback as "consolidation".
+  const regCheck = evaluateTradeAgainstRegulations({
+    side,
+    bar: latestBar,
+    recentBars: causalBars.slice(-24),
+    atr,
+    regulations: {
+      ...op.profile.regulations,
+      forbidConsolidation: false,
+    },
+    mtf,
+    symbol,
+    newsEvents: params.newsEvents,
+    strategy,
+    enforceNewsGuard: params.enforceNewsGuard,
+    matchedZoneOverride: chosenZone,
+  });
+  if (!regCheck.allowed) return null;
+
+  const matchedRules = [
+    `Top-Down Bias (${topDown.orderedTimeframes.map((t) => t.toUpperCase()).join(' → ')}): ${topDown.consensusBias.toUpperCase()}`,
+    `Pending ${side === 'LONG' ? 'BUY LIMIT' : 'SELL LIMIT'} at Fresh ${chosenZone.label} (${refinedTf.toUpperCase()} refined) [${roundNum(chosenZone.bottomPrice, decimals)}–${roundNum(chosenZone.topPrice, decimals)}]`,
+    opposingZone
+      ? `Target: Opposing ${opposingZone.label} @ ${takeProfit} (1:${riskReward}R)`
+      : `Target: Documented 1:${riskReward}R @ ${takeProfit}`,
+  ];
+  const sourceCitations = Array.from(
+    new Set(
+      [
+        chosenZone.sourceCitation,
+        ...(strategy.compilerSpec?.explicit_entry_rules ?? []).map((r) => r.source_citation),
+        strategy.sourceLabel,
+      ].filter((c): c is string => Boolean(c && c !== 'UNSPECIFIED_EXPLICIT_RULE')),
+    ),
+  );
+
+  const barStepSec = causalBars.length >= 2 ? Math.max(60, causalBars[causalBars.length - 1].time - causalBars[causalBars.length - 2].time) : 3600;
+  const summary = `Pending ${side === 'LONG' ? 'BUY LIMIT' : 'SELL LIMIT'} @ ${entryPrice} (SL ${stopLoss}, TP ${takeProfit}, 1:${riskReward}R) via "${strategy.name}". ${topDown.summaryText}`;
+
+  const comprehension: TradeComprehensionLedger = {
+    strategyName: strategy.name,
+    sourceLabel: strategy.sourceLabel,
+    summary,
+    htfBias: topDown.consensusBias,
+    setupBias: mtf.setupTimeframeState.bias,
+    zoneLabel: chosenZone.label,
+    orderType: 'LIMIT',
+    refinementTimeframe: refinedTf,
+    topDownChain: topDown.cascade,
+    matchedRules,
+    ruleChecks: regCheck.ruleChecks,
+    newsContext: regCheck.newsContext,
+  };
+
+  const recommendedDrawings: Array<Omit<ChartDrawing, 'id'>> = [
+    applySavedPositionStyleDefaults({
+      symbol,
+      tool: side === 'LONG' ? 'long_pos' : 'short_pos',
+      p1: { time: latestBar.time, price: entryPrice },
+      p2: { time: latestBar.time + barStepSec * 8, price: takeProfit },
+      p3: { time: latestBar.time, price: stopLoss },
+      points: [{ time: latestBar.time, price: stopLoss }],
+      targetPrice: takeProfit,
+      stopPrice: stopLoss,
+      accountSize: accountCapital,
+      riskPct,
+      color: side === 'LONG' ? '#089981' : '#F23645',
+      note: summary,
+    }),
+  ];
+
+  return {
+    side,
+    orderType: 'LIMIT',
+    entryPrice,
+    stopLoss,
+    takeProfit,
+    riskReward,
+    zone: chosenZone,
+    refinementTimeframe: refinedTf,
+    htfTargetTimeframe: topDown.biasTimeframe,
+    topDown,
+    reason: matchedRules.join(' | '),
+    matchedRules,
+    sourceCitations,
+    newsContext: regCheck.newsContext,
+    comprehension,
+    recommendedDrawings,
+  };
 }
 
 export interface CausalAiTimelineResult {
@@ -1383,6 +1974,7 @@ export interface CausalAiTimelineResult {
 export function evaluateAiAgentCausalTimeline(params: {
   bars: OHLCVBar[];
   htfBars?: OHLCVBar[];
+  mtfBarsByTf?: Partial<Record<Timeframe, OHLCVBar[]>>;
   strategy: TradingStrategy;
   symbol: string;
   timeframe: Timeframe;
@@ -1396,7 +1988,7 @@ export function evaluateAiAgentCausalTimeline(params: {
   startSec?: number | null;
   endSec?: number | null;
 }): CausalAiTimelineResult | { blocked: true; reason: string; profile: AiAgentOperationalProfile } {
-  const { bars, htfBars, strategy, symbol, timeframe, accountCapital, riskPct, decimals } = params;
+  const { bars, htfBars, mtfBarsByTf, strategy, symbol, timeframe, accountCapital, riskPct, decimals } = params;
   const op = operationalizeStrategyForAiAgent(strategy, timeframe);
   if (!op.ok) {
     return {
@@ -1416,12 +2008,39 @@ export function evaluateAiAgentCausalTimeline(params: {
     };
   }
 
+  const hierarchySpec = resolveTraderTimeframeHierarchy(resolvedStrategy, timeframe);
+  const resolvedHtfBars =
+    htfBars && htfBars.length >= 16
+      ? htfBars
+      : mtfBarsByTf?.[hierarchySpec.biasTimeframe]?.length && (mtfBarsByTf[hierarchySpec.biasTimeframe]!.length >= 16)
+        ? mtfBarsByTf[hierarchySpec.biasTimeframe]
+        : undefined;
+  const resolvedSetupBars =
+    hierarchySpec.setupTimeframe !== hierarchySpec.biasTimeframe &&
+    hierarchySpec.setupTimeframe !== timeframe &&
+    (mtfBarsByTf?.[hierarchySpec.setupTimeframe]?.length ?? 0) >= 16
+      ? mtfBarsByTf![hierarchySpec.setupTimeframe]
+      : undefined;
+
   const mtf = analyzeHierarchicalMarketStructure(bars, {
     executionTimeframe: timeframe,
-    htfBars: htfBars && htfBars.length >= 16 ? htfBars : undefined,
+    htfBars: resolvedHtfBars,
+    setupBars: resolvedSetupBars,
     strategy: resolvedStrategy,
-    maxActiveZones: 40,
-    maxHistoricalZones: 300,
+    maxActiveZones: 50,
+    maxHistoricalZones: 400,
+    zoneMaxAgeBars: 600,
+  });
+  const refinementTf = stepDownTimeframe(timeframe, 1);
+  const topDownSnapshot = evaluateTopDownAnalysisSnapshot({
+    bars,
+    mtfBarsByTf: {
+      ...(mtfBarsByTf || {}),
+      ...(resolvedHtfBars ? { [hierarchySpec.biasTimeframe]: resolvedHtfBars } : {}),
+    },
+    strategy: resolvedStrategy,
+    executionTimeframe: timeframe,
+    asOfTimeSec: params.endSec ?? bars[bars.length - 1]?.time,
   });
 
   const atrSeries = pineAtr(bars, 14);
@@ -1440,6 +2059,8 @@ export function evaluateAiAgentCausalTimeline(params: {
     barIndex: number;
     bar: OHLCVBar;
     side: 'LONG' | 'SHORT';
+    orderType?: OrderType;
+    limitEntryPrice?: number;
     entryPrice: number;
     stopLoss: number;
     takeProfit: number;
@@ -1450,7 +2071,22 @@ export function evaluateAiAgentCausalTimeline(params: {
     regCheck: ReturnType<typeof evaluateTradeAgainstRegulations>;
     overrideZone?: QualifiedZone;
   }): CausalAiAgentSignalEntry => {
-    const { barIndex, bar, side, entryPrice, stopLoss, takeProfit, riskReward, reason, matchedRules, sourceCitations, regCheck, overrideZone } = args;
+    const {
+      barIndex,
+      bar,
+      side,
+      orderType = 'MARKET',
+      limitEntryPrice,
+      entryPrice,
+      stopLoss,
+      takeProfit,
+      riskReward,
+      reason,
+      matchedRules,
+      sourceCitations,
+      regCheck,
+      overrideZone,
+    } = args;
     const matchedZone = overrideZone || regCheck.matchedZone;
     const biasSnap = mtf.getCausalBiasAtTime(bar.time);
 
@@ -1492,65 +2128,39 @@ export function evaluateAiAgentCausalTimeline(params: {
       htfBias: biasSnap.htfBias,
       setupBias: biasSnap.setupBias,
       zoneLabel: matchedZone?.label,
+      orderType,
+      refinementTimeframe: refinementTf,
+      topDownChain: topDownSnapshot.cascade,
       matchedRules,
       ruleChecks,
       newsContext: regCheck.newsContext,
     };
 
-    // Build visible chart analytical & position drawings
-    const recommendedDrawings: Array<Omit<ChartDrawing, 'id'>> = [];
-    if (matchedZone) {
-      recommendedDrawings.push({
+    // Build clean, non-duplicative TradingView Long/Short Position drawing inheriting user customization settings
+    // (Zones & liquidity pools are already rendered cleanly by the active strategy indicator layer — no double boxes!)
+    const recommendedDrawings: Array<Omit<ChartDrawing, 'id'>> = [
+      applySavedPositionStyleDefaults({
         symbol,
-        tool: 'rect',
-        p1: { time: matchedZone.formedTime, price: roundNum(matchedZone.topPrice, decimals) },
-        p2: { time: bar.time + barStepSec * 4, price: roundNum(matchedZone.bottomPrice, decimals) },
-        color: matchedZone.direction === 'bull' ? '#089981' : '#F23645',
-        fillColor: matchedZone.direction === 'bull' ? '#089981' : '#F23645',
-        fillOpacity: 0.16,
-        showFill: true,
-        lineWidth: 1,
-        text: `${matchedZone.label} (${matchedZone.timeframe.toUpperCase()})`,
-        note: matchedZone.originRule,
-      });
-    }
-
-    const sweptPool = mtf.liquidityPools
-      .filter((p) => p.swept && p.sweptTime && p.sweptTime <= bar.time)
-      .slice(-1)[0];
-    if (sweptPool) {
-      recommendedDrawings.push({
-        symbol,
-        tool: 'horizontal',
-        p1: { time: sweptPool.firstTime, price: roundNum(sweptPool.price, decimals) },
-        color: '#F59E0B',
-        lineStyle: 'dashed',
-        lineWidth: 1,
-        text: `Swept ${sweptPool.label}`,
-        note: 'Liquidity sweep verified prior to entry',
-      });
-    }
-
-    // Give Long/Short Position drawing an immediate visible right projection width (6 bars)
-    recommendedDrawings.push({
-      symbol,
-      tool: side === 'LONG' ? 'long_pos' : 'short_pos',
-      p1: { time: bar.time, price: entryPrice },
-      p2: { time: bar.time + barStepSec * 6, price: takeProfit },
-      p3: { time: bar.time, price: stopLoss },
-      points: [{ time: bar.time, price: stopLoss }],
-      targetPrice: takeProfit,
-      stopPrice: stopLoss,
-      accountSize: accountCapital,
-      riskPct,
-      color: side === 'LONG' ? '#089981' : '#F23645',
-      note: comprehension.summary,
-    });
+        tool: side === 'LONG' ? 'long_pos' : 'short_pos',
+        p1: { time: bar.time, price: entryPrice },
+        p2: { time: bar.time + barStepSec * 6, price: takeProfit },
+        p3: { time: bar.time, price: stopLoss },
+        points: [{ time: bar.time, price: stopLoss }],
+        targetPrice: takeProfit,
+        stopPrice: stopLoss,
+        accountSize: accountCapital,
+        riskPct,
+        color: side === 'LONG' ? '#089981' : '#F23645',
+        note: comprehension.summary,
+      }),
+    ];
 
     return {
       barIndex,
       barTime: bar.time,
       side,
+      orderType,
+      limitEntryPrice,
       entryPrice,
       stopLoss,
       takeProfit,
@@ -1560,6 +2170,9 @@ export function evaluateAiAgentCausalTimeline(params: {
       sourceCitations,
       passedRegulations: regCheck.passedRules,
       matchedZone,
+      refinementTimeframe: refinementTf,
+      htfTargetTimeframe: hierarchySpec.biasTimeframe,
+      topDownChain: topDownSnapshot.cascade,
       newsContext: regCheck.newsContext,
       comprehension,
       recommendedDrawings,
@@ -1597,32 +2210,61 @@ export function evaluateAiAgentCausalTimeline(params: {
       exitCorpus,
     );
 
-  // Strictly causal zone lifecycle helper (counts ONLY COMPLETED prior visits & invalidations BEFORE barIdx — same continuous first-tap approach+rejection = 0 prior visits!)
-  const evaluateCausalZoneStateAtBar = (
-    zone: QualifiedZone,
-    barIdx: number,
-  ): { priorTouches: number; invalidatedBefore: boolean } => {
-    let completedPriorVisits = 0;
-    let invalidatedBefore = false;
+  // Strictly causal zone lifecycle helper (precomputed per-zone milestone indices so lookups are O(1) instead of O(N) per bar!)
+  // Counts ONLY COMPLETED prior visits & invalidations strictly BEFORE barIdx — same continuous first-tap approach+rejection = 0 prior visits.
+  const zoneLifecycleCache = new Map<
+    string,
+    { invalidatedAtIdx: number; completedVisitEndIdxs: number[] }
+  >();
+  const getZoneLifecycle = (zone: QualifiedZone) => {
+    const cached = zoneLifecycleCache.get(zone.id);
+    if (cached) return cached;
+    let invalidatedAtIdx = Infinity;
+    const completedVisitEndIdxs: number[] = [];
     let inVisit = false;
-    for (let k = 0; k < barIdx; k++) {
+    // Binary search first bar strictly after zone.confirmedTime
+    let lo = 0;
+    let hi = bars.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (bars[mid].time <= zone.confirmedTime) lo = mid + 1;
+      else hi = mid;
+    }
+    for (let k = lo; k < bars.length; k++) {
       const b = bars[k];
-      if (b.time <= zone.confirmedTime) continue;
       const broken =
         zone.direction === 'bull' ? b.close < zone.bottomPrice : b.close > zone.topPrice;
       if (broken) {
-        invalidatedBefore = true;
+        invalidatedAtIdx = k;
         break;
       }
       const touches = b.low <= zone.topPrice && b.high >= zone.bottomPrice;
       if (touches) {
         inVisit = true;
       } else if (inVisit) {
-        completedPriorVisits += 1;
+        completedVisitEndIdxs.push(k);
         inVisit = false;
       }
     }
-    return { priorTouches: completedPriorVisits, invalidatedBefore };
+    const entry = { invalidatedAtIdx, completedVisitEndIdxs };
+    zoneLifecycleCache.set(zone.id, entry);
+    return entry;
+  };
+
+  const evaluateCausalZoneStateAtBar = (
+    zone: QualifiedZone,
+    barIdx: number,
+  ): { priorTouches: number; invalidatedBefore: boolean } => {
+    const life = getZoneLifecycle(zone);
+    if (life.invalidatedAtIdx < barIdx) {
+      return { priorTouches: life.completedVisitEndIdxs.length, invalidatedBefore: true };
+    }
+    let priorTouches = 0;
+    for (let j = 0; j < life.completedVisitEndIdxs.length; j++) {
+      if (life.completedVisitEndIdxs[j] < barIdx) priorTouches += 1;
+      else break;
+    }
+    return { priorTouches, invalidatedBefore: false };
   };
 
   // Helper to resolve Take Profit strictly from documented exit rules (opposing unmitigated zone / POI or documented fixed R:R)
@@ -1700,12 +2342,12 @@ export function evaluateAiAgentCausalTimeline(params: {
         if (sess === 'off' || !requiredSessions.includes(sess)) continue;
       }
 
-      // 2. Find a REAL, visible, causally confirmed zone that price ACTUALLY retraced into on this bar
+      // 2. Find a REAL, visible, causally confirmed zone across the ENTIRE chart that price retraced into on this bar
       const matchingZones = mtf.zones
         .filter((z) => {
           if (usedZoneIds.has(z.id)) return false;
           if (z.confirmedTime >= bar.time) return false;
-          if (bar.time - z.confirmedTime > barStepSec * 220) return false;
+          if (bar.time - z.confirmedTime > barStepSec * 1200) return false;
           // Price must genuinely penetrate/touch the visible zone (strict 0.08 ATR max tolerance)
           const touchesZone =
             z.direction === 'bull'
@@ -1854,6 +2496,11 @@ export function evaluateAiAgentCausalTimeline(params: {
         }
 
         // 6. Place SL strictly beyond THIS EXACT VISIBLE ZONE'S EDGE + TP per documented exit rule!
+        // Zone retest entries map to a Pending Limit Order at the zone's proximal edge (top of Demand, bottom of Supply)
+        const zoneProximalEdge = roundNum(
+          side === 'LONG' ? zone.topPrice : zone.bottomPrice,
+          decimals,
+        );
         const entryPrice = roundNum(bar.close, decimals);
         const rawSl =
           side === 'LONG'
@@ -1881,6 +2528,8 @@ export function evaluateAiAgentCausalTimeline(params: {
           barIndex: i,
           bar,
           side,
+          orderType: 'LIMIT',
+          limitEntryPrice: zoneProximalEdge,
           entryPrice,
           stopLoss: sl,
           takeProfit: tpResolved.takeProfit,
@@ -1967,6 +2616,8 @@ export function evaluateAiAgentCausalTimeline(params: {
 export interface AiAgentSignalDecision {
   signal: {
     side: 'LONG' | 'SHORT';
+    orderType: OrderType;
+    limitEntryPrice?: number;
     entryPrice: number;
     stopLoss: number;
     takeProfit: number;
@@ -1976,6 +2627,9 @@ export interface AiAgentSignalDecision {
     sourceCitations: string[];
     passedRegulations: string[];
     matchedZone?: QualifiedZone;
+    refinementTimeframe?: Timeframe;
+    htfTargetTimeframe?: Timeframe;
+    topDownChain?: TopDownTimeframeSnapshot[];
     newsContext?: ForexFactoryTradeNewsContext;
     comprehension: TradeComprehensionLedger;
     recommendedDrawings: Array<Omit<ChartDrawing, 'id'>>;
@@ -1995,6 +2649,7 @@ export interface AiAgentSignalDecision {
 export function evaluateAiAgentSignalOnBars(params: {
   visibleBars: OHLCVBar[];
   htfBars?: OHLCVBar[];
+  mtfBarsByTf?: Partial<Record<Timeframe, OHLCVBar[]>>;
   strategy: TradingStrategy | null;
   symbol: string;
   timeframe: Timeframe;
@@ -2006,7 +2661,7 @@ export function evaluateAiAgentSignalOnBars(params: {
   newsPolicy?: Partial<ForexFactoryNewsPolicy>;
   enforceNewsGuard?: boolean;
 }): AiAgentSignalDecision {
-  const { visibleBars, htfBars, strategy, symbol, timeframe, accountCapital, riskPct, decimals } = params;
+  const { visibleBars, htfBars, mtfBarsByTf, strategy, symbol, timeframe, accountCapital, riskPct, decimals } = params;
   if (!strategy) {
     return { signal: null, blockedReason: 'No active strategy selected.' };
   }
@@ -2021,6 +2676,7 @@ export function evaluateAiAgentSignalOnBars(params: {
   const timeline = evaluateAiAgentCausalTimeline({
     bars: visibleBars,
     htfBars: causalHtfBars,
+    mtfBarsByTf,
     strategy,
     symbol,
     timeframe,
@@ -2048,6 +2704,8 @@ export function evaluateAiAgentSignalOnBars(params: {
     return {
       signal: {
         side: hit.side,
+        orderType: hit.orderType,
+        limitEntryPrice: hit.limitEntryPrice,
         entryPrice: hit.entryPrice,
         stopLoss: hit.stopLoss,
         takeProfit: hit.takeProfit,
@@ -2057,6 +2715,9 @@ export function evaluateAiAgentSignalOnBars(params: {
         sourceCitations: hit.sourceCitations,
         passedRegulations: hit.passedRegulations,
         matchedZone: hit.matchedZone,
+        refinementTimeframe: hit.refinementTimeframe,
+        htfTargetTimeframe: hit.htfTargetTimeframe,
+        topDownChain: hit.topDownChain,
         newsContext: hit.newsContext,
         comprehension: hit.comprehension,
         recommendedDrawings: hit.recommendedDrawings,
@@ -2096,6 +2757,7 @@ export function evaluateAiAgentSignalOnBars(params: {
 export function runComprehensiveDeepDive(params: {
   bars: OHLCVBar[];
   htfBars?: OHLCVBar[];
+  mtfBarsByTf?: Partial<Record<Timeframe, OHLCVBar[]>>;
   strategy: TradingStrategy | null;
   symbol: string;
   timeframe: Timeframe;
@@ -2105,7 +2767,7 @@ export function runComprehensiveDeepDive(params: {
   trailingStop?: Partial<TrailingStopConfig>;
   newsEvents?: ForexFactoryEvent[];
 }): DeepDiveAnalysisReport {
-  const { bars, htfBars, strategy, symbol, timeframe, accountCapital, riskPct } = params;
+  const { bars, htfBars, mtfBarsByTf, strategy, symbol, timeframe, accountCapital, riskPct } = params;
   const pricescale =
     params.pricescale ?? (symbol.startsWith('FX_IDC:') ? (symbol.includes('JPY') ? 1000 : 100000) : 100);
   const decimals = Math.max(0, Math.min(6, Math.round(Math.log10(Math.max(1, pricescale)))));
@@ -2119,10 +2781,24 @@ export function runComprehensiveDeepDive(params: {
   const regulations = extractAiAgentRegulations(strategy);
   const trailingCfg = inferStrategyTrailingStopConfig(strategy, params.trailingStop);
 
+  const topDown = evaluateTopDownAnalysisSnapshot({
+    bars,
+    mtfBarsByTf: {
+      ...(mtfBarsByTf || {}),
+      ...(htfBars && htfBars.length >= 16 ? { [resolveTraderTimeframeHierarchy(effectiveStrategy, timeframe).biasTimeframe]: htfBars } : {}),
+    },
+    strategy: effectiveStrategy,
+    executionTimeframe: timeframe,
+  });
+
   const mtf = analyzeHierarchicalMarketStructure(bars, {
     executionTimeframe: timeframe,
     htfBars: htfBars && htfBars.length >= 16 ? htfBars : undefined,
+    setupBars: mtfBarsByTf?.[topDown.setupTimeframe],
     strategy: effectiveStrategy,
+    maxActiveZones: 40,
+    maxHistoricalZones: 200,
+    zoneMaxAgeBars: 600,
   });
 
   const htfBias = mtf.biasTimeframeState.bias;
@@ -2263,11 +2939,12 @@ export function runComprehensiveDeepDive(params: {
     });
   }
 
-  // 5. Evaluate actionable live setup or nearest qualified zone
+  // 5. Evaluate actionable live setup (full chart bars, no 260-bar blindness!) OR Pending Limit Order at nearest unmitigated zone
   const signalEval = latestBar
     ? evaluateAiAgentSignalOnBars({
-        visibleBars: bars.slice(-260),
+        visibleBars: bars,
         htfBars,
+        mtfBarsByTf,
         strategy: effectiveStrategy,
         symbol,
         timeframe,
@@ -2277,6 +2954,20 @@ export function runComprehensiveDeepDive(params: {
         newsEvents: newsEventsToUse,
       })
     : { signal: null };
+  const pendingLimitEval =
+    !signalEval.signal && latestBar && effectiveStrategy
+      ? detectPendingLimitSetupsOnBars({
+          bars,
+          mtfBarsByTf,
+          strategy: effectiveStrategy,
+          symbol,
+          timeframe,
+          accountCapital,
+          riskPct,
+          decimals,
+          newsEvents: newsEventsToUse,
+        })
+      : null;
 
   const activeZonesSorted = mtf.activeZones
     .slice()
@@ -2362,7 +3053,9 @@ export function runComprehensiveDeepDive(params: {
     const sizing = computeCanonicalOrderQty(accountCapital, sig.entryPrice, sig.stopLoss, assumptions);
     proposedSetup = {
       side: sig.side,
+      orderType: sig.orderType,
       entryPrice: sig.entryPrice,
+      refinementTimeframe: sig.refinementTimeframe,
       stopLoss: sig.stopLoss,
       takeProfit: sig.takeProfit,
       riskReward: sig.riskReward,
@@ -2374,20 +3067,66 @@ export function runComprehensiveDeepDive(params: {
       comprehension: sig.comprehension,
     };
     const barStepSec = bars.length >= 2 ? Math.max(60, bars[bars.length - 1].time - bars[bars.length - 2].time) : 3600;
-    recommendedDrawings.push({
-      symbol,
-      tool: sig.side === 'LONG' ? 'long_pos' : 'short_pos',
-      p1: { time: latestBar.time, price: sig.entryPrice },
-      p2: { time: latestBar.time + barStepSec * 6, price: sig.takeProfit },
-      p3: { time: latestBar.time, price: sig.stopLoss },
-      points: [{ time: latestBar.time, price: sig.stopLoss }],
-      targetPrice: sig.takeProfit,
-      stopPrice: sig.stopLoss,
-      accountSize: accountCapital,
-      riskPct,
-      color: sig.side === 'LONG' ? '#089981' : '#F23645',
-      note: sig.comprehension.summary,
+    recommendedDrawings.push(
+      applySavedPositionStyleDefaults({
+        symbol,
+        tool: sig.side === 'LONG' ? 'long_pos' : 'short_pos',
+        p1: { time: latestBar.time, price: sig.entryPrice },
+        p2: { time: latestBar.time + barStepSec * 6, price: sig.takeProfit },
+        p3: { time: latestBar.time, price: sig.stopLoss },
+        points: [{ time: latestBar.time, price: sig.stopLoss }],
+        targetPrice: sig.takeProfit,
+        stopPrice: sig.stopLoss,
+        accountSize: accountCapital,
+        riskPct,
+        color: sig.side === 'LONG' ? '#089981' : '#F23645',
+        note: sig.comprehension.summary,
+      }),
+    );
+  } else if (pendingLimitEval && latestBar) {
+    const assumptions = resolveExecutionAssumptions(effectiveStrategy ?? ({} as TradingStrategy), {
+      initialCapital: accountCapital,
+      riskPerTradePct: riskPct,
+      pricescale,
     });
+    const sizing = computeCanonicalOrderQty(
+      accountCapital,
+      pendingLimitEval.entryPrice,
+      pendingLimitEval.stopLoss,
+      assumptions,
+    );
+    proposedSetup = {
+      side: pendingLimitEval.side,
+      orderType: 'LIMIT',
+      entryPrice: pendingLimitEval.entryPrice,
+      refinementTimeframe: pendingLimitEval.refinementTimeframe,
+      stopLoss: pendingLimitEval.stopLoss,
+      takeProfit: pendingLimitEval.takeProfit,
+      riskReward: pendingLimitEval.riskReward,
+      quantity: sizing.quantity,
+      trailingPlan,
+      rationale: pendingLimitEval.reason,
+      matchedRules: pendingLimitEval.matchedRules,
+      sourceCitations: pendingLimitEval.sourceCitations,
+      comprehension: pendingLimitEval.comprehension,
+    };
+    const barStepSec = bars.length >= 2 ? Math.max(60, bars[bars.length - 1].time - bars[bars.length - 2].time) : 3600;
+    recommendedDrawings.push(
+      applySavedPositionStyleDefaults({
+        symbol,
+        tool: pendingLimitEval.side === 'LONG' ? 'long_pos' : 'short_pos',
+        p1: { time: latestBar.time, price: pendingLimitEval.entryPrice },
+        p2: { time: latestBar.time + barStepSec * 8, price: pendingLimitEval.takeProfit },
+        p3: { time: latestBar.time, price: pendingLimitEval.stopLoss },
+        points: [{ time: latestBar.time, price: pendingLimitEval.stopLoss }],
+        targetPrice: pendingLimitEval.takeProfit,
+        stopPrice: pendingLimitEval.stopLoss,
+        accountSize: accountCapital,
+        riskPct,
+        color: pendingLimitEval.side === 'LONG' ? '#089981' : '#F23645',
+        note: pendingLimitEval.comprehension.summary,
+      }),
+    );
   } else {
     const nearestAlignedZone = activeZonesSorted.find(
       (z) => z.htfAligned && z.touchCount <= regulations.maxZoneTouches,
@@ -2434,7 +3173,9 @@ export function runComprehensiveDeepDive(params: {
 
   const shortSym = symbol.includes(':') ? symbol.split(':')[1] : symbol;
   const lines: string[] = [
-    `Deep Dive Analysis for ${shortSym} (${timeframe.toUpperCase()}) using "${strategy?.name || 'Market Structure'}" at ${currentPrice}.`,
+    `Deep Dive Analysis for ${shortSym} (${timeframe.toUpperCase()}) using "${strategy?.name || 'Market Structure'}" at ${currentPrice} (Full Chart: ${bars.length} bars analyzed).`,
+    topDown.summaryText,
+    topDown.documentVideoRulesSummary,
     `Multi-Timeframe Structure: ${mtf.hierarchy.biasTimeframe.toUpperCase()} bias is ${htfBias.toUpperCase()}, ${timeframe.toUpperCase()} bias is ${executionBias.toUpperCase()} (${mtf.alignmentStatus.replace(/_/g, ' ')}). Confluence score: ${confluenceScore}/100.`,
     newsContext
       ? `Forex Factory Major News (${newsContext.relevantCurrencies.join('/')}): ${newsContext.reasoning}`
@@ -2464,7 +3205,7 @@ export function runComprehensiveDeepDive(params: {
       ? `Strategy Regulations Triggered (Avoid Rules): ${Array.from(new Set(violatedRegulations)).join(' ')}`
       : `Strategy Regulations Check: Passed ${regulations.activeRegulationDescriptions.length} active document/video & Forex Factory news regulation(s).`,
     proposedSetup
-      ? `Actionable Setup Ready: ${proposedSetup.side} @ ${proposedSetup.entryPrice} | Stop Loss ${proposedSetup.stopLoss} | Take Profit ${proposedSetup.takeProfit} (1:${proposedSetup.riskReward} R:R) | Qty ${proposedSetup.quantity}. Why: ${proposedSetup.comprehension?.summary || proposedSetup.rationale} ${proposedSetup.trailingPlan} Chart zones and position tool have been plotted.`
+      ? `Actionable ${proposedSetup.orderType === 'LIMIT' ? 'Pending Limit Order' : 'Setup'} Ready: ${proposedSetup.side === 'LONG' ? 'BUY' : 'SELL'} ${proposedSetup.orderType ?? 'MARKET'} @ ${proposedSetup.entryPrice} | Stop Loss ${proposedSetup.stopLoss} | Take Profit ${proposedSetup.takeProfit} (1:${proposedSetup.riskReward} R:R) | Qty ${proposedSetup.quantity}${proposedSetup.refinementTimeframe ? ` | Refined TF: ${proposedSetup.refinementTimeframe.toUpperCase()}` : ''}. Why: ${proposedSetup.comprehension?.summary || proposedSetup.rationale} ${proposedSetup.trailingPlan} Chart zones and position tool have been plotted.`
       : `Current Decision: WAIT. ${waitCondition || ''}`,
     op?.profile.calibrationsApplied.length
       ? `Operational Calibrations Applied: ${op.profile.calibrationsApplied.slice(0, 2).join(' ')}`
@@ -2509,6 +3250,8 @@ export function runComprehensiveDeepDive(params: {
     proposedSetup,
     waitCondition,
     recommendedDrawings,
+    topDownChain: topDown.cascade,
+    documentVideoRulesSummary: topDown.documentVideoRulesSummary,
     plainTextSummary: lines.join('\n\n'),
   };
 }

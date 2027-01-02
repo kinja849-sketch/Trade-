@@ -295,6 +295,7 @@ STRICT STRATEGY & SESSION ISOLATION:
 - otherLibraryStrategies are INACTIVE saved strategies in the user's library — NEVER mix their rules into the active strategy unless explicitly comparing them.
 - activeStrategyBacktests are historical simulations belonging strictly to the active strategy; otherHistoricalBacktests belong to other strategies and must be clearly distinguished.
 - activePaperTradingSessions are independent autonomous paper-trading sessions running in the background; switching the chart strategy does NOT stop them — report their status accurately and distinctly from the chart strategy and historical backtests.
+- NEVER claim that you have initialized, started, engaged, or executed a backtest, practice session, bar replay, or trade simulation in this conversational turn — no backtest engine ran on this turn. If the user wants a backtest or replay, tell them clearly how to run it (e.g., "Run backtest for 1 month with $50") without fabricating execution status.
 - Do NOT invent unrequested EMAs or indicators unless present in activeStrategyContext or explicitly asked.`,
       input: JSON.stringify(
         {

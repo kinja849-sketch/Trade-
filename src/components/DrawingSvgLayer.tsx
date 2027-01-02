@@ -809,7 +809,7 @@ export const DrawingSvgLayer: React.FC<DrawingSvgLayerProps> = ({
       );
     }
 
-    // 10. LONG POSITION & SHORT POSITION (4 Independent Handles + Live Trigger / Open & Closed P&L Tracking)
+    // 10. LONG POSITION & SHORT POSITION (4 Independent Handles + Clean TradingView Rendering)
     if ((d.tool === 'long_pos' || d.tool === 'short_pos') && x1 != null && y1 != null) {
       const sim = evaluatePositionDrawingTrigger(d, bars, barStepSec, minMove, livePrice);
       const m = sim.metrics;
@@ -818,8 +818,15 @@ export const DrawingSvgLayer: React.FC<DrawingSvgLayerProps> = ({
       const endX = timeToX(m.endTime);
       if (tpY == null || slY == null) return null;
 
-      const rightX = endX != null ? Math.max(x1 + 48, endX) : x1 + 140;
-      const boxW = Math.max(48, rightX - x1);
+      // Anchor accurately to entry & exit/duration timestamps; never stretch across the full chart
+      const rawRightX = endX != null ? Math.max(x1 + 24, endX) : x1 + 88;
+      // Clip rendered rectangle cleanly to visible plot bounds while preserving exact handle anchors
+      const visibleLeft = Math.max(-24, x1);
+      const visibleRight = Math.min(plotRight + 24, rawRightX);
+      if (visibleRight < 0 || visibleLeft > plotRight) return null;
+      const rightX = rawRightX;
+      const boxW = Math.max(12, visibleRight - visibleLeft);
+
       const profitColor = d.profitColor ?? '#089981';
       const stopColor = d.stopColor ?? '#F23645';
       const profitOp = d.profitOpacity ?? d.fillOpacity ?? 20;
@@ -835,45 +842,59 @@ export const DrawingSvgLayer: React.FC<DrawingSvgLayerProps> = ({
             : undefined;
       const labelTextColor = d.labelTextColor || '#FFFFFF';
       const labelFontSize = Math.max(8, Math.min(15, d.labelFontSize ?? 10));
-      const bannerH = Math.max(16, Math.round(labelFontSize * 1.8));
+      const bannerH = Math.max(16, Math.round(labelFontSize * 1.75));
       const showPriceLabels = d.showPriceLabel !== false;
 
       const tpTop = Math.min(y1, tpY);
-      const tpHeight = Math.max(4, Math.abs(tpY - y1));
+      const tpHeight = Math.max(3, Math.abs(tpY - y1));
       const slTop = Math.min(y1, slY);
-      const slHeight = Math.max(4, Math.abs(slY - y1));
+      const slHeight = Math.max(3, Math.abs(slY - y1));
 
+      // Detect Break-Even SL (SL moved to entry or into profit)
+      const isBreakEven =
+        (m.isLong && m.stopPrice >= m.entryPrice - minMove * 2) ||
+        (!m.isLong && m.stopPrice <= m.entryPrice + minMove * 2);
+
+      // TradingView behavior: detailed stats banners appear ONLY on hover, selection, or explicit alwaysShowStats!
+      // Prevents overlapping execution banners from covering candlesticks across historical & active positions.
       const showBanners =
         d.alwaysShowStats === true
-          ? true
-          : d.compactStats
-            ? isSelected || isHovered
-            : isSelected || isHovered || showPriceLabels;
+          ? showPriceLabels
+          : (isSelected || isHovered) && showPriceLabels;
 
       // Active P&L highlight when candles have triggered the entry inside the position box
       const trigXRaw = sim.triggerTime != null ? timeToX(sim.triggerTime) : null;
       const activeEndXRaw = timeToX(sim.activeEndTime);
       const curY = priceToY(sim.currentPrice);
-      const trigX = trigXRaw != null ? Math.max(x1, Math.min(rightX, trigXRaw)) : x1;
+      const trigX = trigXRaw != null ? Math.max(visibleLeft, Math.min(visibleRight, trigXRaw)) : visibleLeft;
       const activeEndX =
         activeEndXRaw != null
-          ? Math.max(trigX + 4, Math.min(rightX, activeEndXRaw))
-          : rightX;
+          ? Math.max(trigX + 3, Math.min(visibleRight, activeEndXRaw))
+          : visibleRight;
       const activeFillColor = sim.isProfit ? profitColor : stopColor;
-
-      const targetBannerText = `Target: ${fmtPrice(m.targetPrice, precision)} (+${m.targetPct.toFixed(2)}%) ${m.targetTicks} · +$${m.rewardAmount.toFixed(2)}, Amt: $${sim.targetEndingBalance.toFixed(0)}`;
-      const stopBannerText = `Stop: ${fmtPrice(m.stopPrice, precision)} (-${m.stopPct.toFixed(2)}%) ${m.stopTicks} · -$${m.riskAmount.toFixed(2)}, Amt: $${sim.stopEndingBalance.toFixed(0)}`;
 
       const rSign = sim.rMultiple >= 0 ? '+' : '';
       const qtyTxt = formatCompactQty(m.quantity);
-      const midBannerText =
-        sim.state === 'CLOSED_PROFIT'
+      const targetBannerText = d.compactStats
+        ? `TP ${fmtPrice(m.targetPrice, precision)} (+${m.targetPct.toFixed(2)}%)`
+        : `Target: ${fmtPrice(m.targetPrice, precision)} (+${m.targetPct.toFixed(2)}%) · +$${m.rewardAmount.toFixed(2)}`;
+      const stopBannerText = d.compactStats
+        ? `${isBreakEven ? 'BE' : 'SL'} ${fmtPrice(m.stopPrice, precision)} (-${m.stopPct.toFixed(2)}%)`
+        : `${isBreakEven ? 'Break-Even' : 'Stop'}: ${fmtPrice(m.stopPrice, precision)} (${isBreakEven ? '0.00%' : `-${m.stopPct.toFixed(2)}%`}) · ${isBreakEven ? '$0.00' : `-$${m.riskAmount.toFixed(2)}`}`;
+
+      const midBannerText = d.compactStats
+        ? sim.state === 'CLOSED_PROFIT' || sim.state === 'CLOSED_LOSS'
+          ? `${formatSignedCurrency(sim.pnl)} (${rSign}${sim.rMultiple.toFixed(2)}R)`
+          : sim.state === 'OPEN'
+            ? `${formatSignedCurrency(sim.pnl)} · R:R ${m.rr.toFixed(2)}`
+            : `${fmtPrice(m.entryPrice, precision)} · R:R ${m.rr.toFixed(2)}`
+        : sim.state === 'CLOSED_PROFIT'
           ? `Closed P&L: ${formatSignedCurrency(sim.pnl)} (${rSign}${sim.rMultiple.toFixed(2)}R) · Target Hit · Qty ${qtyTxt}`
           : sim.state === 'CLOSED_LOSS'
-            ? `Closed P&L: ${formatSignedCurrency(sim.pnl)} (${rSign}${sim.rMultiple.toFixed(2)}R) · Stop Hit · Qty ${qtyTxt}`
+            ? `Closed P&L: ${formatSignedCurrency(sim.pnl)} (${rSign}${sim.rMultiple.toFixed(2)}R) · ${isBreakEven ? 'Break-Even' : 'Stop Hit'} · Qty ${qtyTxt}`
             : sim.state === 'OPEN'
               ? `Open P&L: ${formatSignedCurrency(sim.pnl)} (${rSign}${sim.rMultiple.toFixed(2)}R) · Qty ${qtyTxt} · R:R ${m.rr.toFixed(2)}`
-              : `Entry: ${fmtPrice(m.entryPrice, precision)} · R:R ${m.rr.toFixed(2)} · Qty ${qtyTxt} · Pending`;
+              : `Entry: ${fmtPrice(m.entryPrice, precision)} · R:R ${m.rr.toFixed(2)} · Qty ${qtyTxt}`;
 
       const midBannerBg =
         sim.state === 'WAITING'
@@ -884,32 +905,45 @@ export const DrawingSvgLayer: React.FC<DrawingSvgLayerProps> = ({
             ? profitColor
             : stopColor;
 
-      const calcBannerW = (txt: string) => Math.max(boxW - 8, txt.length * (labelFontSize * 0.62) + 16);
+      // Size banners strictly to their text content (NEVER stretch across full chart width!)
+      const maxAllowedBannerW = Math.max(120, Math.min(340, plotRight - 16));
+      const calcBannerW = (txt: string) =>
+        Math.min(maxAllowedBannerW, Math.max(84, txt.length * (labelFontSize * 0.6) + 14));
       const targetBannerW = calcBannerW(targetBannerText);
       const midBannerW = calcBannerW(midBannerText);
       const stopBannerW = calcBannerW(stopBannerText);
+      const clampBannerX = (w: number) =>
+        Math.max(6, Math.min(plotRight - w - 6, Math.max(visibleLeft + 2, x1 + 4)));
+
+      const tooltipSummary = [
+        `${m.isLong ? 'LONG' : 'SHORT'} @ ${fmtPrice(m.entryPrice, precision)} | SL ${fmtPrice(m.stopPrice, precision)}${isBreakEven ? ' (BE)' : ''} | TP ${fmtPrice(m.targetPrice, precision)} | R:R 1:${m.rr.toFixed(2)}`,
+        d.note ? d.note : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
 
       return (
         <g key={d.id} {...bodyEvents} className={bodyCursor}>
+          <title>{tooltipSummary}</title>
           {/* Base Profit zone */}
           <rect
-            x={x1}
+            x={visibleLeft}
             y={tpTop}
             width={boxW}
             height={tpHeight}
-            fill={colorWithAlpha(profitColor, sim.triggered ? Math.max(8, profitOp * 0.65) : profitOp)}
+            fill={colorWithAlpha(profitColor, sim.triggered ? Math.max(8, profitOp * 0.72) : profitOp)}
             stroke={showBorders ? profitColor : 'none'}
-            strokeWidth={showBorders ? (isSelected ? 1.4 : 1) : 0}
+            strokeWidth={showBorders ? (isSelected ? 1.4 : 0.9) : 0}
           />
           {/* Base Stop loss zone */}
           <rect
-            x={x1}
+            x={visibleLeft}
             y={slTop}
             width={boxW}
             height={slHeight}
-            fill={colorWithAlpha(stopColor, sim.triggered ? Math.max(8, stopOp * 0.65) : stopOp)}
+            fill={colorWithAlpha(stopColor, sim.triggered ? Math.max(8, stopOp * 0.72) : stopOp)}
             stroke={showBorders ? stopColor : 'none'}
-            strokeWidth={showBorders ? (isSelected ? 1.4 : 1) : 0}
+            strokeWidth={showBorders ? (isSelected ? 1.4 : 0.9) : 0}
           />
 
           {/* Triggered Active / Realized P&L Fill Region (TradingView live/historical reflection) */}
@@ -918,9 +952,9 @@ export const DrawingSvgLayer: React.FC<DrawingSvgLayerProps> = ({
               <rect
                 x={trigX}
                 y={Math.min(y1, curY)}
-                width={Math.max(4, activeEndX - trigX)}
+                width={Math.max(3, activeEndX - trigX)}
                 height={Math.max(2, Math.abs(curY - y1))}
-                fill={colorWithAlpha(activeFillColor, Math.min(55, (sim.isProfit ? profitOp : stopOp) + 18))}
+                fill={colorWithAlpha(activeFillColor, Math.min(48, (sim.isProfit ? profitOp : stopOp) + 14))}
               />
               {/* Horizontal live/exit price line inside the triggered span */}
               <line
@@ -929,7 +963,7 @@ export const DrawingSvgLayer: React.FC<DrawingSvgLayerProps> = ({
                 x2={activeEndX}
                 y2={curY}
                 stroke={activeFillColor}
-                strokeWidth={1.35}
+                strokeWidth={1.2}
                 strokeDasharray={sim.state === 'OPEN' ? '4 3' : undefined}
               />
               {/* Diagonal execution trace from entry trigger candle to current/exit candle */}
@@ -939,82 +973,111 @@ export const DrawingSvgLayer: React.FC<DrawingSvgLayerProps> = ({
                 x2={activeEndX}
                 y2={curY}
                 stroke={activeFillColor}
-                strokeWidth={1.25}
+                strokeWidth={1.1}
                 strokeDasharray="3 3"
-                strokeOpacity={0.85}
+                strokeOpacity={0.8}
               />
               {/* Entry Trigger Dot */}
               <circle
                 cx={trigX}
                 cy={y1}
-                r={3.5}
+                r={3}
                 fill={m.isLong ? '#2962FF' : '#F23645'}
                 stroke="#FFFFFF"
-                strokeWidth={1.2}
+                strokeWidth={1}
               />
               {/* Current / Exit Marker Dot */}
               <circle
                 cx={activeEndX}
                 cy={curY}
-                r={3.8}
+                r={3.2}
                 fill={activeFillColor}
                 stroke="#FFFFFF"
-                strokeWidth={1.2}
+                strokeWidth={1}
               />
-              {/* Closed TP / SL Hit Compact Tag at Exit Candle */}
-              {(sim.state === 'CLOSED_PROFIT' || sim.state === 'CLOSED_LOSS') && (
-                <g>
-                  <rect
-                    x={Math.min(plotRight - 58, activeEndX + 5)}
-                    y={curY - 9}
-                    width={50}
-                    height={17}
-                    rx={3}
-                    fill={activeFillColor}
-                  />
-                  <text
-                    x={Math.min(plotRight - 58, activeEndX + 5) + 25}
-                    y={curY + 3}
-                    textAnchor="middle"
-                    fill="#FFFFFF"
-                    fontSize="9.5"
-                    fontWeight="700"
-                    fontFamily="monospace"
-                  >
-                    {sim.state === 'CLOSED_PROFIT' ? 'TP HIT' : 'SL HIT'}
-                  </text>
-                </g>
-              )}
+              {/* Closed TP / SL Hit Compact Tag — shown cleanly on hover/selection so historical trades never clutter candles */}
+              {(isSelected || isHovered) &&
+                (sim.state === 'CLOSED_PROFIT' || sim.state === 'CLOSED_LOSS') &&
+                activeEndX >= 0 &&
+                activeEndX <= plotRight - 10 && (
+                  <g>
+                    <rect
+                      x={Math.min(plotRight - 56, activeEndX + 5)}
+                      y={curY - 8.5}
+                      width={48}
+                      height={16}
+                      rx={3}
+                      fill={activeFillColor}
+                    />
+                    <text
+                      x={Math.min(plotRight - 56, activeEndX + 5) + 24}
+                      y={curY + 3}
+                      textAnchor="middle"
+                      fill="#FFFFFF"
+                      fontSize="9"
+                      fontWeight="700"
+                      fontFamily="monospace"
+                    >
+                      {sim.state === 'CLOSED_PROFIT' ? 'TP HIT' : isBreakEven ? 'BE HIT' : 'SL HIT'}
+                    </text>
+                  </g>
+                )}
             </>
           )}
 
           {/* Entry horizontal divider */}
           <line
-            x1={x1}
+            x1={visibleLeft}
             y1={y1}
-            x2={rightX}
+            x2={visibleRight}
             y2={y1}
-            stroke={entryLineColor}
+            stroke={isBreakEven ? '#089981' : entryLineColor}
             strokeWidth={entryLineWidth}
             strokeDasharray={entryDash}
           />
 
-          {/* TradingView Target / Entry (Open or Closed P&L) / Stop Banners */}
+          {/* Compact non-obstructive BE pill when SL has been moved to Break-Even */}
+          {isBreakEven && !showBanners && boxW >= 26 && (
+            <g>
+              <rect
+                x={Math.max(4, Math.min(plotRight - 30, visibleLeft + 3))}
+                y={y1 - 8}
+                width={22}
+                height={14}
+                rx={2.5}
+                fill="#089981"
+                fillOpacity={0.9}
+              />
+              <text
+                x={Math.max(4, Math.min(plotRight - 30, visibleLeft + 3)) + 11}
+                y={y1 + 2}
+                textAnchor="middle"
+                fill="#FFFFFF"
+                fontSize="8.5"
+                fontWeight="700"
+                fontFamily="monospace"
+              >
+                BE
+              </text>
+            </g>
+          )}
+
+          {/* TradingView Target / Entry (Open or Closed P&L) / Stop Banners — shown on hover, selection, or alwaysShowStats */}
           {showBanners && (
             <>
               {/* Target Banner */}
               <g>
                 <rect
-                  x={x1 + 4}
-                  y={m.isLong ? tpTop - (bannerH + 3) : tpTop + tpHeight + 3}
+                  x={clampBannerX(targetBannerW)}
+                  y={Math.max(4, Math.min(plotBottom - bannerH - 4, m.isLong ? tpTop - (bannerH + 3) : tpTop + tpHeight + 3))}
                   width={targetBannerW}
                   height={bannerH}
                   rx={3}
                   fill={profitColor}
                 />
                 <text
-                  x={x1 + 10}
-                  y={(m.isLong ? tpTop - (bannerH + 3) : tpTop + tpHeight + 3) + bannerH * 0.7}
+                  x={clampBannerX(targetBannerW) + 7}
+                  y={Math.max(4, Math.min(plotBottom - bannerH - 4, m.isLong ? tpTop - (bannerH + 3) : tpTop + tpHeight + 3)) + bannerH * 0.7}
                   fill={labelTextColor}
                   fontSize={labelFontSize}
                   fontWeight="600"
@@ -1027,16 +1090,16 @@ export const DrawingSvgLayer: React.FC<DrawingSvgLayerProps> = ({
               {/* Middle Entry / Live Open P&L / Closed P&L Pill */}
               <g>
                 <rect
-                  x={x1 + 4}
-                  y={y1 - bannerH / 2}
+                  x={clampBannerX(midBannerW)}
+                  y={Math.max(4, Math.min(plotBottom - bannerH - 4, y1 - bannerH / 2))}
                   width={midBannerW}
                   height={bannerH}
                   rx={3}
                   fill={midBannerBg}
                 />
                 <text
-                  x={x1 + 10}
-                  y={y1 + labelFontSize * 0.35}
+                  x={clampBannerX(midBannerW) + 7}
+                  y={Math.max(4, Math.min(plotBottom - bannerH - 4, y1 - bannerH / 2)) + bannerH * 0.7}
                   fill={labelTextColor}
                   fontSize={labelFontSize}
                   fontWeight="600"
@@ -1049,16 +1112,16 @@ export const DrawingSvgLayer: React.FC<DrawingSvgLayerProps> = ({
               {/* Stop Banner */}
               <g>
                 <rect
-                  x={x1 + 4}
-                  y={m.isLong ? slTop + slHeight + 3 : slTop - (bannerH + 3)}
+                  x={clampBannerX(stopBannerW)}
+                  y={Math.max(4, Math.min(plotBottom - bannerH - 4, m.isLong ? slTop + slHeight + 3 : slTop - (bannerH + 3)))}
                   width={stopBannerW}
                   height={bannerH}
                   rx={3}
-                  fill={stopColor}
+                  fill={isBreakEven ? '#089981' : stopColor}
                 />
                 <text
-                  x={x1 + 10}
-                  y={(m.isLong ? slTop + slHeight + 3 : slTop - (bannerH + 3)) + bannerH * 0.7}
+                  x={clampBannerX(stopBannerW) + 7}
+                  y={Math.max(4, Math.min(plotBottom - bannerH - 4, m.isLong ? slTop + slHeight + 3 : slTop - (bannerH + 3))) + bannerH * 0.7}
                   fill={labelTextColor}
                   fontSize={labelFontSize}
                   fontWeight="600"

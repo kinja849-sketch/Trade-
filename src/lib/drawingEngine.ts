@@ -515,6 +515,15 @@ export type DrawingStyleDefaults = Partial<
     | 'riskPct'
     | 'profitColor'
     | 'stopColor'
+    | 'profitOpacity'
+    | 'stopOpacity'
+    | 'showBorders'
+    | 'entryLineColor'
+    | 'entryLineWidth'
+    | 'entryLineStyle'
+    | 'labelTextColor'
+    | 'labelFontSize'
+    | 'alwaysShowStats'
     | 'compactStats'
     | 'markerIcon'
     | 'visibility'
@@ -659,7 +668,17 @@ export function getBuiltInToolDefaults(
         color: '#089981',
         profitColor: '#089981',
         stopColor: '#F23645',
+        profitOpacity: 20,
+        stopOpacity: 20,
         fillOpacity: 20,
+        showBorders: true,
+        entryLineColor: darkMode ? '#D1D4DC' : '#434651',
+        entryLineWidth: 1.25,
+        entryLineStyle: 'solid',
+        labelTextColor: '#FFFFFF',
+        labelFontSize: 10,
+        showPriceLabel: true,
+        alwaysShowStats: false,
         accountSize: 10000,
         riskPct: 1,
         compactStats: false,
@@ -670,7 +689,17 @@ export function getBuiltInToolDefaults(
         color: '#F23645',
         profitColor: '#089981',
         stopColor: '#F23645',
+        profitOpacity: 20,
+        stopOpacity: 20,
         fillOpacity: 20,
+        showBorders: true,
+        entryLineColor: darkMode ? '#D1D4DC' : '#434651',
+        entryLineWidth: 1.25,
+        entryLineStyle: 'solid',
+        labelTextColor: '#FFFFFF',
+        labelFontSize: 10,
+        showPriceLabel: true,
+        alwaysShowStats: false,
         accountSize: 10000,
         riskPct: 1,
         compactStats: false,
@@ -866,9 +895,64 @@ export function extractStyleDefaultsFromDrawing(d: ChartDrawing): DrawingStyleDe
     riskPct: d.riskPct,
     profitColor: d.profitColor,
     stopColor: d.stopColor,
+    profitOpacity: d.profitOpacity,
+    stopOpacity: d.stopOpacity,
+    showBorders: d.showBorders,
+    entryLineColor: d.entryLineColor,
+    entryLineWidth: d.entryLineWidth,
+    entryLineStyle: d.entryLineStyle,
+    labelTextColor: d.labelTextColor,
+    labelFontSize: d.labelFontSize,
+    alwaysShowStats: d.alwaysShowStats,
     compactStats: d.compactStats,
     markerIcon: d.markerIcon,
     visibility: d.visibility ? { ...d.visibility } : undefined,
+  };
+}
+
+/**
+ * Merges user-saved customization settings (colors, opacity, labels, typography, borders, visibility)
+ * into any newly created Long/Short Position drawing (manual or AI-generated) without ever
+ * overwriting trade coordinates, stop/target prices, or account sizing.
+ */
+export function applySavedPositionStyleDefaults<T extends Omit<ChartDrawing, 'id'>>(
+  drawing: T,
+  darkMode = false,
+): T {
+  if (drawing.tool !== 'long_pos' && drawing.tool !== 'short_pos') return drawing;
+  const saved = getEffectiveToolDefaults(drawing.tool, darkMode);
+  return {
+    ...saved,
+    ...drawing,
+    // Preserve saved visual customization settings over generic hardcoded AI colors
+    profitColor: saved.profitColor ?? drawing.profitColor ?? '#089981',
+    stopColor: saved.stopColor ?? drawing.stopColor ?? '#F23645',
+    profitOpacity: saved.profitOpacity ?? drawing.profitOpacity ?? saved.fillOpacity ?? 20,
+    stopOpacity: saved.stopOpacity ?? drawing.stopOpacity ?? saved.fillOpacity ?? 20,
+    fillOpacity: saved.fillOpacity ?? drawing.fillOpacity ?? 20,
+    showBorders: saved.showBorders ?? drawing.showBorders ?? true,
+    entryLineColor: saved.entryLineColor ?? drawing.entryLineColor,
+    entryLineWidth: saved.entryLineWidth ?? drawing.entryLineWidth ?? 1.25,
+    entryLineStyle: saved.entryLineStyle ?? drawing.entryLineStyle ?? 'solid',
+    labelTextColor: saved.labelTextColor ?? drawing.labelTextColor ?? '#FFFFFF',
+    labelFontSize: saved.labelFontSize ?? drawing.labelFontSize ?? 10,
+    showPriceLabel: saved.showPriceLabel ?? drawing.showPriceLabel ?? true,
+    alwaysShowStats: saved.alwaysShowStats ?? drawing.alwaysShowStats ?? false,
+    compactStats: saved.compactStats ?? drawing.compactStats ?? false,
+    visibility: saved.visibility
+      ? { ...DEFAULT_DRAWING_VISIBILITY, ...saved.visibility }
+      : drawing.visibility ?? { ...DEFAULT_DRAWING_VISIBILITY },
+    // Keep authoritative trade coordinates & sizing from the trade itself
+    p1: drawing.p1,
+    p2: drawing.p2,
+    p3: drawing.p3,
+    points: drawing.points,
+    targetPrice: drawing.targetPrice,
+    stopPrice: drawing.stopPrice,
+    accountSize: drawing.accountSize ?? saved.accountSize,
+    riskPct: drawing.riskPct ?? saved.riskPct,
+    symbol: drawing.symbol,
+    note: drawing.note,
   };
 }
 

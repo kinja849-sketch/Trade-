@@ -464,20 +464,29 @@ async function runAll() {
     assert.ok(post!.chatMessage.includes('Actual printed 0.2%'));
   });
 
-  await test('10. Trailing stop strictly follows documented exit rules (off unless stipulated in video/document)', () => {
+  await test('10. Source-derived Break-Even & trailing stop follow documented rules and honor explicit override', () => {
     const ingPath = path.resolve(process.cwd(), '.data', 'ingestion-jobs', 'ing-37cc672d-8126-4118-a89d-a1193387da7c.json');
     const job = JSON.parse(fs.readFileSync(ingPath, 'utf8'));
     const realStrat = job.result.strategy as TradingStrategy;
     const defaultCfg = inferStrategyTrailingStopConfig(realStrat);
-    assert.equal(defaultCfg.enabled, false, 'Must NOT force trailing stop when video does not mention trailing');
+    assert.equal(defaultCfg.enabled, false, 'Break-Even must stay OFF when methodology does not stipulate it');
     assert.equal(defaultCfg.mode, 'off');
+
+    const withBe: TradingStrategy = {
+      ...realStrat,
+      exitRules: ['Move stop loss to break-even at 1.5R'],
+    };
+    const beCfg = inferStrategyTrailingStopConfig(withBe);
+    assert.equal(beCfg.enabled, true, 'Must enable Break-Even when methodology stipulates it');
+    assert.equal(beCfg.mode, 'breakeven_rr');
+    assert.equal(beCfg.triggerRr, 1.5);
 
     const withTrail: TradingStrategy = {
       ...realStrat,
       exitRules: [...realStrat.exitRules, 'Move stop loss to breakeven at 1R and trail behind swing lows'],
     };
     const trailCfg = inferStrategyTrailingStopConfig(withTrail);
-    assert.equal(trailCfg.enabled, true, 'Must enable trailing stop when strategy explicitly stipulates it');
+    assert.equal(trailCfg.enabled, true, 'Must enable swing trailing stop when strategy explicitly stipulates it');
     assert.equal(trailCfg.mode, 'structure_swing');
   });
 

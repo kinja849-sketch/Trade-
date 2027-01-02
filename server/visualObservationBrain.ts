@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { GoogleGenAI } from '@google/genai';
 import type {
   VisualChartObservationInput,
   VisualVerificationDiscrepancy,
   VisualVerificationReport,
 } from '../src/types/trading';
+import { executeWithGeminiFailover, hasConfiguredGeminiKey } from './geminiKeyPool';
 
 export interface VisualMultimodalInspector {
   inspectScreenshot(params: {
@@ -74,31 +74,33 @@ function mapRootCauseToTargetAgent(
 }
 
 export function createGeminiVisualInspector(): VisualMultimodalInspector | null {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') return null;
-  const ai = new GoogleGenAI({ apiKey });
+  if (!hasConfiguredGeminiKey()) return null;
 
   return {
     async inspectScreenshot(params) {
       const cleanB64 = params.screenshotBase64.replace(/^data:image\/[a-z+]+;base64,/i, '').trim();
-      const res = await ai.models.generateContent({
-        model: 'gemini-3.5-flash-lite',
-        contents: [
-          {
-            inlineData: {
-              mimeType: params.mimeType,
-              data: cleanB64,
+      const res = await executeWithGeminiFailover(
+        async ({ client: ai }) =>
+          ai.models.generateContent({
+            model: 'gemini-3.5-flash-lite',
+            contents: [
+              {
+                inlineData: {
+                  mimeType: params.mimeType,
+                  data: cleanB64,
+                },
+              },
+              { text: params.prompt },
+            ],
+            config: {
+              systemInstruction:
+                'You are the Visual Observation & Screenshot Verification Brain. Compare the actual rendered trading chart screenshot against the approved strategy visual specification. Check structural line placement, zone boundaries, duplicate labels, irrelevant clutter, and distinction between analytical markings vs executed trades. Be strictly factual; never claim verified if elements conflict with the specification.',
+              responseMimeType: 'application/json',
+              responseJsonSchema: VISUAL_AUDIT_SCHEMA as unknown as Record<string, unknown>,
             },
-          },
-          { text: params.prompt },
-        ],
-        config: {
-          systemInstruction:
-            'You are the Visual Observation & Screenshot Verification Brain. Compare the actual rendered trading chart screenshot against the approved strategy visual specification. Check structural line placement, zone boundaries, duplicate labels, irrelevant clutter, and distinction between analytical markings vs executed trades. Be strictly factual; never claim verified if elements conflict with the specification.',
-          responseMimeType: 'application/json',
-          responseJsonSchema: VISUAL_AUDIT_SCHEMA as unknown as Record<string, unknown>,
-        },
-      });
+          }),
+        { mode: 'default', timeoutMs: 25_000, label: 'visual-audit' },
+      );
       const raw = (res.text || '').trim();
       if (!raw) {
         return { visualMatchesSpec: false, notes: ['Empty visual inspection response.'], discrepancies: [] };

@@ -37,6 +37,11 @@ import type {
 } from '../src/types/trading';
 import { evaluateSemanticCompleteness, normalizeTimeframeStrict } from '../src/lib/strategyPersistence';
 import { findSymbolMeta } from './marketData';
+import {
+  classifyGeminiFailoverError,
+  executeWithGeminiFailover,
+  getActiveGeminiClientSync,
+} from './geminiKeyPool';
 import { buildVisualSpecForStrategy } from './pineInterpreter';
 import {
   OVERVIEW_VIDEO_MODEL,
@@ -62,44 +67,13 @@ import {
 } from './videoIngestion';
 import type { IngestionMechanismAttempt, VideoCapabilitiesReport } from '../src/types/trading';
 
-function isVertexExpressKey(_apiKey: string): boolean {
-  return process.env.GEMINI_USE_VERTEXAI === 'true';
-}
-
 function getGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    throw new Error(
-      'GEMINI_API_KEY is not configured. Please add your Gemini API key in Settings > Secrets.',
-    );
-  }
-  return new GoogleGenAI({
-    apiKey,
-    ...(isVertexExpressKey(apiKey) ? { vertexai: true } : {}),
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-  });
+  return getActiveGeminiClientSync('default');
 }
-
-let cachedAudioAi: GoogleGenAI | null = null;
-let cachedAudioKey: string | null = null;
 
 // Dedicated v1beta client for gemini-3.5-transcribe and gemini-3.8-flash-lite-tts
 function getAudioGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    throw new Error(
-      'GEMINI_API_KEY is not configured. Please add your Gemini API key in Settings > Secrets.',
-    );
-  }
-  if (!cachedAudioAi || cachedAudioKey !== apiKey) {
-    cachedAudioKey = apiKey;
-    cachedAudioAi = new GoogleGenAI({
-      apiKey,
-      ...(isVertexExpressKey(apiKey) ? { vertexai: true } : { apiVersion: 'v1beta' }),
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-    });
-  }
-  return cachedAudioAi;
+  return getActiveGeminiClientSync('audio');
 }
 
 function parseJsonResponse<T>(rawText: string | undefined): T {
@@ -900,6 +874,16 @@ function formatGeminiError(err: unknown): Error {
 
 const serviceModelCooldownUntil = new Map<string, number>();
 
+function inputReferencesUploadedGeminiFile(
+  input: string | Array<Record<string, unknown>>,
+): boolean {
+  if (!Array.isArray(input)) return false;
+  return input.some((part) => {
+    const uri = typeof part?.uri === 'string' ? part.uri : '';
+    return /generativelanguage\.googleapis\.com\/v1(?:beta)?\/files\//i.test(uri);
+  });
+}
+
 async function createInteractionWithRetry(
   ai: GoogleGenAI,
   params: {
@@ -912,35 +896,82 @@ async function createInteractionWithRetry(
     store?: boolean;
   },
 ): Promise<{ output_text?: string }> {
-  const now = Date.now();
   const candidates = [params.model, 'gemini-3.5-flash-lite'].filter(
     (m, i, arr) => arr.indexOf(m) === i,
   );
-  const activeModels = candidates.filter((m) => (serviceModelCooldownUntil.get(m) ?? 0) <= now);
-  const modelsToTry = activeModels.length > 0 ? activeModels : candidates;
-  let lastErr: unknown;
+  const pinnedToUploadedFile = inputReferencesUploadedGeminiFile(params.input);
 
-  for (const modelName of modelsToTry) {
-    try {
-      const res = await ai.interactions.create({
-        ...(params as Parameters<GoogleGenAI['interactions']['create']>[0]),
-        model: modelName,
-        stream: false,
-      } as Parameters<GoogleGenAI['interactions']['create']>[0]);
-      return res as { output_text?: string };
-    } catch (err) {
-      lastErr = err;
-      if (isQuotaError(err)) {
-        const msg = err instanceof Error ? err.message : String(err);
-        const cooldownMs = /per day|daily/i.test(msg) ? 30 * 60_000 : 3 * 60_000;
-        serviceModelCooldownUntil.set(modelName, Date.now() + cooldownMs);
-        await new Promise((r) => setTimeout(r, 400));
-        continue;
+  // If the request references a Files API URI uploaded by a specific key, execute directly on that key;
+  // otherwise run through the collision-free dual-key failover pool so timeouts & 429s fail over cleanly.
+  if (pinnedToUploadedFile) {
+    const now = Date.now();
+    const activeModels = candidates.filter((m) => (serviceModelCooldownUntil.get(m) ?? 0) <= now);
+    const modelsToTry = activeModels.length > 0 ? activeModels : candidates;
+    let lastErr: unknown;
+
+    for (const modelName of modelsToTry) {
+      try {
+        const res = await ai.interactions.create({
+          ...(params as Parameters<GoogleGenAI['interactions']['create']>[0]),
+          model: modelName,
+          stream: false,
+        } as Parameters<GoogleGenAI['interactions']['create']>[0]);
+        return res as { output_text?: string };
+      } catch (err) {
+        lastErr = err;
+        if (isQuotaError(err)) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const cooldownMs = /per day|daily/i.test(msg) ? 30 * 60_000 : 90_000;
+          serviceModelCooldownUntil.set(modelName, Date.now() + cooldownMs);
+          await new Promise((r) => setTimeout(r, 400));
+          continue;
+        }
+        throw err;
       }
-      throw err;
     }
+    throw formatGeminiError(lastErr);
   }
-  throw formatGeminiError(lastErr);
+
+  try {
+    return await executeWithGeminiFailover(
+      async ({ client: activeAi, slot }) => {
+        const now = Date.now();
+        const activeModels = candidates.filter(
+          (m) => (serviceModelCooldownUntil.get(`${slot}:${m}`) ?? 0) <= now,
+        );
+        const modelsToTry = activeModels.length > 0 ? activeModels : candidates;
+        let lastErr: unknown;
+
+        for (const modelName of modelsToTry) {
+          try {
+            const res = await activeAi.interactions.create({
+              ...(params as Parameters<GoogleGenAI['interactions']['create']>[0]),
+              model: modelName,
+              stream: false,
+            } as Parameters<GoogleGenAI['interactions']['create']>[0]);
+            return res as { output_text?: string };
+          } catch (err) {
+            lastErr = err;
+            if (isQuotaError(err)) {
+              const msg = err instanceof Error ? err.message : String(err);
+              const cooldownMs = /per day|daily/i.test(msg) ? 30 * 60_000 : 90_000;
+              serviceModelCooldownUntil.set(`${slot}:${modelName}`, Date.now() + cooldownMs);
+              // Bubble immediately so the pool clears this slot and retries on the standby key!
+              throw err;
+            }
+            if (classifyGeminiFailoverError(err)) {
+              throw err;
+            }
+            throw err;
+          }
+        }
+        throw lastErr;
+      },
+      { mode: 'default', timeoutMs: 120_000, label: `interaction-${params.model}` },
+    );
+  } catch (err) {
+    throw formatGeminiError(err);
+  }
 }
 
 export interface AnalyzeKnowledgeInput {
@@ -4318,7 +4349,7 @@ export async function generateStrategyFromMarketAnalysis(
   input: GenerateMarketStrategyInput,
 ): Promise<ExtractedKnowledgeOutput['strategy']> {
   const ai = getGeminiClient();
-  const interaction = await ai.interactions.create({
+  const interaction = await createInteractionWithRetry(ai, {
     model: 'gemini-3.5-flash-lite',
     system_instruction:
       'You are an institutional quantitative strategist. Given a 2-month historical market analysis report and user trading settings, design a tailored, backtestable trading strategy optimized for the observed trend, ATR volatility, RSI regime, and session liquidity.',
@@ -4467,7 +4498,7 @@ ${historySnippet || '(New conversation)'}
 === USER MESSAGE ===
 ${input.message}`;
 
-  const interaction = await ai.interactions.create({
+  const interaction = await createInteractionWithRetry(ai, {
     model: 'gemini-3.5-flash-lite',
     system_instruction: systemInstruction,
     input: prompt,
@@ -4958,27 +4989,30 @@ export async function transcribeAudioWithGemini(input: {
   mimeType: string;
   hint?: string;
 }): Promise<{ transcript: string }> {
-  const audioAi = getAudioGeminiClient();
   const cleanMime = (input.mimeType || 'audio/webm').split(';')[0].trim() || 'audio/webm';
   const promptText = input.hint?.trim()
     ? `Transcribe this spoken trading request verbatim and accurately. Domain vocabulary hint: ${input.hint.trim()}. Return ONLY the clean spoken transcript with proper punctuation, no explanations or markdown.`
     : 'Transcribe this spoken trading request verbatim and accurately. Preserve trading terms faithfully (such as BOS, CHOCH, MSS, FVG, Order Block, Supply, Demand, Liquidity Sweep, Stop Loss, Take Profit, Risk to Reward, Pine Script, Asian, London, New York session, timeframes like 5m/15m/30m/1h/4h/1D, and ticker/currency pair names). Return ONLY the clean spoken transcript with proper punctuation.';
 
-  const interaction = await audioAi.interactions.create({
-    model: 'gemini-3.5-transcribe',
-    input: [
-      {
-        type: 'audio',
-        data: input.audioBase64,
-        mime_type: cleanMime,
-      },
-      {
-        type: 'text',
-        text: promptText,
-      },
-    ],
-    store: false,
-  });
+  const interaction = await executeWithGeminiFailover(
+    async ({ client: audioAi }) =>
+      audioAi.interactions.create({
+        model: 'gemini-3.5-transcribe',
+        input: [
+          {
+            type: 'audio',
+            data: input.audioBase64,
+            mime_type: cleanMime,
+          },
+          {
+            type: 'text',
+            text: promptText,
+          },
+        ],
+        store: false,
+      }),
+    { mode: 'audio', timeoutMs: 30_000, label: 'audio-transcribe' },
+  );
 
   const transcript = (interaction.output_text || '').trim();
   return { transcript };
@@ -5006,34 +5040,37 @@ export async function synthesizeSpeechWithGemini(input: {
   if (!cleanText) {
     throw new Error('No readable text provided for speech synthesis.');
   }
-  const audioAi = getAudioGeminiClient();
   const voice = input.voice || 'Kore';
 
-  const interaction = await audioAi.interactions.create({
-    model: 'gemini-3.8-flash-lite-tts',
-    input: [
-      {
-        type: 'text',
-        text: cleanText,
-        annotations: [
+  const interaction = await executeWithGeminiFailover(
+    async ({ client: audioAi }) =>
+      audioAi.interactions.create({
+        model: 'gemini-3.8-flash-lite-tts',
+        input: [
           {
-            type: 'speech_metadata',
-            style: 'Clear, calm, articulate trading analyst reading a concise briefing',
+            type: 'text',
+            text: cleanText,
+            annotations: [
+              {
+                type: 'speech_metadata',
+                style: 'Clear, calm, articulate trading analyst reading a concise briefing',
+              },
+            ],
           },
         ],
-      },
-    ],
-    response_format: { type: 'audio' },
-    generation_config: {
-      speech_config: [
-        {
-          language: 'en-US',
-          voice,
+        response_format: { type: 'audio' },
+        generation_config: {
+          speech_config: [
+            {
+              language: 'en-US',
+              voice,
+            },
+          ],
         },
-      ],
-    },
-    store: false,
-  });
+        store: false,
+      }),
+    { mode: 'audio', timeoutMs: 30_000, label: 'audio-tts' },
+  );
 
   const audio = interaction.output_audio;
   if (!audio?.data) {

@@ -79,6 +79,7 @@ import {
   isTimestampInSession,
 } from '../lib/sessionsShared';
 import {
+  TIMEFRAME_SECONDS,
   analyzeHierarchicalMarketStructure,
   formatTimeframeBadge,
   type HierarchicalStructureEvent,
@@ -133,7 +134,10 @@ function getVisualStyleOverride(
     match.color_hex && /^#[0-9a-f]{3,8}$/i.test(match.color_hex.trim())
       ? match.color_hex.trim()
       : defaultColor;
-  const label = match.label?.trim() ? match.label.trim().slice(0, 20) : defaultLabel;
+  const rawLabel = match.label?.trim() || '';
+  const isPlaceholderLabel =
+    !rawLabel || /^(none|n\/a|na|null|undefined|unlabeled|no\s*label|empty|-|—)$/i.test(rawLabel);
+  const label = isPlaceholderLabel ? defaultLabel : rawLabel.slice(0, 20);
   return { color: validHex, label };
 }
 
@@ -820,7 +824,7 @@ export function TradingViewChart({
   const [selectedBacktestTradeId, setSelectedBacktestTradeId] = useState<string | null>(null);
   const [mtfLayers, setMtfLayers] = useState({
     activeZones: true,
-    historicalZones: true,
+    historicalZones: false,
     externalStructure: true,
     internalStructure: false,
     liquidityEvents: true,
@@ -1140,20 +1144,22 @@ export function TradingViewChart({
   }, [activeStrategy]);
 
   // Unified Hierarchical Multi-Timeframe Market Structure & Zone Lifecycle Engine (single source of truth)
-  // During live Bar Replay, bound the rolling window strictly causally (<= lastBar.time, max 360 LTF + 200 HTF bars)
-  // so every replay candle step renders at 60 FPS with zero lag and zero future HTF marker leakage!
+  // Renders across BOTH past historical market data AND current prices cleanly without artificial 10-zone starvation!
   const hierarchicalAnalysis = useMemo(() => {
     if (!isPriceActionMode || bars.length < 24) return null;
     const latestTs = bars[bars.length - 1]?.time ?? Infinity;
-    const scopedBars = replayActive && bars.length > 360 ? bars.slice(-360) : bars;
+    const scopedBars = replayActive && bars.length > 600 ? bars.slice(-600) : bars;
     const scopedHtf =
       replayActive && htfBars && htfBars.length > 0
-        ? htfBars.filter((b) => b.time <= latestTs).slice(-200)
+        ? htfBars.filter((b) => b.time <= latestTs)
         : htfBars;
     return analyzeHierarchicalMarketStructure(scopedBars, {
       executionTimeframe: timeframe,
       htfBars: scopedHtf,
       strategy: activeStrategy,
+      maxActiveZones: 8,
+      maxHistoricalZones: 20,
+      zoneMaxAgeBars: 400,
     });
   }, [isPriceActionMode, bars, htfBars, timeframe, activeStrategy, replayActive]);
 
@@ -1219,13 +1225,30 @@ export function TradingViewChart({
       : [];
 
     const filteredStructure = hierarchicalAnalysis.allEvents.filter((ev) => {
-      if (ev.kind === 'SWEEP') return mtfLayers.liquidityEvents;
+      if (ev.kind === 'SWEEP') {
+        if (!mtfLayers.liquidityEvents) return false;
+        // Show external liquidity sweeps by default; internal sweeps only when Internal layer is enabled
+        return ev.tier === 'external' || mtfLayers.internalStructure;
+      }
       if (ev.tier === 'external' && !ev.isInternalShift) return mtfLayers.externalStructure;
       return mtfLayers.internalStructure;
     });
 
-    const maxEvents = Math.max(10, Math.min(28, (activeStrategy?.visualSpec?.maxStructureLabels ?? 4) * 4));
-    const keptEvents = filteredStructure.slice(-maxEvents);
+    // Deduplicate consecutive SWEEP markers within a tight time window so labels never stack on adjacent candles
+    const dedupedStructure: HierarchicalStructureEvent[] = [];
+    const lastSweepTimeByDir: Record<'bull' | 'bear', number> = { bull: -Infinity, bear: -Infinity };
+    const minSweepGapSec = Math.max(300, (TIMEFRAME_SECONDS[timeframe] ?? 3600) * 5);
+    for (const ev of filteredStructure) {
+      if (ev.kind === 'SWEEP') {
+        if (ev.breakBarTime - lastSweepTimeByDir[ev.direction] < minSweepGapSec) continue;
+        lastSweepTimeByDir[ev.direction] = ev.breakBarTime;
+      }
+      dedupedStructure.push(ev);
+    }
+
+    // Keep only structurally significant recent events so the primary chart remains clean and readable
+    const maxEvents = Math.max(12, Math.min(28, (activeStrategy?.visualSpec?.maxStructureLabels ?? 4) * 5));
+    const keptEvents = dedupedStructure.slice(-maxEvents);
 
     const events: StructureEvent[] = keptEvents.map((ev) => ({
       time: ev.breakBarTime,
@@ -2741,12 +2764,20 @@ export function TradingViewChart({
           }),
         );
       }
-      // Show capped, non-cluttered price-axis tags for Supply/Demand, HTF D1 zones, and EQH/EQL liquidity pools
+      // Show capped, non-overlapping price-axis tags for active Supply/Demand and unswept EQH/EQL pools only
+      const usedAxisPrices: number[] = [];
+      if (priceActionAnalysis.keyHigh !== null) usedAxisPrices.push(priceActionAnalysis.keyHigh);
+      if (priceActionAnalysis.keyLow !== null) usedAxisPrices.push(priceActionAnalysis.keyLow);
+      const canAddAxisPrice = (p: number) =>
+        usedAxisPrices.every((existing) => Math.abs(existing - p) / Math.max(1e-6, Math.abs(p)) > 0.0012);
+
       let supplyLineCount = 0;
       let demandLineCount = 0;
       for (const z of priceActionAnalysis.zones) {
-        if (z.kind === 'supply' && supplyLineCount < 2) {
+        if (z.isHistorical) continue;
+        if (z.kind === 'supply' && supplyLineCount < 1 && canAddAxisPrice(z.topPrice)) {
           supplyLineCount++;
+          usedAxisPrices.push(z.topPrice);
           priceLinesRef.current.push(
             mainSeries.createPriceLine({
               price: z.topPrice,
@@ -2757,8 +2788,9 @@ export function TradingViewChart({
               title: z.isHtf ? 'D1 SUP' : supplyStyle.label,
             }),
           );
-        } else if (z.kind === 'demand' && demandLineCount < 2) {
+        } else if (z.kind === 'demand' && demandLineCount < 1 && canAddAxisPrice(z.bottomPrice)) {
           demandLineCount++;
+          usedAxisPrices.push(z.bottomPrice);
           priceLinesRef.current.push(
             mainSeries.createPriceLine({
               price: z.bottomPrice,
@@ -2772,7 +2804,9 @@ export function TradingViewChart({
         }
       }
 
-      for (const liq of priceActionAnalysis.liquidityLines.slice(0, 2)) {
+      for (const liq of priceActionAnalysis.liquidityLines.filter((l) => !l.swept).slice(0, 2)) {
+        if (!canAddAxisPrice(liq.price)) continue;
+        usedAxisPrices.push(liq.price);
         const liqStyle = liq.kind === 'eqh' ? eqhStyle : eqlStyle;
         priceLinesRef.current.push(
           mainSeries.createPriceLine({
@@ -4402,20 +4436,22 @@ export function TradingViewChart({
         const yTop = ms.priceToCoordinate(z.topPrice);
         const yBot = ms.priceToCoordinate(z.bottomPrice);
         if (yTop == null || yBot == null) return null;
-        if (rawX1 == null && !z.isHtf) return null;
         const topRaw = Math.min(yTop, yBot);
         const botRaw = Math.max(yTop, yBot);
         if (botRaw < 0 || topRaw > plotBottom) return null;
-        const x1 = rawX1 == null ? 0 : rawX1;
-        // Historical / invalidated / mitigated zones MUST terminate cleanly at their exact endTime!
+        // Historical / invalidated / mitigated zones terminate cleanly at their exact endTime
         const rawEndX = z.endTime ? anchorTimeToX(z.endTime) : null;
+        const x1 = rawX1 == null ? 0 : rawX1;
         const x2 = z.endTime && rawEndX !== null ? Math.max(x1 + 14, rawEndX) : Math.max(x1 + 16, targetEndX);
+        if (rawX1 == null && z.endTime && rawEndX == null) return null;
         if (x2 < -100 || x1 > plotRight + 100) return null;
-        const zWidth = x2 - x1;
+        const clippedX1 = Math.max(-40, x1);
+        const clippedX2 = Math.min(plotRight + 40, x2);
+        const zWidth = Math.max(4, clippedX2 - clippedX1);
         const height = Math.max(4, botRaw - topRaw);
         return {
           ...z,
-          x: x1,
+          x: clippedX1,
           width: zWidth,
           y: topRaw,
           height,
@@ -5359,6 +5395,23 @@ export function TradingViewChart({
                         );
                       })}
 
+                    {activeStrategy && (
+                      <div
+                        className="pointer-events-auto inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded text-[11px] bg-white/85 dark:bg-[#131722]/85 border border-[#2962FF]/35 text-[#131722] dark:text-[#D1D4DC] w-fit max-w-[calc(100%-120px)]"
+                        title={`Active Strategy Indicator: ${activeStrategy.name} (${activeStrategy.sourceLabel || activeStrategy.methodology})`}
+                      >
+                        <span className="w-1.5 h-1.5 rounded-full bg-[#2962FF] shrink-0" />
+                        <span className="font-semibold truncate max-w-[220px]">
+                          {activeStrategy.name}
+                        </span>
+                        {hierarchicalAnalysis && (
+                          <span className="font-mono text-[10px] text-[#787B86] whitespace-nowrap">
+                            {hierarchicalAnalysis.hierarchy.summary} · {priceActionAnalysis.zones.length} Zones · {priceActionAnalysis.events.length} BOS/CHoCH
+                          </span>
+                        )}
+                      </div>
+                    )}
+
                     {studyReadouts.length > 0 && activeIndicators.length === 0 && (
                       <div className="hidden md:inline-flex items-center gap-2 text-[11.5px] tabular-nums text-[#787B86] dark:text-[#9598A1]">
                         {studyReadouts.slice(0, 4).map((sr) => (
@@ -6020,6 +6073,12 @@ export function TradingViewChart({
                 {projectedTradePositions.map((pos) => {
                   const t = pos.trade;
                   const isSelected = selectedBacktestTradeId === t.id;
+                  const posPrefs = getEffectiveToolDefaults(t.side === 'LONG' ? 'long_pos' : 'short_pos', darkMode);
+                  const profCol = posPrefs.profitColor ?? '#089981';
+                  const stopCol = posPrefs.stopColor ?? '#F23645';
+                  const profOp = (posPrefs.profitOpacity ?? posPrefs.fillOpacity ?? 18) / 100;
+                  const stopOp = (posPrefs.stopOpacity ?? posPrefs.fillOpacity ?? 18) / 100;
+                  const showB = posPrefs.showBorders !== false;
                   return (
                     <g
                       key={`pos-${t.id}`}
@@ -6037,25 +6096,25 @@ export function TradingViewChart({
                         y={pos.tpTop}
                         width={pos.width}
                         height={pos.tpHeight}
-                        fill="rgba(8, 153, 129, 0.16)"
-                        stroke="#089981"
-                        strokeWidth={isSelected ? 1.6 : 0.8}
+                        fill={hexToRgba(profCol, profOp)}
+                        stroke={showB ? profCol : 'none'}
+                        strokeWidth={showB ? (isSelected ? 1.6 : 0.8) : 0}
                       />
                       <rect
                         x={pos.x}
                         y={pos.slTop}
                         width={pos.width}
                         height={pos.slHeight}
-                        fill="rgba(242, 54, 69, 0.16)"
-                        stroke="#F23645"
-                        strokeWidth={isSelected ? 1.6 : 0.8}
+                        fill={hexToRgba(stopCol, stopOp)}
+                        stroke={showB ? stopCol : 'none'}
+                        strokeWidth={showB ? (isSelected ? 1.6 : 0.8) : 0}
                       />
                       <line
                         x1={pos.x}
                         y1={pos.yEntry}
                         x2={pos.x + pos.width}
                         y2={pos.yEntry}
-                        stroke={t.side === 'LONG' ? '#089981' : '#F23645'}
+                        stroke={posPrefs.entryLineColor || (t.side === 'LONG' ? profCol : stopCol)}
                         strokeWidth={isSelected ? 1.8 : 1.1}
                       />
                     </g>
@@ -6066,9 +6125,12 @@ export function TradingViewChart({
                 {projectedReplayPositions.map((pos) => {
                   const rt = pos.trade;
                   const isOpen = rt.status === 'OPEN';
-                  const badgeLabel = isOpen
-                    ? `${rt.side} OPEN`
-                    : `${rt.side} ${rt.pnl >= 0 ? '+' : ''}$${rt.pnl.toFixed(2)}`;
+                  const posPrefs = getEffectiveToolDefaults(rt.side === 'LONG' ? 'long_pos' : 'short_pos', darkMode);
+                  const profCol = posPrefs.profitColor ?? '#089981';
+                  const stopCol = posPrefs.stopColor ?? '#F23645';
+                  const profOp = (posPrefs.profitOpacity ?? posPrefs.fillOpacity ?? 20) / 100;
+                  const stopOp = (posPrefs.stopOpacity ?? posPrefs.fillOpacity ?? 20) / 100;
+                  const showB = posPrefs.showBorders !== false;
                   return (
                     <g key={`rp-pos-${rt.id}`} style={{ pointerEvents: 'all' }}>
                       <title>
@@ -6079,37 +6141,27 @@ export function TradingViewChart({
                         y={pos.tpTop}
                         width={pos.width}
                         height={pos.tpHeight}
-                        fill="rgba(8, 153, 129, 0.20)"
-                        stroke="#089981"
-                        strokeWidth={isOpen ? 1.6 : 1.0}
+                        fill={hexToRgba(profCol, profOp)}
+                        stroke={showB ? profCol : 'none'}
+                        strokeWidth={showB ? (isOpen ? 1.4 : 0.9) : 0}
                       />
                       <rect
                         x={pos.x}
                         y={pos.slTop}
                         width={pos.width}
                         height={pos.slHeight}
-                        fill="rgba(242, 54, 69, 0.20)"
-                        stroke="#F23645"
-                        strokeWidth={isOpen ? 1.6 : 1.0}
+                        fill={hexToRgba(stopCol, stopOp)}
+                        stroke={showB ? stopCol : 'none'}
+                        strokeWidth={showB ? (isOpen ? 1.4 : 0.9) : 0}
                       />
                       <line
                         x1={pos.x}
                         y1={pos.yEntry}
                         x2={pos.x + pos.width}
                         y2={pos.yEntry}
-                        stroke={rt.side === 'LONG' ? '#2962FF' : '#F23645'}
-                        strokeWidth={1.6}
+                        stroke={posPrefs.entryLineColor || (rt.side === 'LONG' ? '#2962FF' : stopCol)}
+                        strokeWidth={1.4}
                       />
-                      <text
-                        x={pos.x + 4}
-                        y={Math.max(14, pos.yEntry - 4)}
-                        fill={rt.side === 'LONG' ? '#089981' : '#F23645'}
-                        fontSize={10}
-                        fontWeight="700"
-                        fontFamily="monospace"
-                      >
-                        {badgeLabel}
-                      </text>
                     </g>
                   );
                 })}

@@ -3,6 +3,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { GoogleGenAI } from '@google/genai';
+import {
+  executeWithGeminiFailover,
+  hasConfiguredGeminiKey,
+  isPoolManagedGeminiClient,
+} from './geminiKeyPool';
 import type {
   AudiovisualObservation,
   CrossSegmentConflict,
@@ -279,8 +284,7 @@ export function probeGeminiVideoCapabilities(
   const sdkVersion = readInstalledSdkVersion();
   const major = Number(String(sdkVersion).split('.')[0]);
   const defaultApiVersion = Number.isFinite(major) && major >= 3 ? 'v1' : 'v1beta';
-  const apiKey = process.env.GEMINI_API_KEY;
-  const apiKeyConfigured = Boolean(apiKey && apiKey !== 'MY_GEMINI_API_KEY');
+  const apiKeyConfigured = hasConfiguredGeminiKey();
   const interactionsObj = ai?.interactions as Record<string, unknown> | undefined;
   const filesObj = ai?.files as Record<string, unknown> | undefined;
   const hasCreate = ai ? typeof interactionsObj?.create === 'function' : true;
@@ -313,6 +317,47 @@ export function probeGeminiVideoCapabilities(
  * bounded exponential backoff retries on transient errors.
  */
 export async function createBackgroundInteractionWithPolling(
+  ai: GoogleGenAI,
+  params: {
+    model: string;
+    system_instruction?: string;
+    input: string | Array<Record<string, unknown>>;
+    generation_config?: Record<string, unknown>;
+    response_format?: Record<string, unknown>;
+    tools?: Array<Record<string, unknown>>;
+  },
+  opts: BackgroundInteractionOptions = {},
+): Promise<InteractionCallResult> {
+  const inputHasUploadedFileUri =
+    Array.isArray(params.input) &&
+    params.input.some((part) => {
+      const uri = typeof part?.uri === 'string' ? part.uri : '';
+      return /generativelanguage\.googleapis\.com\/v1(?:beta)?\/files\//i.test(uri);
+    });
+
+  // When invoked with a real pool-managed Gemini client (and not bound to a key-specific Files API URI),
+  // wrap the interaction in our strict single-active-slot failover pool so timeouts or 429s on any
+  // video segment cleanly switch to the standby key with zero overlap/collision!
+  if (isPoolManagedGeminiClient(ai) && !inputHasUploadedFileUri) {
+    return executeWithGeminiFailover(
+      async ({ client: leasedAi }) =>
+        runSingleClientBackgroundInteraction(leasedAi, params, {
+          ...opts,
+          // Let the key pool handle cross-key failover immediately on the first timeout/429
+          maxRetries: Math.min(1, opts.maxRetries ?? 1),
+        }),
+      {
+        mode: 'default',
+        signal: opts.signal,
+        label: `video-interaction-${params.model}`,
+      },
+    );
+  }
+
+  return runSingleClientBackgroundInteraction(ai, params, opts);
+}
+
+async function runSingleClientBackgroundInteraction(
   ai: GoogleGenAI,
   params: {
     model: string;

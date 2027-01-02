@@ -507,7 +507,10 @@ async function runTests() {
 
     const btViewSource = fs.readFileSync(path.resolve('src/components/BacktesterView.tsx'), 'utf8');
     assert.ok(!btViewSource.includes('useState(100000)'), 'BacktesterView must no longer hardcode 100000 default');
-    assert.ok(btViewSource.includes('min={100}'), 'BacktesterView input must support $200 profile capital (min=100)');
+    assert.ok(
+      btViewSource.includes('min={10}') || btViewSource.includes('min={100}'),
+      'BacktesterView input must support small budgets ($50/$200 profile capital)',
+    );
   });
 
   // F. Deduplication & Execution Fingerprint Invalidation

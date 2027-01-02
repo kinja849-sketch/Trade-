@@ -336,10 +336,11 @@ export interface ReplayTrade {
   quantity: number;
   status: 'OPEN' | 'CLOSED';
   pnl: number;
-  exitReason?: 'MANUAL' | 'STOP_LOSS' | 'TAKE_PROFIT' | 'TRAILING_STOP' | 'SESSION_END';
+  exitReason?: 'MANUAL' | 'STOP_LOSS' | 'TAKE_PROFIT' | 'TRAILING_STOP' | 'BREAK_EVEN' | 'SESSION_END';
   orderType?: OrderType;
   linkedDrawingId?: string;
   trailingActive?: boolean;
+  breakEvenActive?: boolean;
   trailingUpdates?: TrailingStopUpdate[];
   rationale?: string;
   comprehension?: TradeComprehensionLedger;
@@ -1793,6 +1794,7 @@ export interface StrategySavedChartConfig {
   timeframe?: Timeframe;
   indicators?: ChartIndicatorInstance[];
   visualSpec?: Partial<StrategyVisualSpec>;
+  trailingStop?: TrailingStopConfig;
   updatedAt?: string;
 }
 
@@ -2576,6 +2578,7 @@ export interface ChartControlAction {
   focusTimestamp?: number;
   startDate?: string;
   endDate?: string;
+  initialCapital?: number;
   showSessionMarkers?: boolean;
   highlightMode?: 'structure' | 'backtest' | 'sessions';
   startLiveReplay?: boolean;
@@ -3300,6 +3303,16 @@ export interface TradeRuleCheckEvidence {
   evidence: string;
 }
 
+export interface TopDownTimeframeSnapshot {
+  timeframe: Timeframe;
+  role: 'macro_bias' | 'bias' | 'setup' | 'execution' | 'ltf_refinement';
+  bias: 'bullish' | 'bearish' | 'neutral';
+  barsAnalyzed: number;
+  activeZonesCount: number;
+  nearestZoneLabel?: string;
+  lastEventLabel?: string;
+}
+
 export interface TradeComprehensionLedger {
   strategyName: string;
   sourceLabel: string;
@@ -3307,6 +3320,9 @@ export interface TradeComprehensionLedger {
   htfBias: 'bullish' | 'bearish' | 'neutral';
   setupBias: 'bullish' | 'bearish' | 'neutral';
   zoneLabel?: string;
+  orderType?: OrderType;
+  refinementTimeframe?: Timeframe;
+  topDownChain?: TopDownTimeframeSnapshot[];
   matchedRules: string[];
   ruleChecks: TradeRuleCheckEvidence[];
   newsContext?: ForexFactoryTradeNewsContext;
@@ -3401,7 +3417,9 @@ export interface DeepDiveAnalysisReport {
   newsContext?: ForexFactoryTradeNewsContext;
   proposedSetup: {
     side: 'LONG' | 'SHORT';
+    orderType?: OrderType;
     entryPrice: number;
+    refinementTimeframe?: Timeframe;
     stopLoss: number;
     takeProfit: number;
     riskReward: number;
@@ -3414,5 +3432,7 @@ export interface DeepDiveAnalysisReport {
   } | null;
   waitCondition?: string;
   recommendedDrawings: Array<Omit<ChartDrawing, 'id'>>;
+  topDownChain?: TopDownTimeframeSnapshot[];
+  documentVideoRulesSummary?: string;
   plainTextSummary: string;
 }

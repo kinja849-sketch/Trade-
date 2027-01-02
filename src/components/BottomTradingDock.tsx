@@ -2,12 +2,15 @@ import {
   Activity,
   Check,
   ChevronDown,
+  ChevronRight,
   ChevronUp,
   Code2,
   Copy,
+  Download,
   ExternalLink,
   Eye,
   EyeOff,
+  FileText,
   FlaskConical,
   Globe2,
   History,
@@ -22,6 +25,11 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { authFetch } from '../lib/authFetch';
+import {
+  buildExecutionLogFilename,
+  downloadExecutionLogFile,
+  formatBacktestExecutionLog,
+} from '../lib/backtestLogFormatter';
 import { BrokerBadge } from './BrokerBadge';
 import { getAssetInstrumentClass, getBrokersForInstrument } from '../lib/brokerCatalog';
 import type {
@@ -88,7 +96,9 @@ interface BottomTradingDockProps {
     strategyId: string,
     patch: { pineScript: string; visualSpec?: StrategyVisualSpec; engineType?: TradingStrategy['engineType'] },
   ) => void;
-  onOpenFullBacktester: (preset?: '2M' | '6M' | '1Y' | '2Y' | '3Y' | '5Y' | 'ALL') => void;
+  onOpenFullBacktester: (preset?: '1M' | '2M' | '6M' | '1Y' | '2Y' | '3Y' | '5Y' | 'ALL') => void;
+  onInspectBacktestTrade?: (symbol: string, timeframe: Timeframe, timestamp: number, result: BacktestResult) => void;
+  externalTesterSubTab?: { tab: 'overview' | 'log' | 'history'; nonce: number } | null;
   onCloseTrade: (trade: TradeRecord, exitPrice: number) => Promise<void>;
   onCancelPendingOrder?: (orderId: string) => void;
   externalPineDraft?: { code: string; title: string; nonce: number } | null;
@@ -151,6 +161,8 @@ export function BottomTradingDock({
   onCompilePineStrategy,
   onUpdateStrategyPineMeta,
   onOpenFullBacktester,
+  onInspectBacktestTrade,
+  externalTesterSubTab,
   onCloseTrade,
   onCancelPendingOrder,
   externalPineDraft,
@@ -165,7 +177,10 @@ export function BottomTradingDock({
   const [screenerRows, setScreenerRows] = useState<ScreenerRow[]>([]);
   const [screenerLoading, setScreenerLoading] = useState(false);
   const [screenerMarketFilter, setScreenerMarketFilter] = useState<'all' | MarketCategory>('all');
-  const [testerSubTab, setTesterSubTab] = useState<'overview' | 'history'>('overview');
+  const [testerSubTab, setTesterSubTab] = useState<'overview' | 'log' | 'history'>('overview');
+  const [logViewMode, setLogViewMode] = useState<'structured' | 'raw'>('structured');
+  const [expandedLogTradeId, setExpandedLogTradeId] = useState<string | null>(null);
+  const [logCopied, setLogCopied] = useState(false);
   const [localBrokers, setLocalBrokers] = useState<BrokerProfile[]>([]);
   const brokers = externalBrokers && externalBrokers.length > 0 ? externalBrokers : localBrokers;
   const setBrokers = (next: BrokerProfile[]) => {
@@ -194,6 +209,12 @@ export function BottomTradingDock({
       cancelled = true;
     };
   }, [isOpen, activeTab, userRegion, externalBrokers]);
+
+  // Honor external request to jump straight to Execution Log / Overview / History in Strategy Tester
+  useEffect(() => {
+    if (!externalTesterSubTab) return;
+    setTesterSubTab(externalTesterSubTab.tab);
+  }, [externalTesterSubTab]);
 
   // Honor external "Connect Broker" request triggered from Symbol Search or Chart Header Broker Popover
   useEffect(() => {
@@ -709,6 +730,18 @@ export function BottomTradingDock({
                   </button>
                   <button
                     type="button"
+                    onClick={() => setTesterSubTab('log')}
+                    className={`px-2 py-0.5 rounded font-medium inline-flex items-center gap-1 ${
+                      testerSubTab === 'log'
+                        ? 'bg-[#2962FF] text-white'
+                        : 'text-slate-600 dark:text-[#B2B5BE] hover:bg-slate-200 dark:hover:bg-[#2A2E39]'
+                    }`}
+                  >
+                    <FileText className="w-3 h-3" />
+                    Execution Log ({latestBacktest?.trades.length ?? 0})
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setTesterSubTab('history')}
                     className={`px-2 py-0.5 rounded font-medium inline-flex items-center gap-1 ${
                       testerSubTab === 'history'
@@ -746,7 +779,209 @@ export function BottomTradingDock({
                 </div>
               </div>
 
-              {testerSubTab === 'history' ? (
+              {testerSubTab === 'log' ? (
+                <div className="flex-1 flex flex-col overflow-hidden">
+                  {!latestBacktest ? (
+                    <div className="flex-1 flex items-center justify-center text-xs text-slate-500 dark:text-[#787B86] px-4">
+                      Run a backtest via AI Copilot or the Full Backtester to view the trade-by-trade Execution Log and download the .log file.
+                    </div>
+                  ) : (
+                    <>
+                      <div className="px-3 py-1.5 border-b border-slate-200 dark:border-[#2A2E39] bg-white dark:bg-[#1E222D] flex flex-wrap items-center justify-between gap-2 text-[11px] shrink-0">
+                        <div className="flex items-center gap-2 min-w-0 font-mono text-slate-600 dark:text-[#B2B5BE]">
+                          <span className="font-sans font-semibold text-slate-900 dark:text-white truncate">
+                            {latestBacktest.strategyName}
+                          </span>
+                          <span>
+                            · ${latestBacktest.initialCapital.toLocaleString()} → ${latestBacktest.finalEquity.toLocaleString()}
+                          </span>
+                          <span>· {latestBacktest.windowStart || '—'} to {latestBacktest.windowEnd || '—'}</span>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setLogViewMode((m) => (m === 'structured' ? 'raw' : 'structured'))
+                            }
+                            className="px-2 py-0.5 rounded border border-slate-300 dark:border-[#363A45] text-slate-700 dark:text-[#D1D4DC] hover:border-[#2962FF] inline-flex items-center gap-1"
+                          >
+                            <FileText className="w-3 h-3" />
+                            {logViewMode === 'structured' ? 'Raw .log File' : 'Trade Cards'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              try {
+                                await navigator.clipboard.writeText(
+                                  formatBacktestExecutionLog(latestBacktest),
+                                );
+                                setLogCopied(true);
+                                setTimeout(() => setLogCopied(false), 1800);
+                              } catch {
+                                // ignore clipboard fallback
+                              }
+                            }}
+                            className="px-2 py-0.5 rounded border border-slate-300 dark:border-[#363A45] text-slate-700 dark:text-[#D1D4DC] hover:border-[#2962FF] inline-flex items-center gap-1"
+                          >
+                            {logCopied ? (
+                              <Check className="w-3 h-3 text-[#089981]" />
+                            ) : (
+                              <Copy className="w-3 h-3" />
+                            )}
+                            {logCopied ? 'Copied' : 'Copy Log'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              downloadExecutionLogFile(
+                                buildExecutionLogFilename(
+                                  'backtest-log',
+                                  latestBacktest.symbol,
+                                  latestBacktest.timeframe,
+                                ),
+                                formatBacktestExecutionLog(latestBacktest),
+                              )
+                            }
+                            className="px-2 py-0.5 rounded bg-[#2962FF] hover:bg-[#1E53E5] text-white inline-flex items-center gap-1"
+                          >
+                            <Download className="w-3 h-3" />
+                            Download .log
+                          </button>
+                        </div>
+                      </div>
+                      <div className="flex-1 overflow-auto p-2">
+                        {logViewMode === 'raw' ? (
+                          <pre className="p-2.5 rounded border border-slate-200 dark:border-[#2A2E39] bg-white dark:bg-[#1E222D] text-[10.5px] leading-relaxed font-mono text-slate-800 dark:text-[#D1D4DC] whitespace-pre overflow-x-auto">
+                            {formatBacktestExecutionLog(latestBacktest)}
+                          </pre>
+                        ) : latestBacktest.trades.length === 0 ? (
+                          <div className="p-3 rounded border border-slate-200 dark:border-[#2A2E39] bg-white dark:bg-[#1E222D] text-xs text-slate-600 dark:text-[#B2B5BE] space-y-1">
+                            <div className="font-medium text-slate-900 dark:text-white">
+                              0 trades executed across {latestBacktest.barsEvaluated ?? 0} bars.
+                            </div>
+                            <div>{latestBacktest.diagnostics?.summary || latestBacktest.verdictReason}</div>
+                          </div>
+                        ) : (
+                          <div className="border border-slate-200 dark:border-[#2A2E39] rounded bg-white dark:bg-[#1E222D] divide-y divide-slate-200 dark:divide-[#2A2E39]">
+                            {latestBacktest.trades.map((t, idx) => {
+                              const isExpanded = expandedLogTradeId === t.id;
+                              const entryDt = new Date(t.entryTime * 1000)
+                                .toISOString()
+                                .slice(0, 16)
+                                .replace('T', ' ');
+                              const exitDt = new Date(t.exitTime * 1000)
+                                .toISOString()
+                                .slice(0, 16)
+                                .replace('T', ' ');
+                              return (
+                                <div key={t.id}>
+                                  <div className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums hover:bg-slate-50 dark:hover:bg-[#262B38]">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setExpandedLogTradeId(isExpanded ? null : t.id)
+                                      }
+                                      className="flex-1 flex items-center gap-2 text-left min-w-0"
+                                    >
+                                      {isExpanded ? (
+                                        <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                                      ) : (
+                                        <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                                      )}
+                                      <span className="text-slate-400">#{idx + 1}</span>
+                                      <span
+                                        className={`font-semibold ${
+                                          t.side === 'LONG' ? 'text-[#089981]' : 'text-[#F23645]'
+                                        }`}
+                                      >
+                                        {t.side}
+                                      </span>
+                                      <span className="text-slate-600 dark:text-[#B2B5BE] whitespace-nowrap">
+                                        {entryDt}
+                                      </span>
+                                      <span className="text-slate-900 dark:text-white whitespace-nowrap">
+                                        {t.entryPrice} → {t.exitPrice}
+                                      </span>
+                                      <span className="text-slate-500 font-sans truncate">
+                                        {t.exitReason}
+                                        {t.zoneLabel ? ` · ${t.zoneLabel}` : ''}
+                                      </span>
+                                    </button>
+                                    <div className="flex items-center gap-2 shrink-0">
+                                      <span
+                                        className={
+                                          t.pnl >= 0
+                                            ? 'text-[#089981] font-semibold'
+                                            : 'text-[#F23645] font-semibold'
+                                        }
+                                      >
+                                        {t.pnl >= 0 ? `+$${t.pnl.toFixed(2)}` : `-$${Math.abs(t.pnl).toFixed(2)}`} ({t.rMultiple >= 0 ? `+${t.rMultiple}R` : `${t.rMultiple}R`})
+                                      </span>
+                                      {onInspectBacktestTrade && (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            onInspectBacktestTrade(
+                                              latestBacktest.symbol,
+                                              latestBacktest.timeframe,
+                                              t.entryTime,
+                                              latestBacktest,
+                                            )
+                                          }
+                                          className="px-1.5 py-0.5 rounded bg-[#2962FF]/15 text-[#2962FF] hover:bg-[#2962FF] hover:text-white font-sans text-[10px]"
+                                        >
+                                          Chart
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                  {isExpanded && (
+                                    <div className="px-4 py-2 bg-slate-50 dark:bg-[#131722] border-t border-slate-200 dark:border-[#2A2E39] space-y-1.5 text-[11px]">
+                                      <div className="font-mono text-slate-600 dark:text-[#B2B5BE]">
+                                        Entry {t.entryPrice} ({entryDt} UTC) · Exit {t.exitPrice} ({exitDt} UTC) · SL {t.stopLoss} · TP {t.takeProfit} · Qty {t.quantity ?? '—'} · Risk {t.riskAmount !== undefined ? `$${t.riskAmount.toFixed(2)}` : '—'} · HTF {(t.htfBiasAtEntry || '—').toUpperCase()} · Session {t.session.toUpperCase()}
+                                      </div>
+                                      <div className="text-slate-800 dark:text-[#D1D4DC]">
+                                        {t.comprehension?.summary || t.explanation || t.signalRule}
+                                      </div>
+                                      {t.comprehension?.ruleChecks && t.comprehension.ruleChecks.length > 0 && (
+                                        <div className="space-y-0.5 pt-0.5">
+                                          {t.comprehension.ruleChecks.map((rc) => (
+                                            <div key={rc.id} className="flex items-start gap-1.5 text-[10.5px]">
+                                              <span
+                                                className={`px-1 rounded font-mono font-semibold shrink-0 ${
+                                                  rc.status === 'PASS'
+                                                    ? 'bg-[#089981]/15 text-[#089981]'
+                                                    : rc.status === 'WARN'
+                                                      ? 'bg-[#F59E0B]/15 text-[#D97706]'
+                                                      : 'bg-[#F23645]/15 text-[#F23645]'
+                                                }`}
+                                              >
+                                                {rc.status}
+                                              </span>
+                                              <span className="text-slate-600 dark:text-[#B2B5BE]">
+                                                <strong className="text-slate-900 dark:text-white">{rc.rule}:</strong> {rc.evidence}
+                                              </span>
+                                            </div>
+                                          ))}
+                                        </div>
+                                      )}
+                                      {t.trailingUpdates && t.trailingUpdates.length > 0 && (
+                                        <div className="text-[10.5px] font-mono text-[#2962FF]">
+                                          Trailing SL Updates: {t.trailingUpdates.map((u) => `${u.previousSl}→${u.newSl} (${u.currentR}R)`).join(' · ')}
+                                        </div>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
+              ) : testerSubTab === 'history' ? (
                 <div className="flex-1 overflow-auto">
                   {backtestHistory.length === 0 ? (
                     <div className="h-full flex items-center justify-center text-xs text-slate-500 dark:text-[#787B86] px-4">

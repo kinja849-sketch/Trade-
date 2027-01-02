@@ -14,6 +14,7 @@ import type {
   WorkspaceToolVerification,
 } from '../src/types/trading';
 import { matchSymbolInNaturalLanguage } from '../src/lib/backtestConfig';
+import { stepDownTimeframe, stepUpTimeframe } from '../src/lib/marketStructureEngine';
 
 const VALID_TIMEFRAMES = new Set<Timeframe>([
   '1m', '2m', '3m', '5m', '15m', '30m', '45m', '1h', '2h', '3h', '4h', '1d', '1w', '1M', '3M', '6M', '12M',
@@ -209,12 +210,12 @@ function makeCommand(
   };
 }
 
-function detectExplicitTimeframe(message: string): Timeframe | undefined {
+function detectExplicitTimeframe(message: string, currentTimeframe?: Timeframe): Timeframe | undefined {
   if (/\b(?:past|last|over)\s+\d+\s+months?\b/i.test(message)) {
     const cleaned = message.replace(/\b(?:past|last|over)\s+\d+\s+months?\b/gi, '');
-    return detectExplicitTimeframe(cleaned);
+    return detectExplicitTimeframe(cleaned, currentTimeframe);
   }
-  const m = message.match(/\b(\d{1,2})\s*(min(?:ute)?s?|hr?s?|hours?|days?|weeks?|m|h|d|w)\b/i);
+  const m = message.match(/\b(\d{1,2})\s*-?\s*(min(?:ute)?s?|hr?s?|hours?|days?|weeks?|m|h|d|w)\b/i);
   if (m) {
     const n = Number(m[1]);
     const unit = m[2].toLowerCase();
@@ -230,8 +231,23 @@ function detectExplicitTimeframe(message: string): Timeframe | undefined {
       return '1w';
     }
   }
+  if (/\b(fifteen[\s-]?min(?:ute)?s?)\b/i.test(message)) return '15m';
+  if (/\b(five[\s-]?min(?:ute)?s?)\b/i.test(message)) return '5m';
+  if (/\b(thirty[\s-]?min(?:ute)?s?)\b/i.test(message)) return '30m';
+  if (/\b(one[\s-]?hour|hourly|h1)\b/i.test(message)) return '1h';
+  if (/\b(four[\s-]?hour|h4)\b/i.test(message)) return '4h';
   if (/\b(daily|d1)\b/i.test(message)) return '1d';
   if (/\b(weekly|w1)\b/i.test(message)) return '1w';
+
+  // Relative bidirectional timeframe navigation (step down / step up)
+  if (currentTimeframe) {
+    if (/\b(step\s+down|drop\s+down|go\s+down|lower\s+time\s?frame|ltf|zoom\s+in\s+time\s?frame|refine\s+entry)\b/i.test(message)) {
+      return stepDownTimeframe(currentTimeframe, 1);
+    }
+    if (/\b(step\s+up|go\s+up|higher\s+time\s?frame|htf|zoom\s+out\s+time\s?frame)\b/i.test(message)) {
+      return stepUpTimeframe(currentTimeframe, 1);
+    }
+  }
   return undefined;
 }
 
@@ -273,8 +289,8 @@ export function planWorkspaceToolCommands(params: {
     );
   }
 
-  // 2. Timeframe change
-  const matchedTf = detectExplicitTimeframe(msg);
+  // 2. Timeframe change (supports explicit TFs, spelled-out TFs, and relative Up/Down stepping)
+  const matchedTf = detectExplicitTimeframe(msg, params.currentTimeframe);
   if (matchedTf && matchedTf !== params.currentTimeframe) {
     commands.push(
       makeCommand(

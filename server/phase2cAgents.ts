@@ -35,6 +35,10 @@ import {
 } from '../src/lib/canonicalStrategyIR';
 import { runFutureMutationCausalityTest } from '../src/lib/strategyExecutor';
 import { auditPineScriptAgainstIR } from './pineAuditor';
+import {
+  classifyGeminiFailoverError,
+  executeWithGeminiFailover,
+} from './geminiKeyPool';
 import { generateCanonicalPineV6 } from './pineInterpreter';
 import { runDeterministicParityTest } from './pineParityEvaluator';
 
@@ -161,16 +165,6 @@ export function sanitizePlainText(input: string): string {
   return text.replace(/\n{3,}/g, '\n\n').trim();
 }
 
-function getGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    throw new Error(
-      'GEMINI_API_KEY is not configured. Please add your Gemini API key in Settings > Secrets.',
-    );
-  }
-  return new GoogleGenAI({ apiKey });
-}
-
 const modelQuotaCooldownUntil = new Map<string, number>();
 
 export function createGeminiAgentAdapter(): AgentModelAdapter {
@@ -179,158 +173,178 @@ export function createGeminiAgentAdapter(): AgentModelAdapter {
       if (req.signal?.aborted) {
         throw new Error('Workflow execution cancelled by request.');
       }
-      const ai = getGeminiClient();
-      const now = Date.now();
       const candidates = [req.model || 'gemini-3.5-flash-lite', 'gemini-3.5-flash-lite', 'gemini-helium'].filter(
         (m, idx, arr) => arr.indexOf(m) === idx,
       );
-      const activeModels = candidates.filter((m) => (modelQuotaCooldownUntil.get(m) ?? 0) <= now);
-      const models = activeModels.length > 0 ? activeModels : candidates;
       const attemptTimeoutMs =
         req.thinkingLevel === 'minimal' || req.thinkingLevel === 'low' ? 22_000 : 55_000;
-      const withAttemptTimeout = async <T,>(promise: Promise<T>): Promise<T> => {
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        try {
-          return await Promise.race([
-            promise,
-            new Promise<never>((_resolve, reject) => {
-              timer = setTimeout(
-                () => reject(new Error(`Gemini model call timed out after ${attemptTimeoutMs}ms`)),
-                attemptTimeoutMs,
-              );
-            }),
-          ]);
-        } finally {
-          if (timer) clearTimeout(timer);
-        }
-      };
-      let lastErr: unknown;
-      for (const modelName of models) {
-        if (req.signal?.aborted) {
-          throw new Error('Workflow execution cancelled by request.');
-        }
-        // Fast primary path: standard models.generateContent (low latency, strict JSON schema output)
-        try {
-          const genRes = await withAttemptTimeout(
-            ai.models.generateContent({
-              model: modelName,
-              contents: req.input,
-              config: {
-                systemInstruction: req.systemInstruction,
-                ...(req.schema
-                  ? {
-                      responseMimeType: 'application/json',
-                      responseJsonSchema: req.schema,
-                    }
-                  : {}),
-              },
-            }),
-          );
-          const outText = (genRes.text || '').trim();
-          if (outText) {
-            const um = (genRes as {
-              usageMetadata?: {
-                promptTokenCount?: number;
-                candidatesTokenCount?: number;
-                thoughtsTokenCount?: number;
-                totalTokenCount?: number;
-              };
-            }).usageMetadata;
-            const tokenUsage: AgentTokenUsage = um
-              ? {
-                  promptTokens: Number(um.promptTokenCount ?? 0),
-                  outputTokens: Number(um.candidatesTokenCount ?? 0),
-                  thoughtTokens: Number(um.thoughtsTokenCount ?? 0),
-                  totalTokens: Number(
-                    um.totalTokenCount ??
-                      Number(um.promptTokenCount ?? 0) + Number(um.candidatesTokenCount ?? 0),
-                  ),
-                  estimated: false,
-                }
-              : extractUsageFromInteraction({}, `${req.systemInstruction}\n${req.input}`, outText);
-            return {
-              text: outText,
-              model: modelName,
-              tokenUsage,
-            };
-          }
-        } catch (err) {
-          lastErr = err;
-          const msg = err instanceof Error ? err.message : String(err);
-          if (/429|RESOURCE_EXHAUSTED|quota|rate limit/i.test(msg)) {
-            const cooldownMs = /per day|daily/i.test(msg) ? 30 * 60_000 : 3 * 60_000;
-            modelQuotaCooldownUntil.set(modelName, Date.now() + cooldownMs);
-            await new Promise((r) => setTimeout(r, 400));
-            continue;
-          }
-          if (/timed out/i.test(msg)) {
-            continue;
-          }
-          // Fall through to interactions.create fallback for this model
-        }
 
-        // Secondary fallback: Interactions API
-        try {
-          const interaction = await withAttemptTimeout(
-            ai.interactions.create({
-              model: modelName,
-              system_instruction: req.systemInstruction,
-              input: req.input,
-              generation_config: {
-                thinking_level: req.thinkingLevel || 'low',
-              },
-              ...(req.schema
-                ? {
-                    response_format: {
-                      type: 'text',
-                      mime_type: 'application/json',
-                      schema: req.schema,
+      try {
+        return await executeWithGeminiFailover(
+          async ({ client: ai, slot }) => {
+            const now = Date.now();
+            const activeModels = candidates.filter(
+              (m) => (modelQuotaCooldownUntil.get(`${slot}:${m}`) ?? 0) <= now,
+            );
+            const models = activeModels.length > 0 ? activeModels : candidates;
+            const withAttemptTimeout = async <T,>(promise: Promise<T>): Promise<T> => {
+              let timer: ReturnType<typeof setTimeout> | undefined;
+              try {
+                return await Promise.race([
+                  promise,
+                  new Promise<never>((_resolve, reject) => {
+                    timer = setTimeout(
+                      () => reject(new Error(`Gemini model call timed out after ${attemptTimeoutMs}ms`)),
+                      attemptTimeoutMs,
+                    );
+                  }),
+                ]);
+              } finally {
+                if (timer) clearTimeout(timer);
+              }
+            };
+
+            let lastErr: unknown;
+            for (const modelName of models) {
+              if (req.signal?.aborted) {
+                throw new Error('Workflow execution cancelled by request.');
+              }
+              // Fast primary path: standard models.generateContent (low latency, strict JSON schema output)
+              try {
+                const genRes = await withAttemptTimeout(
+                  ai.models.generateContent({
+                    model: modelName,
+                    contents: req.input,
+                    config: {
+                      systemInstruction: req.systemInstruction,
+                      ...(req.schema
+                        ? {
+                            responseMimeType: 'application/json',
+                            responseJsonSchema: req.schema,
+                          }
+                        : {}),
                     },
+                  }),
+                );
+                const outText = (genRes.text || '').trim();
+                if (outText) {
+                  const um = (genRes as {
+                    usageMetadata?: {
+                      promptTokenCount?: number;
+                      candidatesTokenCount?: number;
+                      thoughtsTokenCount?: number;
+                      totalTokenCount?: number;
+                    };
+                  }).usageMetadata;
+                  const tokenUsage: AgentTokenUsage = um
+                    ? {
+                        promptTokens: Number(um.promptTokenCount ?? 0),
+                        outputTokens: Number(um.candidatesTokenCount ?? 0),
+                        thoughtTokens: Number(um.thoughtsTokenCount ?? 0),
+                        totalTokens: Number(
+                          um.totalTokenCount ??
+                            Number(um.promptTokenCount ?? 0) + Number(um.candidatesTokenCount ?? 0),
+                        ),
+                        estimated: false,
+                      }
+                    : extractUsageFromInteraction({}, `${req.systemInstruction}\n${req.input}`, outText);
+                  return {
+                    text: outText,
+                    model: modelName,
+                    tokenUsage,
+                  };
+                }
+              } catch (err) {
+                lastErr = err;
+                const msg = err instanceof Error ? err.message : String(err);
+                if (classifyGeminiFailoverError(err)) {
+                  if (/429|RESOURCE_EXHAUSTED|quota|rate limit/i.test(msg)) {
+                    const cooldownMs = /per day|daily/i.test(msg) ? 30 * 60_000 : 90_000;
+                    modelQuotaCooldownUntil.set(`${slot}:${modelName}`, Date.now() + cooldownMs);
                   }
-                : {}),
-              stream: false,
-              store: false,
-            } as Parameters<GoogleGenAI['interactions']['create']>[0]),
-          );
-          const typed = interaction as {
-            id?: string;
-            output_text?: string;
-            usage?: {
-              total_input_tokens?: number;
-              initial_input_tokens?: number;
-              total_output_tokens?: number;
-              total_thought_tokens?: number;
-              total_tokens?: number;
-            };
-          };
-          const outText = (typed.output_text || '').trim();
-          if (outText) {
-            return {
-              text: outText,
-              model: modelName,
-              interactionId: typed.id,
-              tokenUsage: extractUsageFromInteraction(typed, `${req.systemInstruction}\n${req.input}`, outText),
-            };
-          }
-        } catch (err) {
-          lastErr = err;
-          const msg = err instanceof Error ? err.message : String(err);
-          if (/429|RESOURCE_EXHAUSTED|quota|rate limit/i.test(msg)) {
-            const cooldownMs = /per day|daily/i.test(msg) ? 30 * 60_000 : 3 * 60_000;
-            modelQuotaCooldownUntil.set(modelName, Date.now() + cooldownMs);
-            await new Promise((r) => setTimeout(r, 400));
-            continue;
-          }
-          throw err;
-        }
-      }
-      const rawMsg = lastErr instanceof Error ? lastErr.message : String(lastErr || 'Gemini call failed');
-      if (/429|RESOURCE_EXHAUSTED|quota|rate limit/i.test(rawMsg)) {
-        throw new Error(
-          'Gemini API quota limit reached (429). Please wait 30–60 seconds and retry, or attach a billing-enabled API key in Settings > Secrets.',
+                  // Throw immediately so executeWithGeminiFailover cleanly clears this key and switches to standby!
+                  throw err;
+                }
+                // Fall through to interactions.create fallback for this model on non-quota/timeout errors
+              }
+
+              // Secondary fallback: Interactions API
+              try {
+                const interaction = await withAttemptTimeout(
+                  ai.interactions.create({
+                    model: modelName,
+                    system_instruction: req.systemInstruction,
+                    input: req.input,
+                    generation_config: {
+                      thinking_level: req.thinkingLevel || 'low',
+                    },
+                    ...(req.schema
+                      ? {
+                          response_format: {
+                            type: 'text',
+                            mime_type: 'application/json',
+                            schema: req.schema,
+                          },
+                        }
+                      : {}),
+                    stream: false,
+                    store: false,
+                  } as Parameters<GoogleGenAI['interactions']['create']>[0]),
+                );
+                const typed = interaction as {
+                  id?: string;
+                  output_text?: string;
+                  usage?: {
+                    total_input_tokens?: number;
+                    initial_input_tokens?: number;
+                    total_output_tokens?: number;
+                    total_thought_tokens?: number;
+                    total_tokens?: number;
+                  };
+                };
+                const outText = (typed.output_text || '').trim();
+                if (outText) {
+                  return {
+                    text: outText,
+                    model: modelName,
+                    interactionId: typed.id,
+                    tokenUsage: extractUsageFromInteraction(
+                      typed,
+                      `${req.systemInstruction}\n${req.input}`,
+                      outText,
+                    ),
+                  };
+                }
+              } catch (err) {
+                lastErr = err;
+                const msg = err instanceof Error ? err.message : String(err);
+                if (classifyGeminiFailoverError(err)) {
+                  if (/429|RESOURCE_EXHAUSTED|quota|rate limit/i.test(msg)) {
+                    const cooldownMs = /per day|daily/i.test(msg) ? 30 * 60_000 : 90_000;
+                    modelQuotaCooldownUntil.set(`${slot}:${modelName}`, Date.now() + cooldownMs);
+                  }
+                  throw err;
+                }
+                throw err;
+              }
+            }
+            throw lastErr instanceof Error ? lastErr : new Error(String(lastErr || 'Gemini call failed'));
+          },
+          {
+            mode: 'default',
+            signal: req.signal,
+            label: `agent-${req.agentId}`,
+          },
         );
+      } catch (err) {
+        const rawMsg = err instanceof Error ? err.message : String(err || 'Gemini call failed');
+        if (/429|RESOURCE_EXHAUSTED|quota|rate limit/i.test(rawMsg)) {
+          throw new Error(
+            'Gemini API quota limit reached (429) on all configured keys. Please wait 60 seconds and retry.',
+          );
+        }
+        throw err instanceof Error ? err : new Error(rawMsg);
       }
-      throw lastErr instanceof Error ? lastErr : new Error(rawMsg);
     },
   };
 }
